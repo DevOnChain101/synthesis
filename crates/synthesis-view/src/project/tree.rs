@@ -102,7 +102,7 @@ pub fn git_listing(cwd: &Path, env: &Env, trusted: bool) -> GitListing {
     out
 }
 
-/// The parents of the changed paths, shallowest first (at most [`MAX_AUTO_OPEN`]).
+/// The parents of the changed paths, shallowest first (at most 100: they are opened by themselves).
 pub fn changed_dirs(l: &Listing) -> Vec<String> {
     let all: HashSet<&str> = l
         .status
