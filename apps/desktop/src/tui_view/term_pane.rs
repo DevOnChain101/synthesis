@@ -1071,10 +1071,12 @@ fn cell_glyph(
     if drawing {
         f.family = brand::FALLBACK_FONT.into();
     }
-    if c.bold {
+    // a drawing is never emboldened or slanted: only the regular face is bundled, and the weight or slant a
+    // platform synthesizes for it (DirectWrite: a wider advance) breaks the joins
+    if c.bold && !drawing {
         f = f.bold();
     }
-    if c.italic {
+    if c.italic && !drawing {
         f = f.italic();
     }
     let shape = |s: String, size: f32, window: &mut Window| {
@@ -1091,7 +1093,13 @@ fn cell_glyph(
             .shape_line(s.into(), px(size), &[run], None)
     };
     if drawing {
-        let line = shape(c.ch.into(), cw / brand::FALLBACK_EM, window);
+        let size = cw / brand::FALLBACK_EM;
+        let mut line = shape(c.ch.into(), size, window);
+        // the cell is filled by what this platform's shaper measures, whatever face answered
+        let w = f32::from(line.width);
+        if w > 0. && (w - cw).abs() > 0.01 {
+            line = shape(c.ch.into(), size * cw / w, window);
+        }
         return Glyph {
             line,
             at: point(px(0.), px(0.)),
@@ -1580,9 +1588,9 @@ mod tests {
                 let s = Session::scripted(4, 1, ch.to_string().as_bytes(), "t");
                 let c = s.snapshot().cells[0];
                 assert_eq!((c.ch, c.wide), (ch, wide));
-                for bold in [false, true] {
+                for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
                     let mut c = c;
-                    c.bold = bold;
+                    (c.bold, c.italic) = (bold, italic);
                     let g = cell_glyph(&c, &font, CELL_W, LINE_H, window);
                     let (x, w) = (f32::from(g.at.x), f32::from(g.line.width));
                     let span = CELL_W * if wide { 2. } else { 1. };
@@ -1591,11 +1599,14 @@ mod tests {
                     let ink = crate::brand::ink_em(ch, bold).map_or(w, |em| em * size);
                     assert!(
                         ink <= span + 0.05,
-                        "{ch:?} bold {bold}: ink {ink} (advance {w} at {x}) in {span}"
+                        "{ch:?} bold {bold} italic {italic}: ink {ink} (advance {w} at {x}, size {size}) in {span}"
                     );
                     assert!((2. * x + w - span).abs() < 0.1, "{ch:?} off centre");
                     if crate::brand::is_drawing(ch) {
-                        assert!((w - CELL_W).abs() < 0.05, "{ch:?}: {w}");
+                        assert!(
+                            (w - CELL_W).abs() < 0.05,
+                            "{ch:?} bold {bold} italic {italic}: a drawing {w} wide at size {size} in a {CELL_W} cell"
+                        );
                     } else {
                         let l = &g.line;
                         let b = f32::from(
