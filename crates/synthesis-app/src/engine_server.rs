@@ -184,10 +184,10 @@ struct Srv<'a> {
     heavy_at: Option<Instant>,
     /// A heavy call is under way: the gap is counted from its END (a slow scan must not leave the next one free).
     heavy_running: bool,
-    /// The scan the pages of `fs.list` are cut from.
-    tree: Option<synthesis_view::project::ProjectData>,
-    /// The last folder `fs.list` read, so its pages cost one read of the folder.
-    dir_cache: Option<synthesis_view::project::Kids>,
+    /// What git said at the last scan of `fs.list`.
+    tree: Option<synthesis_view::project::tree::GitListing>,
+    /// The last folders `fs.list` read, so the pages of one cost one read of it.
+    dir_cache: Vec<(String, Arc<synthesis_view::project::tree::DirList>)>,
 }
 
 /// The shortest gap between two methods that walk the folder, run git or check the installation.
@@ -383,7 +383,7 @@ impl Srv<'_> {
         self.images.clear();
         self.tokens.clear();
         self.tree = None;
-        self.dir_cache = None;
+        self.dir_cache.clear();
         *lock(&self.oob.cancel) = Some(live.cancel_slot());
         self.live = Some(live);
         self.trusted = trusted;
@@ -685,28 +685,25 @@ impl Srv<'_> {
                 }
             }
             Call::FsList { dir, offset } => {
-                // the first page of the whole tree scans (first level, and what git says); a page after it
-                // continues that scan; a folder is read from the disk when the client opens it
+                // the first page of the folder itself scans (what git says); every folder is read from the disk
+                // when the client opens it
                 if (dir.is_empty() && offset == 0) || self.tree.is_none() {
                     self.heavy()?;
                     let root = self.files_root()?;
                     self.tree = Some(engine_fs::scan(&root, self.trusted, self.env));
-                    self.dir_cache = None;
+                    self.dir_cache.clear();
                 }
-                let d = self.tree.as_ref().ok_or("no scan")?;
-                if dir.is_empty() {
-                    Ok(engine_fs::list_of(d, offset as usize, self.trusted))
-                } else {
-                    let root = self.files_root()?;
-                    Ok(engine_fs::list_dir(
-                        &root,
-                        d,
-                        &dir,
-                        offset as usize,
-                        self.trusted,
-                        &mut self.dir_cache,
-                    )?)
-                }
+                let root = self.files_root()?;
+                let secrets = self.session()?.host.workspace.secrets.clone();
+                Ok(engine_fs::list_dir(
+                    &root,
+                    self.tree.as_ref().ok_or("no scan")?,
+                    &dir,
+                    offset as usize,
+                    self.trusted,
+                    &secrets,
+                    &mut self.dir_cache,
+                )?)
             }
             Call::FsRead { path } => Ok(engine_fs::read(
                 &self.files_root()?,
@@ -1155,7 +1152,7 @@ pub fn serve(
         heavy_at: None,
         heavy_running: false,
         tree: None,
-        dir_cache: None,
+        dir_cache: Vec::new(),
     };
     wire.msg(&Out::hello());
     let mut closing = None;

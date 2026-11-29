@@ -11,6 +11,8 @@
 //!   names it by the id the engine issued.
 
 use std::path::{Component, Path};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -19,10 +21,15 @@ use serde_json::{Value, json};
 use synthesis_config::Env;
 use synthesis_core::secret_policy::SecretPolicy;
 use synthesis_harness::{ImageAttachment, sanitize_for_display as clean};
+use synthesis_view::project::tree::{self, DirList, GitListing};
 use synthesis_view::project::{self, ProjectData};
 
-/// Rows of the tree per answer.
-pub const PAGE_ROWS: usize = 200;
+/// Rows of one folder per answer (even with the longest names far below the longest line).
+pub const PAGE_ROWS: usize = 5000;
+/// Changed paths named with the first page of the tree (the client's badges and the folders it opens).
+const MAX_CHANGES: usize = 5000;
+/// Folders kept read, so that the pages of folders asked for in turn cost one read each.
+const CACHED_DIRS: usize = 4;
 const MAX_REL: usize = 1024;
 pub const PREVIEW_BYTES: usize = 256 * 1024;
 pub const PREVIEW_LINES: usize = 2000;
@@ -57,70 +64,82 @@ pub fn check_rel(p: &str, allow_empty: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// The first level of the session folder (and the parents of changed files): git (hardened) only when
-/// `trusted`. Every other folder is read by [`list_dir`] when the client opens it. The client never decides.
-pub fn scan(root: &Path, trusted: bool, env: &Env) -> ProjectData {
-    project::scan_lazy(root, env, trusted, None)
+/// What git says of the session folder: git (hardened) only when `trusted`. The client never decides.
+pub fn scan(root: &Path, trusted: bool, env: &Env) -> GitListing {
+    tree::git_listing(root, env, trusted)
 }
 
-/// `[depth, name, dir, status, link, generated, more, notice]`: the last four are additions of the lazy tree.
-fn row_json(r: &project::TreeRow) -> Value {
+/// `[depth, name, dir, status, link, false, 0, false, ignored]`: the three constants keep the places an older
+/// client reads.
+fn row_json(depth: usize, e: &tree::Entry) -> Value {
     json!([
-        r.depth,
-        clean(&r.name),
-        r.dir,
-        r.status.map(String::from),
-        r.link,
-        r.generated,
-        r.more,
-        r.notice
+        depth,
+        clean(&e.name),
+        e.dir,
+        e.status.map(String::from),
+        e.link,
+        false,
+        0,
+        false,
+        e.ignored
     ])
 }
 
-/// The entries of the folder `dir` (a path of the project, not "") from `offset`, at most [`PAGE_ROWS`]; `scan`
-/// supplies what git said. A link on the way is not entered. The disk is read at `offset` 0 (the folder was just
-/// opened or refreshed) or when `cache` holds another folder; the pages after the first come from `cache`, so
-/// the pages of one opening cost one read of the folder.
+/// The entries of the folder `dir` ("" is the session folder) from `offset`, at most [`PAGE_ROWS`]; `next` says
+/// where the following page starts, so every entry can be asked for. `g` is the scan's answer from git. A link
+/// on the way is not entered; ignored secret files are not listed. The folder is read at `offset` 0 (it was just
+/// opened or refreshed) or when `cache` no longer holds it.
 pub fn list_dir(
     root: &Path,
-    d: &ProjectData,
+    g: &GitListing,
     dir: &str,
     offset: usize,
     trusted: bool,
-    cache: &mut Option<project::Kids>,
+    secrets: &SecretPolicy,
+    cache: &mut Vec<(String, Arc<DirList>)>,
 ) -> Result<Value, String> {
-    check_rel(dir, false)?;
-    if offset == 0 || !cache.as_ref().is_some_and(|k| k.is_dir(dir)) {
-        *cache = project::read_children(root, dir, &d.listing);
-    }
-    let c = cache
-        .as_ref()
-        .and_then(|k| k.page(root, &d.listing, offset, PAGE_ROWS))
-        .ok_or("no such folder")?;
-    let end = offset.saturating_add(c.rows.len());
-    Ok(json!({
-        "rows": c.rows.iter().map(row_json).collect::<Vec<_>>(), "total": c.total,
-        "next": (end < c.total).then_some(end), "partial": c.partial,
-        "truncated": d.truncated, "note": d.note.as_deref().map(clean), "trusted": trusted,
-    }))
-}
-
-/// `[depth, name, dir, status, ...]` rows of the scan (the first level and what was opened by itself), from
-/// `offset`, at most [`PAGE_ROWS`].
-pub fn list_of(d: &ProjectData, offset: usize, trusted: bool) -> Value {
-    let page: Vec<Value> = d
-        .rows
+    check_rel(dir, true)?;
+    let note = g.refused.as_deref().map(clean);
+    let held = cache.iter().position(|c| c.0 == dir);
+    let list = match held {
+        _ if note.is_some() => Arc::default(),
+        Some(i) if offset > 0 => cache[i].1.clone(),
+        _ => {
+            let never = AtomicBool::new(false);
+            let list = tree::read_dir(root, dir, &g.listing, secrets, &never, &mut |_| {})
+                .ok_or("no such folder")?;
+            let list = Arc::new(list);
+            cache.retain(|c| c.0 != dir);
+            cache.truncate(CACHED_DIRS - 1);
+            cache.insert(0, (dir.to_string(), list.clone()));
+            list
+        }
+    };
+    let depth = dir.split('/').filter(|c| !c.is_empty()).count();
+    let rows: Vec<Value> = list
+        .entries
         .iter()
         .skip(offset)
         .take(PAGE_ROWS)
-        .map(row_json)
+        .map(|e| row_json(depth, e))
         .collect();
-    let end = offset.saturating_add(page.len());
-    json!({
-        "rows": page, "total": d.rows.len(),
-        "next": (end < d.rows.len()).then_some(end),
-        "truncated": d.truncated, "note": d.note.as_deref().map(clean), "trusted": trusted,
-    })
+    let total = list.entries.len();
+    let end = offset.saturating_add(rows.len());
+    let mut v = json!({
+        "rows": rows, "total": total, "next": (end < total).then_some(end),
+        "odd": list.odd, "partial": list.odd > 0, "truncated": !g.notes.is_empty(),
+        "notes": g.notes.iter().map(|n| clean(n)).collect::<Vec<_>>(), "note": note, "trusted": trusted,
+    });
+    if dir.is_empty() && offset == 0 {
+        let mut changes: Vec<(&String, &char)> = g.listing.status.iter().collect();
+        changes.sort();
+        v["changes"] = changes
+            .into_iter()
+            .take(MAX_CHANGES)
+            .map(|(p, c)| json!([clean(p), c.to_string()]))
+            .collect();
+    }
+    Ok(v)
 }
 
 /// The changed files (`[path, letter]`) of a trusted folder, through the hardened git wrapper.
@@ -678,22 +697,29 @@ mod tests {
     }
 
     #[test]
-    fn the_tree_is_paged_and_a_folder_is_read_when_it_is_opened() {
+    fn every_entry_of_a_folder_comes_page_by_page_and_a_folder_is_read_when_it_is_opened() {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("src/deep")).unwrap();
-        for i in 0..250 {
-            std::fs::write(d.path().join(format!("f{i:03}")), "x").unwrap();
+        let n = PAGE_ROWS + 50;
+        for i in 0..n {
+            std::fs::write(d.path().join(format!("f{i:05}")), "").unwrap();
         }
         std::fs::write(d.path().join("src/a.rs"), "x").unwrap();
         std::fs::write(d.path().join("src/deep/b.rs"), "x").unwrap();
         let env = Env::from_pairs::<&str, &str>([]);
-        let t = scan(d.path(), false, &env);
-        // the scan holds the first level only: 250 files and `src`
-        let p0 = list_of(&t, 0, false);
-        assert_eq!(p0["rows"].as_array().unwrap().len(), PAGE_ROWS);
-        assert_eq!(p0["next"], PAGE_ROWS);
-        let p1 = list_of(&t, PAGE_ROWS, false);
-        assert!(p1["next"].is_null() && p1["total"] == 251 && p1["total"] == p0["total"]);
+        let g = scan(d.path(), false, &env);
+        let mut cache = vec![];
+        let mut list = |dir: &str, offset| {
+            list_dir(
+                d.path(),
+                &g,
+                dir,
+                offset,
+                false,
+                &Default::default(),
+                &mut cache,
+            )
+        };
         let names = |v: &Value| -> Vec<String> {
             v["rows"]
                 .as_array()
@@ -702,17 +728,23 @@ mod tests {
                 .map(|r| r[1].as_str().unwrap().into())
                 .collect()
         };
-        let sub = list_dir(d.path(), &t, "src", 0, false, &mut None).unwrap();
-        assert_eq!(names(&sub), ["a.rs", "deep"]);
+        let p0 = list("", 0).unwrap();
+        assert_eq!(names(&p0).len(), PAGE_ROWS);
+        assert_eq!(
+            (names(&p0)[0].as_str(), p0["next"].as_u64()),
+            ("src", Some(PAGE_ROWS as u64))
+        );
+        assert!(p0["changes"].as_array().unwrap().is_empty());
+        let p1 = list("", PAGE_ROWS).unwrap();
+        assert!(p1["next"].is_null() && p1["total"] == n + 1 && p1["total"] == p0["total"]);
+        assert_eq!(names(&p1).last().unwrap(), &format!("f{:05}", n - 1));
+        let sub = list("src", 0).unwrap();
+        assert_eq!(names(&sub), ["deep", "a.rs"]);
         assert_eq!(sub["rows"][1][0], 1, "depth of the entries of src");
-        let deep = list_dir(d.path(), &t, "src/deep", 0, false, &mut None).unwrap();
-        assert_eq!(names(&deep), ["b.rs"]);
+        assert_eq!(names(&list("src/deep", 0).unwrap()), ["b.rs"]);
         // a folder that is not there, a file, or a hostile path is refused
-        for bad in ["nope", "f001", "../..", "/", "", ".git", "src/../.."] {
-            assert!(
-                list_dir(d.path(), &t, bad, 0, false, &mut None).is_err(),
-                "{bad}"
-            );
+        for bad in ["nope", "f00001", "../..", "/", ".git", "src/../.."] {
+            assert!(list(bad, 0).is_err(), "{bad}");
         }
         // git is never run for a folder that is not trusted
         assert!(

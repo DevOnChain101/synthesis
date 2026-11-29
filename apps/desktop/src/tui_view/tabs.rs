@@ -21,9 +21,9 @@ use gpui::{
 };
 use gpui_component::text::TextView;
 use synthesis_cli_ui_render::theme as t;
-use synthesis_view::project::{self, ProjectData};
+use synthesis_view::project::{self, tree};
 
-use super::panels::{OnClick, dim, icon, strong, text, with_alpha};
+use super::panels::{OnClick, dim, icon, strong, text};
 use super::{ChatTab, TuiView, WantPane};
 use crate::live::NoticeKind;
 use crate::theme::hsla;
@@ -123,6 +123,9 @@ pub struct TabState {
     pub tree_open: HashSet<String>,
     pub tree_init: bool,
     pub tree_sel: Option<String>,
+    /// Where the tree and the search results are scrolled to.
+    pub tree_scroll: gpui::UniformListScrollHandle,
+    pub find_scroll: gpui::UniformListScrollHandle,
     /// A Markdown file shows as its source instead of formatted.
     pub md_raw: bool,
     /// When Copy last copied the file (its icon is a check for 1.5 s).
@@ -163,67 +166,6 @@ impl TabState {
     }
 }
 
-/// The project tree of the session's folder.
-#[derive(Default)]
-pub struct Tree {
-    pub data: Option<ProjectData>,
-    pub for_cwd: String,
-    pub loading: bool,
-    /// Changed files at the time of the scan: a different count means the tree is stale.
-    pub at_changes: usize,
-    /// Whether the folder was trusted at the scan (git) or not (plain walk).
-    pub trusted: bool,
-    /// Bumped when the session shown changes: a scan or preview read that began under an older one is dropped.
-    pub epoch: u64,
-}
-
-impl Tree {
-    /// Another session's explorer: nothing of the old tree stays, and what is still being read for it is dropped.
-    pub fn reset(&mut self) {
-        *self = Tree {
-            epoch: self.epoch + 1,
-            ..Tree::default()
-        };
-    }
-
-    /// A scan starts; the token it must present when it lands.
-    pub fn begin(&mut self) -> u64 {
-        self.loading = true;
-        self.epoch
-    }
-
-    /// A scan of `cwd` landed: kept only when it began under the current session and its folder is still the
-    /// one shown (`now_cwd`); false means it was dropped (a result of an older session changes nothing; one of another folder only ends `loading`).
-    pub fn land(
-        &mut self,
-        epoch: u64,
-        now_cwd: &str,
-        d: ProjectData,
-        cwd: String,
-        changes: usize,
-        trusted: bool,
-    ) -> bool {
-        if epoch != self.epoch {
-            return false;
-        }
-        if cwd != now_cwd {
-            // the folder changed under the same session: not kept, and `loading` must not stay set or the
-            // tab reads "reading..." for ever (the next tick scans the folder now shown)
-            self.loading = false;
-            return false;
-        }
-        *self = Tree {
-            data: Some(d),
-            for_cwd: cwd,
-            loading: false,
-            at_changes: changes,
-            trusted,
-            epoch,
-        };
-        true
-    }
-}
-
 /// What a tab says while a session that is not open yet is previewed in the chat (the tabs read the OPEN
 /// session's engine, so they would show another session's data): its own data needs the session opened.
 pub fn preview_note(tab: ChatTab) -> &'static str {
@@ -233,47 +175,6 @@ pub fn preview_note(tab: ChatTab) -> &'static str {
         ChatTab::Browser => "Open this session (Enter) to see its browser.",
         _ => "Open this session (Enter) to browse its files.",
     }
-}
-
-/// Paths of the tree rows (`dir/sub/file`), in row order.
-pub fn row_paths(d: &ProjectData) -> Vec<String> {
-    project::row_paths(d)
-}
-
-/// The rows to draw: a row under a closed directory is not built (the tree is "lazy": only what is open).
-pub fn visible_rows(d: &ProjectData, open: &HashSet<String>) -> Vec<usize> {
-    let paths = row_paths(d);
-    let mut out = vec![];
-    let mut hide_below: Option<u16> = None;
-    for (i, r) in d.rows.iter().enumerate() {
-        if let Some(depth) = hide_below {
-            if r.depth > depth {
-                continue;
-            }
-            hide_below = None;
-        }
-        out.push(i);
-        if r.dir && !open.contains(&paths[i]) {
-            hide_below = Some(r.depth);
-        }
-    }
-    out
-}
-
-/// The directories to open at first: the parents of every changed path.
-pub fn dirs_of_changes(d: &ProjectData) -> HashSet<String> {
-    let paths = row_paths(d);
-    let mut out = HashSet::new();
-    for (i, r) in d.rows.iter().enumerate() {
-        if r.status.is_some() {
-            let mut p = Path::new(&paths[i]).parent();
-            while let Some(q) = p.filter(|q| !q.as_os_str().is_empty()) {
-                out.insert(q.to_string_lossy().into_owned());
-                p = q.parent();
-            }
-        }
-    }
-    out
 }
 
 impl TuiView {
@@ -358,7 +259,7 @@ impl TuiView {
             let stale = self.tree.for_cwd != lu.live.cwd
                 || self.tree.at_changes != changes
                 || self.tree.trusted != lu.live.trusted;
-            if (self.tree.data.is_none() || stale) && !self.tree.loading {
+            if (self.tree.git.is_none() || stale) && !self.tree.loading {
                 self.request_scan(cx);
             }
         }
@@ -428,48 +329,75 @@ impl TuiView {
         if cwd.is_empty() {
             return;
         }
+        // nothing of another folder's tree stays
+        if !self.tree.for_cwd.is_empty() && self.tree.for_cwd != cwd {
+            self.tree.reset();
+        }
         let epoch = self.tree.begin();
         let (dir, env, trusted) = (PathBuf::from(&cwd), lu.cfg.env.clone(), lu.live.trusted);
-        // Refresh lists the opened directories again; the first scan opens the parents of the changed files
-        let open: Option<Vec<String>> = self
-            .ts
-            .tree_init
-            .then(|| self.ts.tree_open.iter().cloned().collect());
         // WSL mode: the engine scans its own folder (a path of this machine would be the Windows view of it)
         let remote = lu.live.engine.clone().filter(|e| e.is_remote());
         let job = cx.background_spawn(async move {
-            if let Some(e) = remote {
-                return e
-                    .remote()
-                    .ok_or_else(|| "not a WSL engine".to_string())
-                    .and_then(|r| {
-                        let mut d = r.fs_list()?;
-                        let all = open.unwrap_or_else(|| dirs_of_changes(&d).into_iter().collect());
-                        d.load_open(&all, |dir| r.fs_list_dir(dir, 0).ok());
-                        Ok(d)
-                    })
-                    .unwrap_or_else(|why| ProjectData {
-                        loaded: true,
-                        note: Some(why),
+            let Some(e) = remote else {
+                return (tree::git_listing(&dir, &env, trusted), None);
+            };
+            match e
+                .remote()
+                .ok_or_else(|| "not a WSL engine".to_string())
+                .and_then(|r| r.fs_list())
+            {
+                Ok((git, root)) => (git, Some(root)),
+                Err(why) => (
+                    tree::GitListing {
+                        refused: Some(why),
                         ..Default::default()
-                    });
+                    },
+                    None,
+                ),
             }
-            project::scan_lazy(&dir, &env, trusted, open.as_deref())
         });
         cx.spawn(async move |this, cx| {
-            let d = job.await;
+            let (git, root) = job.await;
             this.update(cx, |t, cx| {
                 let now = t
                     .live
                     .as_ref()
                     .map(|l| l.live.cwd.clone())
                     .unwrap_or_default();
-                let open = (!t.ts.tree_init).then(|| dirs_of_changes(&d));
-                if t.tree.land(epoch, &now, d, cwd, changes, trusted)
-                    && let Some(open) = open
+                let refused = git.refused.is_some();
+                let Some(changed) = t.tree.land(epoch, &now, git, cwd, changes, trusted) else {
+                    return cx.notify();
+                };
+                if refused {
+                    return cx.notify();
+                }
+                // the first look opens the parents of the changed files
+                if !t.ts.tree_init
+                    && let Some(g) = &t.tree.git
                 {
-                    t.ts.tree_open = open;
+                    t.ts.tree_open = tree::changed_dirs(&g.listing).into_iter().collect();
                     t.ts.tree_init = true;
+                }
+                let force = std::mem::take(&mut t.tree.force) || changed;
+                if force {
+                    // a closed folder is read again when it is opened: its badges are of the old answer
+                    let open = &t.ts.tree_open;
+                    t.tree.dirs.retain(|d, _| d.is_empty() || open.contains(d));
+                }
+                match root {
+                    Some(root) => {
+                        t.tree.dirs.insert(
+                            String::new(),
+                            tree::DirState {
+                                list: Some(std::sync::Arc::new(root)),
+                                error: None,
+                            },
+                        );
+                    }
+                    None => t.load_dir(String::new(), force, cx),
+                }
+                for d in t.ts.tree_open.clone() {
+                    t.load_dir(d, force, cx);
                 }
                 cx.notify();
             })
@@ -478,57 +406,8 @@ impl TuiView {
         .detach();
     }
 
-    /// Reads the entries of the directory `dir` off the UI thread, when it is opened or when its "... more" row is
-    /// clicked (`append`: the next page, after the entries already listed).
-    fn list_dir(&mut self, dir: String, append: bool, cx: &mut Context<Self>) {
-        let (Some(lu), Some(d)) = (&self.live, &self.tree.data) else {
-            return;
-        };
-        let skip = if append { d.loaded(&dir) } else { 0 };
-        let (root, listing) = (PathBuf::from(&lu.live.cwd), d.listing.clone());
-        let (cwd, epoch) = (lu.live.cwd.clone(), self.tree.epoch);
-        let remote = lu.live.engine.clone().filter(|e| e.is_remote());
-        let name = dir.clone();
-        let job = cx.background_spawn(async move {
-            let why = match remote {
-                Some(e) => match e.remote().ok_or("not a WSL engine".to_string()) {
-                    Ok(r) => match r.fs_list_dir(&name, skip) {
-                        Ok(rows) => return rows,
-                        Err(why) => why,
-                    },
-                    Err(why) => why,
-                },
-                None => match project::children_rows(&root, &name, &listing, skip) {
-                    Some(rows) => return rows,
-                    None => "it is not a folder of the project any more".to_string(),
-                },
-            };
-            let depth = name.split('/').filter(|c| !c.is_empty()).count() as u16;
-            vec![project::notice_row(
-                depth,
-                &format!(
-                    "could not read this folder: {}",
-                    synthesis_harness::sanitize_for_display(&why)
-                ),
-            )]
-        });
-        cx.spawn(async move |this, cx| {
-            let rows = job.await;
-            this.update(cx, |t, cx| {
-                let same =
-                    t.tree.epoch == epoch && t.live.as_ref().is_some_and(|l| l.live.cwd == cwd);
-                if let (true, Some(d)) = (same, t.tree.data.as_mut()) {
-                    d.put_children(&dir, rows, append);
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
     /// A click on a file of the tree: select it and read it off the UI thread.
-    fn open_preview(&mut self, path: String, cx: &mut Context<Self>) {
+    pub(super) fn open_preview(&mut self, path: String, cx: &mut Context<Self>) {
         let Some(lu) = &self.live else { return };
         let root = PathBuf::from(&lu.live.cwd);
         self.ts.tree_sel = Some(path.clone());
@@ -575,6 +454,8 @@ impl TuiView {
         if self.previewing() || self.tree.loading {
             return;
         }
+        // Refresh trusts no modification time
+        self.tree.force = true;
         self.request_scan(cx);
         if self.ts.scm.open {
             self.request_scm(cx);
@@ -586,12 +467,7 @@ impl TuiView {
 
     /// Whether `path` names a file (not a directory) of the tree shown.
     fn is_file(&self, path: &str) -> bool {
-        self.tree.data.as_ref().is_some_and(|d| {
-            row_paths(d)
-                .iter()
-                .zip(&d.rows)
-                .any(|(p, r)| p == path && !r.dir && r.more == 0 && !r.notice)
-        })
+        self.tree.entry(path).is_some_and(|e| !e.dir)
     }
 
     /// The header of the tree column: the title (Refresh is in the viewer header).
@@ -621,26 +497,26 @@ impl TuiView {
         if self.previewing() {
             return false;
         }
-        let Some(d) = &self.tree.data else {
+        if self.tree.git.is_none() {
             return false;
-        };
-        let paths = row_paths(d);
-        let vis = visible_rows(d, &self.ts.tree_open);
-        let at = vis
-            .iter()
-            .position(|i| self.ts.tree_sel.as_deref() == Some(paths[*i].as_str()));
+        }
+        let vis = self.tree.visible(&self.ts.tree_open);
+        let at = self.ts.tree_sel.as_deref().and_then(|p| vis.index_of(p));
+        // the next entry that way (lines of text are stepped over)
         let next = match (at, down) {
-            (None, _) => vis.first(),
-            (Some(a), true) => vis.get(a + 1),
-            (Some(a), false) => a.checked_sub(1).and_then(|a| vis.get(a)),
+            (None, _) => (0..vis.len()).find_map(|i| Some((i, vis.path(i)?))),
+            (Some(a), true) => (a + 1..vis.len()).find_map(|i| Some((i, vis.path(i)?))),
+            (Some(a), false) => (0..a).rev().find_map(|i| Some((i, vis.path(i)?))),
         };
-        let Some(&i) = next else { return true };
-        let path = paths[i].clone();
-        if d.rows[i].dir || d.rows[i].more > 0 || d.rows[i].notice {
+        let Some((i, path)) = next else { return true };
+        self.ts
+            .tree_scroll
+            .scroll_to_item(i, gpui::ScrollStrategy::Nearest);
+        if self.is_file(&path) {
+            self.open_preview(path, cx);
+        } else {
             self.ts.tree_sel = Some(path);
             cx.notify();
-        } else {
-            self.open_preview(path, cx);
         }
         true
     }
@@ -688,25 +564,12 @@ impl TuiView {
 
     /// Enter on a row of the tree: what a click does (a folder opens or closes, a file is read for the preview).
     fn activate_row(&mut self, path: &str, cx: &mut Context<Self>) {
-        let Some(d) = &self.tree.data else { return };
-        let Some(r) = row_paths(d)
-            .iter()
-            .position(|p| p == path)
-            .map(|i| &d.rows[i])
-        else {
+        let Some(dir) = self.tree.entry(path).map(|e| e.dir) else {
             return;
         };
-        let (dir, more, notice) = (r.dir, r.more > 0, r.notice);
-        if notice || self.previewing() {
-        } else if more {
-            let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
-            self.list_dir(parent.to_string(), true, cx);
+        if self.previewing() {
         } else if dir {
-            if !self.ts.tree_open.remove(path) {
-                self.ts.tree_open.insert(path.to_string());
-                self.list_dir(path.to_string(), false, cx);
-            }
-            cx.notify();
+            self.toggle_dir(path, cx);
         } else {
             self.open_preview(path.to_string(), cx);
         }
@@ -719,7 +582,7 @@ impl TuiView {
 
     /// Whether the file explorer has read the tree (the offscreen shots wait for it).
     pub fn tree_loaded(&self) -> bool {
-        self.tree.data.is_some() && !self.tree.loading
+        self.tree.git.is_some() && !self.tree.loading && self.tree.reads.is_empty()
     }
 
     /// Selects `path` in the file explorer and reads it for the preview.
@@ -914,150 +777,18 @@ impl TuiView {
                 .child(body)
                 .into_any_element()
         };
-        let Some(d) = self.tree.data.as_ref() else {
+        let Some(g) = self.tree.git.as_ref() else {
             return shell(div().p(px(14.)).child(note(if self.tree.loading {
                 "reading the project..."
             } else {
                 "The project tree loads when this tab opens."
             })));
         };
-        if let Some(n) = &d.note {
+        if let Some(n) = &g.refused {
             return shell(
                 div()
                     .child(self.fx_header())
                     .child(div().p(px(14.)).child(note(n.clone()))),
-            );
-        }
-        let paths = row_paths(d);
-        let vis = visible_rows(d, &self.ts.tree_open);
-        let marks = super::explorer_git::folder_marks(d);
-        let mut rows = div().flex().flex_col().py(px(4.)).px(px(8.));
-        for i in vis {
-            let r = &d.rows[i];
-            let path = paths[i].clone();
-            let sel = self.ts.tree_sel.as_deref() == Some(path.as_str());
-            let open = self.ts.tree_open.contains(&path);
-            let ignored = r.status == Some('!') || d.listing.ignored.contains(&path);
-            let st = r
-                .status
-                .filter(|c| *c != '!')
-                .or_else(|| marks.get(&path).copied().filter(|_| r.dir))
-                .map(|c| {
-                    let own = r.status == Some(c);
-                    (
-                        if own {
-                            c.to_string()
-                        } else {
-                            "\u{25CF}".into()
-                        },
-                        hsla(super::explorer_git::badge_colour(c)),
-                    )
-                });
-            let click_path = path.clone();
-            let (dir, more, notice) = (r.dir, r.more > 0, r.notice);
-            let tag = if r.link {
-                Some("link")
-            } else if r.generated {
-                Some("generated")
-            } else {
-                None
-            };
-            rows = rows.child(
-                div()
-                    .id(("tree-row", i))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(px(21.))
-                    .pl(px(f32::from(r.depth) * 16.))
-                    .rounded(px(3.))
-                    .cursor_pointer()
-                    .text_color(if sel { strong() } else { text() })
-                    .when(sel, |d| d.bg(hsla(t::ELEVATED)))
-                    .hover(|d| d.bg(with_alpha(hsla(t::TEXT_STRONG), 0.05)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if notice {
-                            // text only
-                        } else if more {
-                            // the page after the entries listed, in the directory this row ends
-                            let parent = click_path.rsplit_once('/').map_or("", |(p, _)| p);
-                            this.list_dir(parent.to_string(), true, cx);
-                        } else if dir {
-                            if !this.ts.tree_open.remove(&click_path) {
-                                this.ts.tree_open.insert(click_path.clone());
-                                this.list_dir(click_path.clone(), false, cx);
-                            }
-                            cx.notify();
-                        } else {
-                            this.open_preview(click_path.clone(), cx);
-                        }
-                    }))
-                    .child(
-                        div()
-                            .w(px(10.))
-                            .flex_none()
-                            .text_size(px(10.))
-                            .text_color(dim())
-                            .child(if !dir {
-                                ""
-                            } else if open {
-                                "\u{25BE}"
-                            } else {
-                                "\u{25B8}"
-                            }),
-                    )
-                    .when(!more && !notice, |d| {
-                        d.child(icon(
-                            if dir { "folder" } else { "file" },
-                            14.,
-                            if dir { hsla(t::INFO) } else { dim() },
-                        ))
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_color(if more || notice || ignored {
-                                dim()
-                            } else if dir {
-                                hsla(t::INFO)
-                            } else if sel {
-                                strong()
-                            } else {
-                                text()
-                            })
-                            .child(synthesis_harness::sanitize_for_display(&r.name)),
-                    )
-                    .children(tag.map(|l| {
-                        div()
-                            .flex_none()
-                            .pr(px(6.))
-                            .text_size(px(10.))
-                            .text_color(dim())
-                            .child(l)
-                    }))
-                    .children(st.map(|(l, c)| {
-                        div()
-                            .pr(px(6.))
-                            .text_size(px(11.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(c)
-                            .child(l)
-                    })),
-            );
-        }
-        if d.rows.is_empty() {
-            rows = rows.child(note(
-                "No files to list yet: the project has no tracked or new files.",
-            ));
-        }
-        if d.truncated {
-            rows = rows.child(
-                div()
-                    .px(px(6.))
-                    .text_color(dim())
-                    .child("\u{2026} cut at the display limit"),
             );
         }
         let tree = div()
@@ -1068,23 +799,30 @@ impl TuiView {
             .flex_col()
             .border_r_1()
             .border_color(hsla(t::RULE))
-            .child(self.section_header(
-                "fx-files-head",
-                self.files_title(),
-                !self.ts.scm.files_shut,
-                cx,
-                |this, _, cx| this.toggle_files(cx),
-            ))
-            .when(!self.ts.scm.files_shut, |d| {
-                d.child(
-                    div()
-                        .id("fx-tree")
-                        .flex_1()
-                        .min_h(px(0.))
-                        .overflow_y_scroll()
-                        .child(rows),
+            .child(
+                self.section_header(
+                    "fx-files-head",
+                    self.files_title(),
+                    !self.ts.scm.files_shut,
+                    cx,
+                    |this, _, cx| this.toggle_files(cx),
                 )
-            })
+                .child(
+                    icon_btn(
+                        "fx-search".into(),
+                        "search",
+                        "Search file names".into(),
+                        dim(),
+                        None,
+                    )
+                    // the header under it opens and shuts the section
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.toggle_find(window, cx);
+                    })),
+                ),
+            )
+            .when(!self.ts.scm.files_shut, |d| d.child(self.tree_column(cx)))
             // owner-requested section (like VS Code): collapsed until opened
             .child(
                 self.section_header(
@@ -1401,84 +1139,44 @@ fn human_size(n: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::explorer_tree::Tree;
     use super::*;
-    use synthesis_view::project::TreeRow;
-
-    fn row(depth: u16, name: &str, dir: bool, status: Option<char>) -> TreeRow {
-        TreeRow {
-            depth,
-            name: name.into(),
-            dir,
-            status,
-            ..Default::default()
-        }
-    }
-
-    fn of(rows: Vec<TreeRow>) -> ProjectData {
-        ProjectData {
-            loaded: true,
-            rows,
-            ..Default::default()
-        }
-    }
 
     #[test]
-    fn a_scan_of_a_folder_no_longer_shown_does_not_leave_the_tab_reading_for_ever() {
-        let mut t = Tree::default();
-        let e = t.begin();
-        assert!(t.loading);
-        assert!(!t.land(e, "/b", of(vec![]), "/a".into(), 0, true));
-        assert!(
-            !t.loading && t.data.is_none(),
-            "dropped, and the next tick may scan again"
-        );
-    }
-
-    #[test]
-    fn a_scan_that_began_under_another_session_is_dropped() {
+    fn a_scan_of_the_session_left_is_dropped_and_one_of_this_session_lands() {
+        let git = |note: &str| tree::GitListing {
+            notes: vec![note.into()],
+            ..Default::default()
+        };
         let mut t = Tree::default();
         // session A starts a scan, the person switches to B before it ends
         let a = t.begin();
         t.reset();
-        assert!(t.data.is_none() && !t.loading);
+        assert!(t.git.is_none() && !t.loading);
         let b = t.begin();
         assert_ne!(a, b);
         // A's result lands late: nothing changes, B is still loading
-        assert!(!t.land(
-            a,
-            "/b",
-            of(vec![row(0, "a.rs", false, None)]),
-            "/b".into(),
-            0,
-            true
-        ));
-        assert!(t.data.is_none() && t.loading);
+        assert_eq!(t.land(a, "/b", git("a"), "/b".into(), 0, true), None);
+        assert!(t.git.is_none() && t.loading);
         // B's own result is kept
-        assert!(t.land(
-            b,
-            "/b",
-            of(vec![row(0, "b.rs", false, None)]),
-            "/b".into(),
-            0,
-            true
-        ));
-        assert!(t.data.as_ref().is_some_and(|d| d.rows[0].name == "b.rs") && !t.loading);
+        assert_eq!(t.land(b, "/b", git("b"), "/b".into(), 0, true), Some(true));
+        assert!(t.git.as_ref().is_some_and(|g| g.notes == ["b"]) && !t.loading);
         assert_eq!(t.for_cwd, "/b");
+        // the same answer again is no change
+        let b2 = t.begin();
+        assert_eq!(
+            t.land(b2, "/b", git("b"), "/b".into(), 1, true),
+            Some(false)
+        );
         // the same session with another folder (a result for a folder no longer shown) is dropped too
         let c = t.begin();
-        assert!(!t.land(c, "/c", of(vec![]), "/b".into(), 0, true));
+        assert_eq!(t.land(c, "/c", git("c"), "/b".into(), 0, true), None);
+        assert!(!t.loading);
         // back to A: a fresh scan, B's tree is gone
         t.reset();
-        assert!(t.data.is_none() && t.for_cwd.is_empty());
+        assert!(t.git.is_none() && t.for_cwd.is_empty());
         let a2 = t.begin();
-        assert!(t.land(
-            a2,
-            "/a",
-            of(vec![row(0, "a.rs", false, None)]),
-            "/a".into(),
-            0,
-            true
-        ));
+        assert!(t.land(a2, "/a", git("a"), "/a".into(), 0, true).is_some());
         assert_eq!(t.for_cwd, "/a");
     }
 
@@ -1492,111 +1190,6 @@ mod tests {
         ] {
             assert!(preview_note(tab).starts_with("Open this session"));
         }
-    }
-
-    fn data() -> ProjectData {
-        ProjectData {
-            loaded: true,
-            rows: vec![
-                row(0, "src", true, None),
-                row(1, "lib", true, None),
-                row(2, "a.rs", false, Some('M')),
-                row(1, "main.rs", false, None),
-                row(0, "tests", true, None),
-                row(1, "t.rs", false, None),
-                row(0, "README.md", false, None),
-            ],
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn row_paths_follow_the_depth() {
-        let p = row_paths(&data());
-        assert_eq!(
-            p,
-            [
-                "src",
-                "src/lib",
-                "src/lib/a.rs",
-                "src/main.rs",
-                "tests",
-                "tests/t.rs",
-                "README.md"
-            ]
-        );
-    }
-
-    #[test]
-    fn only_open_directories_show_their_rows() {
-        let d = data();
-        assert_eq!(visible_rows(&d, &HashSet::new()), [0, 4, 6]);
-        let open: HashSet<String> = ["src".to_string()].into();
-        assert_eq!(visible_rows(&d, &open), [0, 1, 3, 4, 6]);
-        let open: HashSet<String> = ["src".to_string(), "src/lib".to_string()].into();
-        assert_eq!(visible_rows(&d, &open), [0, 1, 2, 3, 4, 6]);
-    }
-
-    #[test]
-    fn changed_files_open_their_directories() {
-        let o = dirs_of_changes(&data());
-        assert_eq!(o, ["src".to_string(), "src/lib".to_string()].into());
-    }
-
-    #[test]
-    fn opening_directories_lists_them_and_a_huge_closed_one_costs_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let w = dir.path();
-        std::fs::create_dir_all(w.join("crates/x/src")).unwrap();
-        std::fs::write(w.join("crates/x/src/lib.rs"), "x").unwrap();
-        std::fs::create_dir_all(w.join("target/debug")).unwrap();
-        std::fs::write(
-            w.join("target/CACHEDIR.TAG"),
-            "Signature: 8a477f597d28d172789f06886806bc55\n",
-        )
-        .unwrap();
-        std::fs::create_dir_all(w.join("big")).unwrap();
-        for i in 0..(project::DIR_ROWS + 5) {
-            std::fs::write(w.join(format!("big/f{i:05}")), "").unwrap();
-        }
-        let env = synthesis_config::Env::from_pairs::<&str, &str>([]);
-        let mut d = project::scan_lazy(w, &env, false, Some(&[]));
-        let mut open: HashSet<String> = HashSet::new();
-        let shown = |d: &ProjectData, open: &HashSet<String>| -> Vec<String> {
-            let p = row_paths(d);
-            visible_rows(d, open)
-                .into_iter()
-                .map(|i| p[i].clone())
-                .collect()
-        };
-        assert_eq!(shown(&d, &open), ["big", "crates", "target"]);
-        // a click opens a directory and lists it (what `list_dir` does off the thread)
-        for dir in ["crates", "crates/x", "crates/x/src"] {
-            open.insert(dir.into());
-            let rows = project::children_rows(w, dir, &d.listing, 0).unwrap();
-            d.put_children(dir, rows, false);
-        }
-        assert_eq!(
-            shown(&d, &open),
-            [
-                "big",
-                "crates",
-                "crates/x",
-                "crates/x/src",
-                "crates/x/src/lib.rs",
-                "target"
-            ]
-        );
-        // `target` is a closed, labelled row; opening it lists it, nothing else changes
-        assert!(d.rows.iter().any(|r| r.name == "target" && r.generated));
-        // the cut directory ends in a "more" row whose parent is the directory to page
-        open.insert("big".into());
-        let rows = project::children_rows(w, "big", &d.listing, 0).unwrap();
-        d.put_children("big", rows, false);
-        let all = shown(&d, &open);
-        let more = all.iter().find(|p| p.starts_with("big/\u{2026}")).unwrap();
-        assert_eq!(more.rsplit_once('/').map(|(p, _)| p), Some("big"));
-        assert_eq!(d.loaded("big"), project::DIR_ROWS);
     }
 
     #[test]

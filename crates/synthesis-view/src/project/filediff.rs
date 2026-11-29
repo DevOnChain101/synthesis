@@ -443,12 +443,11 @@ mod tests {
         std::fs::write(&cfg, c).unwrap();
         let e = file_diff(d.path(), &env(), true, "a.txt", &Default::default()).unwrap_err();
         assert!(e.contains("git was not run"), "{e}");
-        let l = crate::project::scan_lazy(d.path(), &env(), true, None);
+        let l = crate::project::tree::git_listing(d.path(), &env(), true);
         assert!(!l.listing.git && l.listing.status.is_empty());
         assert!(
-            l.rows
-                .iter()
-                .any(|r| r.notice && r.name.contains("git was not run"))
+            l.notes.iter().any(|n| n.contains("git was not run")),
+            "{l:?}"
         );
     }
 
@@ -558,10 +557,10 @@ mod tests {
         std::fs::write(w.join(".gitattributes"), "*.txt diff=evil filter=evil\n").unwrap();
         std::fs::write(w.join("a.txt"), "changed\n").unwrap();
         std::fs::write(w.join("new.txt"), "new\n").unwrap();
-        let listing = crate::project::scan_lazy(w, &env(), true, None);
+        let listing = crate::project::tree::git_listing(w, &env(), true);
         let diff = file_diff(w, &env(), true, "a.txt", &Default::default());
         assert!(!marker.exists(), "a program of the repository ran");
-        assert!(listing.listing.git, "{:?}", listing.note);
+        assert!(listing.listing.git, "{listing:?}");
         assert!(diff.is_ok(), "{diff:?}");
     }
 }
