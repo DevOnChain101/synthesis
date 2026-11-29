@@ -666,6 +666,18 @@ impl BrowserPane {
         });
     }
 
+    /// Puts a new frame (or, `false`, none) in the slot as the pump does, from any thread (tests).
+    #[cfg(test)]
+    pub fn test_slot(&self) -> impl Fn(bool) -> Option<Arc<RenderImage>> + Send + use<> {
+        let shared = self.shared.clone();
+        move |on| {
+            let d = on.then(|| decode(&sample_jpeg(8, 8)).expect("sample"));
+            let image = d.as_ref().map(|d| d.image.clone());
+            lock(&shared).frame = d;
+            image
+        }
+    }
+
     /// A fake browser showing a page titled `title`, with a frame (tests).
     #[cfg(test)]
     pub fn test_page(&mut self, title: &str, h: &Handle) {
