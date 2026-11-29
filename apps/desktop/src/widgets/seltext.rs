@@ -23,13 +23,13 @@ impl SelText {
         let text = text.into();
         Self {
             id: id.into(),
-            styled: StyledText::new(text.clone()),
+            styled: super::syntax::code(&text, []),
             text,
         }
     }
 
     pub fn highlights(mut self, h: Vec<(Range<usize>, HighlightStyle)>) -> Self {
-        self.styled = self.styled.with_highlights(h);
+        self.styled = super::syntax::code(&self.text, h);
         self
     }
 }

@@ -100,7 +100,7 @@ pub fn render(a: Args) -> Result<(), Err> {
     cx.update(|cx| {
         gpui_component::init(cx);
         crate::ui::register_fonts(cx);
-        crate::theme::apply("JetBrains Mono", cx);
+        crate::theme::apply(cx);
     });
     let win = cx.open_window(size(px(a.w), px(a.h)), |window, cx| {
         let tui = cx.new(|_| TuiView::new(0., Hidden::default()));

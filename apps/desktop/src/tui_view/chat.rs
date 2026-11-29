@@ -71,21 +71,37 @@ fn notices_only(rows: &[super::driver::Row], items: &[Item]) -> Option<Option<(b
 /// Left edge of what sits under a speaker's text: the row's 10px padding, the 34px avatar column, the 10px gap.
 pub(super) const INDENT: f32 = 54.;
 
-/// Characters of monospace text (7.5 px each) that fit in `avail` px.
+/// The terminal cells (7.5 px each) a tool card is shaped to in `avail` px. Cells are the card's unit
+/// (`synthesis_view::toolview`, shared with the CLI); proportional text takes less, a drawing exactly this.
 pub(super) fn cols_for(avail: f32) -> usize {
     ((avail / 7.5) as usize).max(20)
 }
 
-/// `text` as the rows it takes on screen: split at line ends, each line cut every `cols` characters, so
-/// one very long line counts as the rows it fills.
-fn wrap_rows(text: &str, cols: usize) -> Vec<String> {
+/// The narrowest an output row is wrapped to.
+const MIN_ROW_W: f32 = 150.;
+
+/// `text` as the rows it takes on screen: split at line ends, each line cut where its text would pass
+/// `avail` px, so one very long line counts as the rows it fills.
+fn wrap_rows(text: &str, avail: f32) -> Vec<String> {
+    let avail = avail.max(MIN_ROW_W);
     let mut out = vec![];
     for l in text.replace("\r\n", "\n").replace('\r', "\n").lines() {
-        let cs: Vec<char> = l.chars().collect();
-        if cs.is_empty() {
-            out.push(String::new());
+        let mono = crate::brand::mono_ranges(l).first().map_or(0, |r| r.end);
+        let (mut from, mut w) = (0, 0.);
+        for (i, c) in l.char_indices() {
+            let cw = 12.5
+                * if i < mono {
+                    crate::brand::FALLBACK_EM
+                } else {
+                    crate::brand::char_em(c)
+                };
+            if w + cw > avail && i > from {
+                out.push(l[from..i].to_string());
+                (from, w) = (i, 0.);
+            }
+            w += cw;
         }
-        out.extend(cs.chunks(cols).map(|c| c.iter().collect::<String>()));
+        out.push(l[from..].to_string());
     }
     out
 }
@@ -122,9 +138,7 @@ fn msg(avatar: Div, who: &str, who_colour: gpui::Hsla, time: &str, body: Div) ->
                         .flex()
                         .items_baseline()
                         .gap(px(10.))
-                        .child(
-                            tracked(who, 12.5, 0.06, who_colour).font_weight(FontWeight::SEMIBOLD),
-                        )
+                        .child(tracked(who, 12.5, 0.06, who_colour).font_weight(FontWeight::MEDIUM))
                         .child(div().text_color(dim()).child(time.to_string())),
                 )
                 .child(body),
@@ -260,7 +274,7 @@ impl TuiView {
                                 .items_center()
                                 .gap(px(6.))
                                 .text_color(hsla(t::ACCENT))
-                                .font_weight(FontWeight::BOLD)
+                                .font_weight(FontWeight::MEDIUM)
                                 .child(super::panels::dot(hsla(t::ACCENT), live))
                                 .child(format!("@{}", a.name)),
                         )
@@ -320,7 +334,7 @@ impl TuiView {
                                             } else {
                                                 e.text.clone()
                                             },
-                                            cols_for(w - 60.),
+                                            w - 60.,
                                         )
                                         .into_iter()
                                         .map(|l| (l, c, None))
@@ -574,7 +588,7 @@ impl TuiView {
             .child(
                 div()
                     .text_color(strong())
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .child("Plan"),
             )
             .children(steps.iter().enumerate().map(|(n, s)| {
@@ -689,7 +703,7 @@ impl TuiView {
                     .child(
                         self.clamped(
                             format!("row-{idx}"),
-                            wrap_rows(summary, cols_for(self.centre_w - INDENT - 40.))
+                            wrap_rows(summary, self.centre_w - INDENT - 40.)
                                 .into_iter()
                                 .map(|l| (l, dim(), None))
                                 .collect(),
@@ -725,7 +739,7 @@ impl TuiView {
             }
             Item::Notice { warning, text: s } => {
                 let c = if *warning { hsla(t::WARN) } else { dim() };
-                let rows = wrap_rows(s, cols_for(self.centre_w - INDENT - 40.));
+                let rows = wrap_rows(s, self.centre_w - INDENT - 40.);
                 self.clamped(
                     format!("row-{idx}"),
                     rows.into_iter().map(|l| (l, c, None)).collect(),
@@ -752,7 +766,7 @@ impl TuiView {
             Item::Internal(s) => self
                 .clamped(
                     format!("row-{idx}"),
-                    wrap_rows(s, cols_for(self.centre_w - INDENT - 40.))
+                    wrap_rows(s, self.centre_w - INDENT - 40.)
                         .into_iter()
                         .map(|l| (l, dim(), None))
                         .collect(),
@@ -779,7 +793,7 @@ impl TuiView {
                     .child(
                         self.clamped(
                             format!("row-{idx}"),
-                            wrap_rows(checks, cols_for(self.centre_w - INDENT - 40.))
+                            wrap_rows(checks, self.centre_w - INDENT - 40.)
                                 .into_iter()
                                 .map(|l| (l, dim(), None))
                                 .collect(),
@@ -863,7 +877,6 @@ impl TuiView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let motion = self.live.as_ref().is_some_and(|lu| lu.cfg.tui.motion);
-        let cols = cols_for(self.centre_w - INDENT - 40.);
         let finished = rows
             .iter()
             .filter(|r| r.state != CheckState::Running)
@@ -935,7 +948,7 @@ impl TuiView {
                                 div().pl(px(20.)).child(
                                     self.clamped(
                                         format!("row-{idx}-{i}"),
-                                        wrap_rows(&r.tail, cols.saturating_sub(3).max(20))
+                                        wrap_rows(&r.tail, self.centre_w - INDENT - 40. - 22.5)
                                             .into_iter()
                                             .map(|l| (l, dim(), None))
                                             .collect(),
@@ -1003,7 +1016,7 @@ impl TuiView {
         } else {
             "chevron-right"
         };
-        let gutter_w = card.gutter as f32 * 7.5 + 10.;
+        let gutter_w = card.gutter as f32 * crate::brand::DIGIT_EM * 12.5 + 10.;
         let mut head = div()
             .id(("tool-head", idx))
             .debug_selector({
@@ -1025,7 +1038,7 @@ impl TuiView {
                 div()
                     .flex_none()
                     .text_color(kind_col)
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .child(tool_title(name)),
             )
             .child(
@@ -1674,9 +1687,13 @@ fn block_cursor(
             if !blink_on(ms) {
                 return;
             }
-            // a terminal block: one cell wide and as high as the text's whole line box
+            // a terminal block: as wide as the char under it (half an em at least) and as high as the line box
+            let under = st.value()[cur.min(len)..].chars().next();
+            let em = under
+                .filter(|c| !c.is_control())
+                .map_or(0.5, |c| crate::brand::char_em(c).max(0.5));
             let ts = window.text_style();
-            let w = ts.font_size.to_pixels(window.rem_size()) * 0.6;
+            let w = ts.font_size.to_pixels(window.rem_size()) * em;
             window.paint_quad(gpui::fill(
                 gpui::Bounds::new(cb.origin, gpui::size(w, cb.size.height)),
                 hsla(t::PEARL),
@@ -1735,11 +1752,12 @@ pub fn input_box(
         )
 }
 
-/// The assistant's markdown: body text stays as it is, only key points stand out. Headings and `**bold**` are in the
-/// light accent (`with_strong`, the vendored gpui-base patch), a
-/// table's header row is centred, bold in the strong text colour on the elevated ground, inline `code` is amber on the elevated
-/// ground. (gpui-component 0.8.1 has no hook for the colour of headings, so this renders through
-/// `gpui_base::TextView` with the style the component would have derived.)
+/// The assistant's markdown, quiet (owner decision 2026-11-29, "bold is overused"): `**bold**` is Medium in the
+/// strong text colour (so a line that is bold from end to end is no wall), headings are SemiBold in that colour,
+/// a table's header row is centred, Medium on the elevated ground, inline `code` is amber on the elevated ground.
+/// The one place of the style: a view that wants another chains on the result. (gpui-component 0.8.1 has no hook
+/// for the colour of headings, so this renders through `gpui_base::TextView` with the style the component would
+/// have derived.)
 pub(crate) fn assistant_style(theme: &gpui_component::Theme) -> gpui_base::TextViewStyle {
     // the component's own base style (gpui-component `base_text_view_style` is crate-private)
     let radius = theme.semantic_tokens().radius.md;
@@ -1763,7 +1781,7 @@ pub(crate) fn assistant_style(theme: &gpui_component::Theme) -> gpui_base::TextV
         .with_table(table)
         .with_table_head(
             gpui::StyleRefinement::default()
-                .font_weight(FontWeight::BOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(strong())
                 .bg(hsla(t::ELEVATED)),
         )
@@ -1772,8 +1790,13 @@ pub(crate) fn assistant_style(theme: &gpui_component::Theme) -> gpui_base::TextV
             background_color: Some(hsla(t::ELEVATED)),
             ..Default::default()
         })
-        .with_heading(|_| gpui::StyleRefinement::default().text_color(hsla(t::ACCENT_LIGHT)))
-        .with_strong(hsla(t::ACCENT_LIGHT))
+        .with_heading(|_| {
+            gpui::StyleRefinement::default()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(strong())
+        })
+        .with_strong(strong())
+        .with_strong_weight(FontWeight::MEDIUM)
         .with_centered_table_head()
         .with_dark(theme.is_dark())
 }
@@ -1828,20 +1851,22 @@ mod tests {
     }
 
     #[test]
-    fn bold_is_light_accent_and_the_default_keeps_the_body_colour() {
+    fn bold_is_medium_in_the_strong_colour() {
         let st = assistant_style(&gpui_component::Theme::default());
-        assert_eq!(st.strong(), Some(hsla(t::ACCENT_LIGHT)));
+        assert_eq!(st.strong(), Some(strong()));
+        assert_eq!(st.strong_weight(), Some(FontWeight::MEDIUM));
         assert_eq!(gpui_base::TextViewStyle::default().strong(), None);
         assert!(st.centers_table_head());
         assert!(!gpui_base::TextViewStyle::default().centers_table_head());
     }
 
     #[test]
-    fn headings_are_light_accent_at_every_level_and_keep_their_size() {
+    fn headings_are_semibold_and_neutral_at_every_level_and_keep_their_size() {
         let st = assistant_style(&gpui_component::Theme::default());
         for lvl in 1..=6 {
             let h = st.heading(lvl);
-            assert_eq!(h.text.color, Some(hsla(t::ACCENT_LIGHT)), "h{lvl}");
+            assert_eq!(h.text.color, Some(strong()), "h{lvl}");
+            assert_eq!(h.text.font_weight, Some(FontWeight::SEMIBOLD), "h{lvl}");
             assert_eq!(
                 h.text.font_size, None,
                 "h{lvl}: the size stays the Base default"
@@ -1894,11 +1919,18 @@ mod tests {
 
     #[test]
     fn wrap_rows_counts_what_a_line_takes_on_screen() {
-        assert_eq!(wrap_rows("a\r\nb\n\nc", 10), ["a", "b", "", "c"]);
-        // a one-line file as long as ten rows is ten rows, not one
-        assert_eq!(wrap_rows(&"x".repeat(100), 10).len(), 10);
-        assert_eq!(wrap_rows("a\rb", 10), ["a", "b"]);
-        assert!(wrap_rows("", 10).is_empty());
+        assert_eq!(wrap_rows("a\r\nb\n\nc", 200.), ["a", "b", "", "c"]);
+        // proportional: the same width takes more narrow chars than wide ones, and every row fits it
+        let (i, w) = (
+            wrap_rows(&"i".repeat(200), 200.),
+            wrap_rows(&"W".repeat(200), 200.),
+        );
+        assert!(i.len() < w.len() && i.concat().len() == 200, "{i:?} {w:?}");
+        assert!(w.iter().all(|r| crate::brand::text_w(r, 12.5) <= 200.));
+        // a drawing is measured in the fallback monospace (7.5 px a char)
+        assert_eq!(wrap_rows(&"\u{2500}".repeat(40), 151.).len(), 2);
+        assert_eq!(wrap_rows("a\rb", 200.), ["a", "b"]);
+        assert!(wrap_rows("", 200.).is_empty());
     }
 
     #[test]

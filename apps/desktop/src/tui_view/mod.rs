@@ -57,10 +57,8 @@ pub(crate) fn with_alpha_white(a: f32) -> Hsla {
     chrome::with_alpha(gpui::white(), a)
 }
 
-/// The TUI view's font: `cli.html` `--mono` (bundled Fira Code, SIL OFL), at weight 400 (Regular; owner decision 2026-11-10, `cli.html` used 500).
 /// Tools & Skills body: five 21.4px rows (`li` 1+19.4+1) and the 2px top and 6px bottom padding; the rest scrolls.
 const TOOLS_MAX_H: f32 = 5. * 21.4 + 8.;
-pub const MONO: &str = crate::brand::MONO_FONT;
 
 /// Icons the view draws (checked by a test).
 pub const ICONS: [&str; 28] = [
@@ -724,7 +722,7 @@ impl TuiView {
                                 div()
                                     .w(px(8.))
                                     .flex_none()
-                                    .font_weight(FontWeight::BOLD)
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(hsla(t::ACCENT))
                                     .child(if on { "*" } else { "" }),
                             )
@@ -1199,7 +1197,7 @@ impl Render for TuiView {
                 .flex_col()
                 .overflow_hidden()
                 .bg(crate::theme::ground())
-                .font_family(MONO)
+                .font(crate::brand::ui_font())
                 .font_weight(FontWeight::NORMAL)
                 .text_size(px(12.5))
                 .line_height(gpui::relative(1.55))
@@ -1289,7 +1287,7 @@ impl Render for TuiView {
             .flex_col()
             .overflow_hidden()
             .bg(crate::theme::ground())
-            .font_family(MONO)
+            .font(crate::brand::ui_font())
             .font_weight(FontWeight::NORMAL)
             .text_size(px(12.5))
             .line_height(gpui::relative(1.55))

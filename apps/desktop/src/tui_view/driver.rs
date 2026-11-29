@@ -2637,14 +2637,14 @@ impl TuiView {
                 } else {
                     "on "
                 };
-                t += &format!("\n  {on}  {k:<9} {name}");
+                t += &format!("\n  {on} \u{b7} {k} \u{b7} {name}");
             }
             for (name, why) in ALWAYS {
-                t += &format!("\n  on   {name}: {why}");
+                t += &format!("\n  on \u{b7} {name}: {why}");
             }
             let on = |f: bool| if f { "on " } else { "off" };
             t += &format!(
-                "\n  {}  focus     only the chat and its sub-agent view (the panels above keep their state)\n  {}  header    the title strip\n  {}  footer    the key-hint bar",
+                "\n  {} \u{b7} focus \u{b7} only the chat and its sub-agent view (the panels above keep their state)\n  {} \u{b7} header \u{b7} the title strip\n  {} \u{b7} footer \u{b7} the key-hint bar",
                 on(self.hidden.focus),
                 on(!self.hidden.header),
                 on(!self.hidden.footer),

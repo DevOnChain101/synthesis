@@ -634,7 +634,7 @@ impl Render for Shell {
             // only a view that paints no ground of its own gets the shell's (two stacked translucent grounds read darker)
             .when(self.under_view() != View::Tui, |d| d.bg(theme::ground()))
             .text_size(px(13.))
-            .font_family(brand::UI_FONT)
+            .font(brand::ui_font())
             .on_key_down(cx.listener(|s, ev: &gpui::KeyDownEvent, window, cx| {
                 let k = &ev.keystroke;
                 if !k.modifiers.secondary(cx) {
@@ -664,16 +664,22 @@ impl Render for Shell {
     }
 }
 
-/// The bundled fonts: the UI sans and the TUI view's monospace (SIL OFL, `assets/fonts`).
+/// The bundled fonts: Inter and its fallback monospace (SIL OFL, `assets/fonts`).
 pub fn register_fonts(cx: &App) {
-    let fonts: [&'static [u8]; 7] = [
-        include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
+    // markdown's own code blocks (the plan dialog, a rendered .md file): indentation and drawings as elsewhere
+    gpui_base::text::CODE_FONT_RANGES.get_or_init(|| {
+        |code| {
+            brand::mono_ranges(code)
+                .into_iter()
+                .map(|r| (r, brand::FALLBACK_FONT.into()))
+                .collect()
+        }
+    });
+    let fonts: [&'static [u8]; 4] = [
         brand::UI_FONT_FILES[0],
         brand::UI_FONT_FILES[1],
         brand::UI_FONT_FILES[2],
-        brand::MONO_FONT_FILES[0],
-        brand::MONO_FONT_FILES[1],
-        brand::MONO_FONT_FILES[2],
+        brand::FALLBACK_FONT_FILE,
     ];
     if let Err(e) = cx
         .text_system()
@@ -1140,7 +1146,7 @@ mod tests {
         let _g = theme::opacity_guard();
         cx.update(|cx| {
             gpui_component::init(cx);
-            theme::apply("JetBrains Mono", cx);
+            theme::apply(cx);
         });
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();

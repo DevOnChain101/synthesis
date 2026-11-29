@@ -4,6 +4,12 @@ use gpui::{HighlightStyle, Hsla, Rems, StyleRefinement, rems};
 
 use crate::ColorTokens;
 
+/// (synthesis patch) The byte ranges of a code block's text that take another font family; set once by the
+/// application. Unset: nothing changes.
+pub static CODE_FONT_RANGES: std::sync::OnceLock<
+    fn(&str) -> Vec<(std::ops::Range<usize>, gpui::SharedString)>,
+> = std::sync::OnceLock::new();
+
 /// TextViewStyle used to customize the style for [`super::TextView`].
 ///
 /// The fields are private because this type crosses the `gpui-base` seam:
@@ -37,6 +43,8 @@ pub struct TextViewStyle {
     table_background: Option<Hsla>,
     /// Text color of bold runs; `None` keeps the surrounding color. (synthesis patch)
     strong: Option<Hsla>,
+    /// The weight of bold runs; `None`: bold. (synthesis patch)
+    strong_weight: Option<gpui::FontWeight>,
     /// Centre the header cells whatever the column alignment. (synthesis patch)
     center_table_head: bool,
     is_dark: bool,
@@ -63,6 +71,7 @@ impl PartialEq for TextViewStyle {
             && self.blockquote_style == other.blockquote_style
             && self.table_background == other.table_background
             && self.strong == other.strong
+            && self.strong_weight == other.strong_weight
             && self.center_table_head == other.center_table_head
             && self.is_dark == other.is_dark
     }
@@ -111,6 +120,7 @@ impl TextViewStyle {
             blockquote_style: StyleRefinement::default(),
             table_background: None,
             strong: None,
+            strong_weight: None,
             center_table_head: false,
             is_dark,
         }
@@ -194,6 +204,17 @@ impl TextViewStyle {
     pub fn with_strong(mut self, color: Hsla) -> Self {
         self.strong = Some(color);
         self
+    }
+
+    /// Sets the font weight of bold runs (synthesis patch).
+    pub fn with_strong_weight(mut self, weight: gpui::FontWeight) -> Self {
+        self.strong_weight = Some(weight);
+        self
+    }
+
+    /// The weight of bold runs, if set (synthesis patch).
+    pub fn strong_weight(&self) -> Option<gpui::FontWeight> {
+        self.strong_weight
     }
 
     /// Centres the header cells of tables; body cells keep the column alignment (synthesis patch).

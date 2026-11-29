@@ -13,7 +13,6 @@ use gpui::{
 use synthesis_cli_ui_render::theme as t;
 use synthesis_view::pulse::{Act, Node, toward_core};
 
-use super::MONO;
 use super::sample::{Core, NodeState, Pos, Snapshot, TopoNode};
 use crate::widgets::chrome::{icon, tracked};
 use crate::{brand, theme::hsla};
@@ -493,7 +492,7 @@ pub struct CardFit {
     pub line_size: f32,
     pub icon: f32,
     /// Characters of the (upper-case) title that fit; longer ones are cut with an ellipsis, 0 hides it.
-    pub name_max: usize,
+    pub name_max: f32,
     /// Detail lines shown, and how many rows each may wrap to.
     pub lines: usize,
     pub clamp: usize,
@@ -527,7 +526,7 @@ pub fn card_fit(mode: Mode, tmin: bool, w: f32, h: f32) -> CardFit {
     let room = (w - card_inset(mode)).max(0.);
     // icon and gap; a T row also reserves the 6px marker dot and its gap
     let head = icon + if mode == Mode::T { 6. + 5. + 5. } else { 6. };
-    let name_max = ((room - head) / (title_size * 0.63)).floor().max(0.) as usize;
+    let name_max = (room - head).max(0.);
     if mode == Mode::T {
         // the detail goes after the title with an 8px gap and shows only if a few characters of it fit
         return CardFit {
@@ -559,27 +558,43 @@ pub fn card_fit(mode: Mode, tmin: bool, w: f32, h: f32) -> CardFit {
     }
 }
 
-/// The title as shown: "USER & PROMPT" gives way to "USER" before it is cut with an ellipsis.
-fn card_name(title: &str, max: usize) -> String {
+/// The tracking of a card title (em).
+const NAME_TRACK: f32 = 0.03;
+
+/// The width a card title takes at `size` px.
+pub fn name_w(name: &str, size: f32) -> f32 {
+    crate::brand::text_w(name, size) + name.chars().count() as f32 * size * NAME_TRACK
+}
+
+/// The title as shown in `max` px: "USER & PROMPT" gives way to "USER" before it is cut with an ellipsis.
+fn card_name(title: &str, size: f32, max: f32) -> String {
     let mut name = title.to_uppercase();
-    if name.chars().count() > max
+    if name_w(&name, size) > max
         && let Some((head, _)) = name.split_once(" & ")
     {
         name = head.to_string();
     }
-    if name.chars().count() > max {
-        name = match max {
-            0 => String::new(),
-            _ => name.chars().take(max - 1).collect::<String>() + "\u{2026}",
-        };
+    if name_w(&name, size) > max {
+        let mut used = name_w("\u{2026}", size);
+        let fits = used <= max;
+        name = name
+            .chars()
+            .take_while(|c| {
+                used += size * (crate::brand::char_em(*c) + NAME_TRACK);
+                used <= max
+            })
+            .collect();
+        if fits {
+            name.push('\u{2026}');
+        }
     }
     name
 }
 
 /// Width and height in px of what the card lays out (detail lines truncate, so they add no minimum width).
-pub fn card_content(mode: Mode, f: &CardFit, name_chars: usize) -> (f32, f32) {
+pub fn card_content(mode: Mode, f: &CardFit, name_w: f32) -> (f32, f32) {
     let head = f.icon + if mode == Mode::T { 6. + 5. + 5. } else { 6. };
-    let w = head + name_chars as f32 * f.title_size * 0.63;
+    let w = head + name_w;
     let a = mode == Mode::A;
     let lh = f.line_size * if a { 1.45 } else { 1.35 };
     let title_h = f
@@ -608,9 +623,8 @@ fn card(n: &TopoNode, r: R, mode: Mode, tmin: bool, lvl: f32) -> AnyElement {
         .h(px(r.h))
         .flex()
         .overflow_hidden()
-        .font_family(MONO)
         .text_color(hsla(t::TEXT));
-    let name = card_name(&n.title, fit.name_max);
+    let name = card_name(&n.title, title_size, fit.name_max);
     let title = div()
         .flex()
         .items_center()
@@ -632,12 +646,12 @@ fn card(n: &TopoNode, r: R, mode: Mode, tmin: bool, lvl: f32) -> AnyElement {
             )
         })
         .child(icon(node_icon(n.pos), ic, col))
-        .child(tracked(&name, title_size, 0.03, col));
+        .child(tracked(&name, title_size, NAME_TRACK, col));
     // detail lines wrap to two rows when the height has room, else they are cut to one
     let clamp = fit.clamp;
     // a T row shows its detail only when a few characters of it fit after the title
     let t_room =
-        r.w - card_inset(Mode::T) - (card_content(mode, &fit, name.chars().count()).0) - 8.;
+        r.w - card_inset(Mode::T) - (card_content(mode, &fit, name_w(&name, title_size)).0) - 8.;
     let nlines = if mode == Mode::T && t_room < 3. * line_size * 0.6 {
         0
     } else {
@@ -809,29 +823,32 @@ pub fn core_layout(mode: Mode, w: f32, h: f32, large: bool, ch: CoreChars) -> Co
 /// Width and height in px of the content `l` lays out in the core card (what the painter builds).
 pub fn core_content(mode: Mode, l: &CoreLayout, (tn, sn, gn): CoreChars) -> (f32, f32) {
     let line = |fs: f32| fs * 1.3;
-    let text_w = |fs: f32, track: f32, n: usize| n as f32 * fs * (0.6 + track);
+    // average advances of Inter, a little generous: the title and sub line are capitals, the tag is not
+    const CAPS: f32 = 0.63;
+    const LOWER: f32 = 0.56;
+    let text_w = |fs: f32, em: f32, n: usize| n as f32 * fs * em;
     if mode == Mode::T {
         let mut w = l.logo;
         if let Some(f) = l.title {
-            w += 8. + text_w(f, l.track, tn);
+            w += 8. + text_w(f, CAPS + l.track, tn);
         }
         if l.tag {
-            w += 8. + text_w(10., 0., gn);
+            w += 8. + text_w(10., LOWER, gn);
         }
         return (w, l.logo.max(l.title.map_or(0., line)));
     }
     let (mut w, mut h) = (l.logo, l.logo);
     if let Some(f) = l.title {
         h += line(f) + if mode == Mode::A { 4. } else { 0. };
-        w = w.max(text_w(f, l.track, tn));
+        w = w.max(text_w(f, CAPS + l.track, tn));
     }
     if l.sub {
         h += line(12.);
-        w = w.max(text_w(12., 0.25, sn));
+        w = w.max(text_w(12., CAPS + 0.25, sn));
     }
     if l.tag {
         h += 6. + line(12.);
-        w = w.max(text_w(12., 0., gn));
+        w = w.max(text_w(12., LOWER, gn));
     }
     (w, h)
 }
@@ -869,7 +886,6 @@ fn core_card(c: &Core, r: R, mode: Mode, large: bool, lvl: f32) -> AnyElement {
         .h(px(r.h))
         .flex()
         .overflow_hidden()
-        .font_family(MONO)
         .items_center()
         .justify_center()
         .bg(hsla(t::BG))
@@ -1206,11 +1222,11 @@ mod tests {
                 for (_, r) in &g.nodes {
                     let f = card_fit(g.mode, tmin, r.w, r.h);
                     for t in titles {
-                        let name = card_name(t, f.name_max);
-                        let (w, h) = card_content(g.mode, &f, name.chars().count());
+                        let name = card_name(t, f.title_size, f.name_max);
+                        let (w, h) = card_content(g.mode, &f, name_w(&name, f.title_size));
                         assert!(
                             w <= r.w - card_inset(g.mode) + 0.01
-                                || f.name_max == 0 && name.is_empty() && f.icon <= r.w,
+                                || name.is_empty() && f.icon <= r.w,
                             "{aw}x{ah} {:?} {t:?}: {w} wide in a {} card",
                             g.mode,
                             r.w

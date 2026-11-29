@@ -1,12 +1,15 @@
-//! Character-precise text selection of the file explorer's preview. Pure logic (no GPUI): the preview is
-//! monospace, so a pixel x maps to a cell by the font's advance; a cell maps to a char by walking the line
-//! (a tab runs to the next stop, a wide char takes two cells). Columns are char indices, never byte offsets.
-//! shortcut: wide chars are assumed to be exactly two cells (a fallback font may differ a little), combining
-//! marks one cell; upgrade to the real shaped layout if that drifts visibly.
+//! Character-precise text selection of the file explorer's preview. Pure logic (no GPUI): the preview is set
+//! in a proportional face, so where a char sits comes from the shaped line (the caller gives the x of a byte
+//! of [`display`]'s text). Columns are char indices of the file's line, never byte offsets.
 
-/// Fira Code's advance (0.6 em) at the preview's 12.5 px.
+/// The preview's text size.
 pub const FONT_PX: f32 = 12.5;
-pub const ADVANCE: f32 = FONT_PX * 0.6;
+
+/// The line-number column of a preview of `lines` lines: at least three digits, and its padding.
+pub fn gutter_w(lines: usize) -> f32 {
+    lines.to_string().len().max(3) as f32 * crate::brand::DIGIT_EM * FONT_PX + 12.
+}
+
 const TAB: usize = 4;
 
 /// A point between chars: 0-based line, char column (0..=chars of the line).
@@ -72,17 +75,10 @@ fn chars(l: Option<&String>) -> usize {
     l.map_or(0, |l| l.chars().count())
 }
 
-fn wide(c: char) -> bool {
-    matches!(c as u32,
-        0x1100..=0x115F | 0x2E80..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE30..=0xFE6F
-        | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 | 0x1F300..=0x1FAFF | 0x20000..=0x3FFFD)
-}
-
-/// Cells char `c` takes when it starts at cell `at`.
+/// Chars `c` takes in the drawn line when it starts at char `at`: a tab runs to the next stop.
 fn cells(c: char, at: usize) -> usize {
     match c {
         '\t' => TAB - at % TAB,
-        c if wide(c) => 2,
         _ => 1,
     }
 }
@@ -102,35 +98,29 @@ pub fn display(line: &str) -> String {
     out
 }
 
-/// The cell where char `col` starts.
-pub fn cell_of(line: &str, col: usize) -> usize {
-    line.chars().take(col).fold(0, |at, c| at + cells(c, at))
+/// The byte of [`display`]'s text where char `col` of `line` starts (its end for `col` past the last char).
+pub fn display_byte(line: &str, col: usize) -> usize {
+    line.chars()
+        .take(col)
+        .fold((0, 0), |(at, byte), c| {
+            let n = cells(c, at);
+            (at + n, byte + if c == '\t' { n } else { c.len_utf8() })
+        })
+        .1
 }
 
-/// The cells chars `a..b` cover.
-pub fn width(line: &str, a: usize, b: usize) -> usize {
-    cell_of(line, b) - cell_of(line, a)
-}
-
-/// The char column for a pixel `x` from the text's left edge: `nearest` gives the char boundary closest to
-/// `x` (a caret), else the char under `x` (clamped to the last char).
-pub fn col_at(line: &str, x: f32, nearest: bool) -> usize {
-    let target = x.max(0.) / ADVANCE;
-    let (mut at, mut n) = (0usize, 0usize);
-    for c in line.chars() {
-        let w = cells(c, at);
-        let hit = if nearest {
-            target < (at as f32) + (w as f32) / 2.
-        } else {
-            target < (at + w) as f32
-        };
-        if hit {
-            return n;
-        }
-        at += w;
-        n += 1;
-    }
-    if nearest { n } else { n.saturating_sub(1) }
+/// The char column for a pixel `x` from the text's left edge, `x_of(byte)` being the shaped line's x of a byte
+/// of [`display`]'s text: `nearest` gives the char boundary closest to `x` (a caret), else the char under `x`
+/// (clamped to the last char).
+pub fn col_at(line: &str, x: f32, nearest: bool, x_of: impl Fn(usize) -> f32) -> usize {
+    let n = line.chars().count();
+    let at = |col| x_of(display_byte(line, col));
+    (0..n)
+        .find(|&i| {
+            let (a, b) = (at(i), at(i + 1));
+            x < if nearest { (a + b) / 2. } else { b }
+        })
+        .unwrap_or(if nearest { n } else { n.saturating_sub(1) })
 }
 
 fn class(c: char) -> u8 {
@@ -188,6 +178,35 @@ pub fn extract(lines: &[String], s: &Sel) -> String {
     pieces(lines, s).join("\n")
 }
 
+/// The preview's line as the window shapes it (what is painted, so what a pointer is tested against).
+pub fn shape(window: &mut gpui::Window, shown: &str) -> gpui::ShapedLine {
+    let mono = crate::brand::mono_ranges(shown);
+    let run = |len: usize, mono: bool| {
+        let mut font = crate::brand::ui_font();
+        if mono {
+            font.family = crate::brand::FALLBACK_FONT.into();
+        }
+        gpui::TextRun {
+            len,
+            font,
+            color: gpui::black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }
+    };
+    // one line: the range, if any, starts it
+    let head = mono.first().map_or(0, |r| r.end);
+    let runs: Vec<_> = [(head, true), (shown.len() - head, false)]
+        .into_iter()
+        .filter(|(len, _)| *len > 0)
+        .map(|(len, m)| run(len, m))
+        .collect();
+    window
+        .text_system()
+        .shape_line(shown.to_string().into(), gpui::px(FONT_PX), &runs, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,28 +223,72 @@ mod tests {
             .to_vec()
     }
 
-    #[test]
-    fn pixels_map_to_the_char_under_or_nearest_to_them() {
-        assert_eq!(col_at("abcd", -5., true), 0);
-        assert_eq!(col_at("abcd", ADVANCE * 1.4, true), 1);
-        assert_eq!(col_at("abcd", ADVANCE * 1.6, true), 2);
-        assert_eq!(col_at("abcd", ADVANCE * 1.6, false), 1);
-        assert_eq!(col_at("abcd", 9999., true), 4);
-        assert_eq!(col_at("abcd", 9999., false), 3);
-        assert_eq!(col_at("", 50., true), 0);
-        assert_eq!(col_at("", 50., false), 0);
+    /// A fixed 10 px a byte (ASCII lines).
+    fn ten(b: usize) -> f32 {
+        b as f32 * 10.
     }
 
     #[test]
-    fn tabs_and_wide_chars_take_their_cells() {
-        assert_eq!(cell_of("\tx", 1), 4);
-        assert_eq!(cell_of("a\tx", 2), 4);
+    fn pixels_map_to_the_char_under_or_nearest_to_them() {
+        assert_eq!(col_at("abcd", -5., true, ten), 0);
+        assert_eq!(col_at("abcd", 14., true, ten), 1);
+        assert_eq!(col_at("abcd", 16., true, ten), 2);
+        assert_eq!(col_at("abcd", 16., false, ten), 1);
+        assert_eq!(col_at("abcd", 9999., true, ten), 4);
+        assert_eq!(col_at("abcd", 9999., false, ten), 3);
+        assert_eq!(col_at("", 50., true, ten), 0);
+        assert_eq!(col_at("", 50., false, ten), 0);
+    }
+
+    #[test]
+    fn tabs_run_to_their_stop_and_multibyte_chars_keep_their_bytes() {
+        assert_eq!(display_byte("\tx", 1), 4);
+        assert_eq!(display_byte("a\tx", 2), 4);
         assert_eq!(display("a\tb"), "a   b");
-        // "日本x": the pointer on the second wide char is char 1, on x char 2
-        assert_eq!(col_at("日本x", ADVANCE * 2.5, false), 1);
-        assert_eq!(col_at("日本x", ADVANCE * 4.5, false), 2);
-        assert_eq!(width("日本x", 0, 2), 4);
-        assert_eq!(col_at("\tx", ADVANCE * 4.2, false), 1);
+        assert_eq!(display_byte("é日x", 2), 5);
+        assert_eq!(display_byte("ab", 99), 2);
+        assert_eq!(col_at("\tx", 42., false, ten), 1);
+    }
+
+    /// Hit-testing against the real shaper: every char of a proportional line (narrow and wide letters,
+    /// indentation, a tab, a drawing, CJK) is found under its own middle, and the nearest boundary flips there.
+    #[test]
+    fn proportional_text_is_hit_where_it_is_drawn() {
+        crate::text_test::shaped(|window, _| {
+            for line in [
+                "    let width = WWWW.iiii(\"mmm\");",
+                "\tif a { 111 } // é日本",
+                "| \u{250c}\u{2500} | x |",
+            ] {
+                let shaped = shape(window, &display(line));
+                let x = |b| f32::from(shaped.x_for_index(b));
+                for (i, c) in line.chars().enumerate() {
+                    let (a, b) = (x(display_byte(line, i)), x(display_byte(line, i + 1)));
+                    assert!(b > a, "{line:?} char {i} {c:?} has no width: {a} {b}");
+                    let w = b - a;
+                    assert_eq!(
+                        col_at(line, a + w * 0.5, false, x),
+                        i,
+                        "{line:?} under {c:?}"
+                    );
+                    assert_eq!(
+                        col_at(line, a + w * 0.3, true, x),
+                        i,
+                        "{line:?} before {c:?}"
+                    );
+                    assert_eq!(
+                        col_at(line, a + w * 0.7, true, x),
+                        i + 1,
+                        "{line:?} after {c:?}"
+                    );
+                }
+            }
+            // the text is proportional, and indentation keeps a monospace's width
+            let mut w = |s: &str| f32::from(shape(window, s).width);
+            let (wide, narrow) = (w("WWWW"), w("iiii"));
+            assert!(wide > 2. * narrow, "{wide} {narrow}");
+            assert!((w("    x") - w("x") - 4. * 0.6 * FONT_PX).abs() < 0.5);
+        });
     }
 
     #[test]

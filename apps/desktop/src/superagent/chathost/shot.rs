@@ -24,7 +24,11 @@ struct Panel(gpui::Entity<ChatHost>);
 
 impl Render for Panel {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().bg(hsla(t::BG)).child(self.0.clone())
+        div()
+            .font(crate::brand::ui_font())
+            .size_full()
+            .bg(hsla(t::BG))
+            .child(self.0.clone())
     }
 }
 
@@ -129,7 +133,7 @@ pub fn render(path: &Path, idle: bool, (w, h): (f32, f32)) -> Result<(), Err> {
     cx.update(|cx| {
         gpui_component::init(cx);
         crate::ui::register_fonts(cx);
-        crate::theme::apply("JetBrains Mono", cx);
+        crate::theme::apply(cx);
     });
     let tmp = std::env::temp_dir().join("synthesis-chathost-shot");
     let cfg = LiveCfg {

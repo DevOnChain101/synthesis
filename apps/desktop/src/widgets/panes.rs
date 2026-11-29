@@ -212,10 +212,11 @@ pub fn git_line(l: &str) -> Div {
     } else {
         text()
     };
+    // the sign column is not indentation: the line's own spaces follow it
     div()
         .whitespace_nowrap()
         .text_color(c)
-        .child(if l.is_empty() { " " } else { l }.to_string())
+        .child(super::syntax::code(if l.is_empty() { " " } else { l }, []))
 }
 
 /// `path` relative to the session's folder when it lies inside it.
@@ -471,11 +472,10 @@ pub fn commands(live: &Live, v: &TermView) -> Div {
                             .children(shown.iter().map(|l| {
                                 // output is untrusted: control characters are made visible, not sent to the text system
                                 let l = synthesis_harness::sanitize_for_display(l);
-                                div().truncate().child(if l.is_empty() {
-                                    " ".to_string()
-                                } else {
-                                    l
-                                })
+                                div().truncate().child(super::syntax::code(
+                                    if l.is_empty() { " " } else { &l },
+                                    [],
+                                ))
                             }))
                             .when(hidden > 0, |d| {
                                 d.child(
