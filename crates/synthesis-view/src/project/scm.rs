@@ -95,9 +95,15 @@ fn ready(cwd: &Path, env: &Env, trusted: bool) -> Result<(Git, Vec<String>, Path
 }
 
 /// The state of the repository: `status --porcelain=v1 -z -b`, every untracked file by itself.
-pub fn status(cwd: &Path, env: &Env, trusted: bool, sp: &SecretPolicy) -> Result<Scm, String> {
+pub fn status(
+    cwd: &Path,
+    workspace: &Path,
+    env: &Env,
+    trusted: bool,
+    sp: &SecretPolicy,
+) -> Result<Scm, String> {
     let (git, guards, top) = ready(cwd, env, trusted)?;
-    let ws = synthesis_core::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let ws = synthesis_core::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     read(&git, &guards, &top, Guard { sp, ws: &ws })
 }
 
@@ -463,6 +469,7 @@ impl Git {
 /// Does one click's work (see the module docs). `Ok` carries a note to show (what was skipped), maybe empty.
 pub fn apply(
     cwd: &Path,
+    workspace: &Path,
     env: &Env,
     trusted: bool,
     act: &Act,
@@ -477,7 +484,7 @@ pub fn apply(
         Act::StageAll => None,
     };
     let (git, guards, top) = ready(cwd, env, trusted)?;
-    let ws = synthesis_core::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let ws = synthesis_core::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let g = Guard { sp, ws: &ws };
     let cwd = top.as_path();
     let now = read(&git, &guards, cwd, g)?;
@@ -625,7 +632,7 @@ mod tests {
     }
 
     fn st(d: &Path) -> Scm {
-        status(d, &env(), true, &Default::default()).unwrap()
+        status(d, d, &env(), true, &Default::default()).unwrap()
     }
 
     fn paths(g: &[Entry]) -> Vec<(&str, char)> {
@@ -666,13 +673,13 @@ mod tests {
     fn stage_commit_and_unstage_work_and_the_lists_follow() {
         let d = repo();
         let (e, _h) = env_with_identity();
-        let go = |a: Act| apply(d.path(), &e, true, &a, &Default::default());
+        let go = |a: Act| apply(d.path(), d.path(), &e, true, &a, &Default::default());
         std::fs::write(d.path().join("a.txt"), "two\n").unwrap();
         std::fs::write(d.path().join("b.txt"), "b\n").unwrap();
         go(Act::Stage("a.txt".into())).unwrap();
         assert_eq!(
             paths(
-                &status(d.path(), &e, true, &Default::default())
+                &status(d.path(), d.path(), &e, true, &Default::default())
                     .unwrap()
                     .staged
             ),
@@ -680,7 +687,7 @@ mod tests {
         );
         go(Act::Unstage("a.txt".into())).unwrap();
         assert!(
-            status(d.path(), &e, true, &Default::default())
+            status(d.path(), d.path(), &e, true, &Default::default())
                 .unwrap()
                 .staged
                 .is_empty()
@@ -691,11 +698,11 @@ mod tests {
                 .contains("nothing is staged")
         );
         go(Act::StageAll).unwrap();
-        let s = status(d.path(), &e, true, &Default::default()).unwrap();
+        let s = status(d.path(), d.path(), &e, true, &Default::default()).unwrap();
         assert_eq!(s.staged.len(), 2);
         assert!(s.changes.is_empty());
         go(Act::Commit("-x two files".into())).unwrap();
-        let s = status(d.path(), &e, true, &Default::default()).unwrap();
+        let s = status(d.path(), d.path(), &e, true, &Default::default()).unwrap();
         assert!(s.staged.is_empty() && s.changes.is_empty());
         let log = Command::new("git")
             .args(["log", "-1", "--format=%s"])
@@ -712,6 +719,7 @@ mod tests {
         std::fs::write(d.path().join("f"), "x").unwrap();
         apply(
             d.path(),
+            d.path(),
             &env(),
             true,
             &Act::Stage("f".into()),
@@ -720,6 +728,7 @@ mod tests {
         .unwrap();
         assert_eq!(paths(&st(d.path()).staged), [("f", 'A')]);
         apply(
+            d.path(),
             d.path(),
             &env(),
             true,
@@ -731,6 +740,7 @@ mod tests {
         let r = repo();
         std::fs::remove_file(r.path().join("a.txt")).unwrap();
         apply(
+            r.path(),
             r.path(),
             &env(),
             true,
@@ -765,8 +775,17 @@ mod tests {
         // a hooks path in the repository's config is overridden as well
         git(d.path(), &["config", "core.hooksPath", ".git/hooks"]);
         std::fs::write(d.path().join("a.txt"), "two\n").unwrap();
-        apply(d.path(), &e, true, &Act::StageAll, &Default::default()).unwrap();
         apply(
+            d.path(),
+            d.path(),
+            &e,
+            true,
+            &Act::StageAll,
+            &Default::default(),
+        )
+        .unwrap();
+        apply(
+            d.path(),
             d.path(),
             &e,
             true,
@@ -805,6 +824,7 @@ mod tests {
         std::fs::write(d.path().join("a.txt"), "two\n").unwrap();
         let r = apply(
             d.path(),
+            d.path(),
             &e,
             true,
             &Act::Stage("a.txt".into()),
@@ -812,8 +832,9 @@ mod tests {
         );
         // the filter is switched off (or the whole call is refused): either way nothing ran
         let _ = r;
-        let _ = status(d.path(), &e, true, &Default::default());
+        let _ = status(d.path(), d.path(), &e, true, &Default::default());
         let _ = apply(
+            d.path(),
             d.path(),
             &e,
             true,
@@ -840,8 +861,17 @@ mod tests {
             ],
         );
         std::fs::write(d.path().join("a.txt"), "two\n").unwrap();
-        apply(d.path(), &e, true, &Act::StageAll, &Default::default()).unwrap();
+        apply(
+            d.path(),
+            d.path(),
+            &e,
+            true,
+            &Act::StageAll,
+            &Default::default(),
+        )
+        .unwrap();
         let err = apply(
+            d.path(),
             d.path(),
             &e,
             true,
@@ -863,6 +893,7 @@ mod tests {
         assert!(s.changes.iter().filter(|e| e.secret).count() == 2);
         let err = apply(
             d.path(),
+            d.path(),
             &env(),
             true,
             &Act::Stage(".env".into()),
@@ -870,7 +901,15 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains(".env") && !err.contains("A=1"), "{err}");
-        let note = apply(d.path(), &env(), true, &Act::StageAll, &Default::default()).unwrap();
+        let note = apply(
+            d.path(),
+            d.path(),
+            &env(),
+            true,
+            &Act::StageAll,
+            &Default::default(),
+        )
+        .unwrap();
         assert!(
             note.starts_with("2 secret-looking file(s) skipped"),
             "{note}"
@@ -895,25 +934,33 @@ mod tests {
         std::fs::write(d.path().join("a.dat"), "k\n").unwrap();
         std::fs::write(d.path().join("ok.txt"), "o\n").unwrap();
         // listed by name as secret, never staged (single and all)
-        let s = status(d.path(), &e, true, &sp).unwrap();
+        let s = status(d.path(), d.path(), &e, true, &sp).unwrap();
         assert_eq!(s.changes.iter().filter(|x| x.secret).count(), 2);
-        let err = apply(d.path(), &e, true, &Act::Stage("vault/k.txt".into()), &sp).unwrap_err();
+        let err = apply(
+            d.path(),
+            d.path(),
+            &e,
+            true,
+            &Act::Stage("vault/k.txt".into()),
+            &sp,
+        )
+        .unwrap_err();
         assert!(
             err.contains("vault/k.txt") && err.contains("looks like a secret"),
             "{err}"
         );
-        let note = apply(d.path(), &e, true, &Act::StageAll, &sp).unwrap();
+        let note = apply(d.path(), d.path(), &e, true, &Act::StageAll, &sp).unwrap();
         assert!(
             note.starts_with("2 secret-looking file(s) skipped"),
             "{note}"
         );
         assert_eq!(
-            paths(&status(d.path(), &e, true, &sp).unwrap().staged),
+            paths(&status(d.path(), d.path(), &e, true, &sp).unwrap().staged),
             [("ok.txt", 'A')]
         );
         // without the pattern the same files are ordinary
         assert!(
-            status(d.path(), &e, true, &Default::default())
+            status(d.path(), d.path(), &e, true, &Default::default())
                 .unwrap()
                 .changes
                 .iter()
@@ -921,7 +968,7 @@ mod tests {
         );
         // staged outside the app: the gate over all staged records refuses
         git(d.path(), &["add", "-f", "a.dat"]);
-        let err = apply(d.path(), &e, true, &Act::Commit("go".into()), &sp).unwrap_err();
+        let err = apply(d.path(), d.path(), &e, true, &Act::Commit("go".into()), &sp).unwrap_err();
         assert!(
             err.contains("a.dat") && err.contains("looks like a secret"),
             "{err}"
@@ -971,22 +1018,30 @@ mod tests {
         // outside the workspace: `vault/**` is anchored at pkg/, so this is not matched
         std::fs::write(d.path().join("vault/x.json"), "x\n").unwrap();
         let ws = std::fs::canonicalize(&ws).unwrap();
-        let s = status(&ws, &e, true, &sp).unwrap();
+        let s = status(&ws, &ws, &e, true, &sp).unwrap();
         let sec = |p: &str| s.changes.iter().find(|x| x.path == p).map(|x| x.secret);
         assert_eq!(sec("pkg/vault/k.json"), Some(true), "{:?}", s.changes);
         assert_eq!(sec("pkg/ok.txt"), Some(false));
         assert_eq!(sec("vault/x.json"), Some(false));
         // stage and stage-all refuse it
-        let err = apply(&ws, &e, true, &Act::Stage("pkg/vault/k.json".into()), &sp).unwrap_err();
+        let err = apply(
+            &ws,
+            &ws,
+            &e,
+            true,
+            &Act::Stage("pkg/vault/k.json".into()),
+            &sp,
+        )
+        .unwrap_err();
         assert!(err.contains("looks like a secret"), "{err}");
-        let note = apply(&ws, &e, true, &Act::StageAll, &sp).unwrap();
+        let note = apply(&ws, &ws, &e, true, &Act::StageAll, &sp).unwrap();
         assert!(
             note.starts_with("1 secret-looking file(s) skipped"),
             "{note}"
         );
         // staged outside the app: the commit gate refuses
         git(d.path(), &["add", "-f", "pkg/vault/k.json"]);
-        let err = apply(&ws, &e, true, &Act::Commit("go".into()), &sp).unwrap_err();
+        let err = apply(&ws, &ws, &e, true, &Act::Commit("go".into()), &sp).unwrap_err();
         assert!(err.contains("pkg/vault/k.json"), "{err}");
         // post-commit report
         git(d.path(), &["commit", "-q", "-m", "k"]);
@@ -1003,6 +1058,7 @@ mod tests {
         git(d.path(), &["add", "-f", ".env"]);
         let err = apply(
             d.path(),
+            d.path(),
             &e,
             true,
             &Act::Commit("go".into()),
@@ -1011,6 +1067,7 @@ mod tests {
         .unwrap_err();
         assert!(err.contains(".env"), "{err}");
         apply(
+            d.path(),
             d.path(),
             &e,
             true,
@@ -1030,7 +1087,7 @@ mod tests {
         git(d.path(), &["mv", "a", "a-b"]);
         std::fs::write(d.path().join("id_rsa"), "k\n").unwrap();
         git(d.path(), &["add", "-f", "id_rsa"]);
-        let s = status(d.path(), &e, true, &Default::default()).unwrap();
+        let s = status(d.path(), d.path(), &e, true, &Default::default()).unwrap();
         assert!(s.staged.iter().any(|x| x.path == "a-b"), "{:?}", s.staged);
         assert!(
             s.staged.iter().any(|x| x.path == "id_rsa" && x.secret),
@@ -1038,6 +1095,7 @@ mod tests {
             s.staged
         );
         let err = apply(
+            d.path(),
             d.path(),
             &e,
             true,
@@ -1058,12 +1116,13 @@ mod tests {
         std::fs::create_dir(d.path().join("server")).unwrap();
         std::fs::write(d.path().join("server/id_rsa"), "k").unwrap();
         git(d.path(), &["add", "-f", "."]);
-        let s = status(d.path(), &e, true, &Default::default()).unwrap();
+        let s = status(d.path(), d.path(), &e, true, &Default::default()).unwrap();
         assert!(
             s.cut && !s.staged.iter().any(|x| x.secret),
             "the list hid it"
         );
         let err = apply(
+            d.path(),
             d.path(),
             &e,
             true,
@@ -1098,6 +1157,7 @@ mod tests {
         );
         let err = apply(
             d.path(),
+            d.path(),
             &e,
             true,
             &Act::Commit("go".into()),
@@ -1128,6 +1188,7 @@ mod tests {
         assert_eq!(
             apply(
                 d.path(),
+                d.path(),
                 &e,
                 true,
                 &Act::Commit("untrack".into()),
@@ -1150,6 +1211,7 @@ mod tests {
         assert!(st(d.path()).changes.iter().any(|x| x.letter == '!'));
         let err = apply(
             d.path(),
+            d.path(),
             &e,
             true,
             &Act::Stage("a.txt".into()),
@@ -1157,7 +1219,15 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("conflict"), "{err}");
-        let note = apply(d.path(), &e, true, &Act::StageAll, &Default::default()).unwrap();
+        let note = apply(
+            d.path(),
+            d.path(),
+            &e,
+            true,
+            &Act::StageAll,
+            &Default::default(),
+        )
+        .unwrap();
         assert!(note.contains("conflicted"), "{note}");
     }
 
@@ -1210,6 +1280,7 @@ mod tests {
         // staged at the root, the app is on `sub` and diff.relative is on: the gate still sees it
         let err = apply(
             &sub,
+            &sub,
             &e,
             true,
             &Act::Commit("go".into()),
@@ -1218,6 +1289,7 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("id_rsa"), "{err}");
         apply(
+            &sub,
             &sub,
             &e,
             true,
@@ -1229,6 +1301,7 @@ mod tests {
         std::fs::write(d.path().join("a.txt"), "two\n").unwrap();
         apply(
             &sub,
+            &sub,
             &e,
             true,
             &Act::Stage("a.txt".into()),
@@ -1236,10 +1309,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            paths(&status(&sub, &e, true, &Default::default()).unwrap().staged),
+            paths(
+                &status(&sub, &sub, &e, true, &Default::default())
+                    .unwrap()
+                    .staged
+            ),
             [("a.txt", 'M')]
         );
         apply(
+            &sub,
             &sub,
             &e,
             true,
@@ -1256,6 +1334,7 @@ mod tests {
             assert!(
                 apply(
                     d.path(),
+                    d.path(),
                     &env(),
                     true,
                     &Act::Stage(bad.into()),
@@ -1266,6 +1345,7 @@ mod tests {
             );
             assert!(
                 apply(
+                    d.path(),
                     d.path(),
                     &env(),
                     true,
@@ -1279,6 +1359,7 @@ mod tests {
         // a file that is not changed (any more) is not acted on
         let err = apply(
             d.path(),
+            d.path(),
             &env(),
             true,
             &Act::Stage("a.txt".into()),
@@ -1289,6 +1370,7 @@ mod tests {
         assert!(
             apply(
                 d.path(),
+                d.path(),
                 &env(),
                 true,
                 &Act::Unstage("a.txt".into()),
@@ -1296,7 +1378,17 @@ mod tests {
             )
             .is_err()
         );
-        assert!(apply(d.path(), &env(), false, &Act::StageAll, &Default::default()).is_err());
+        assert!(
+            apply(
+                d.path(),
+                d.path(),
+                &env(),
+                false,
+                &Act::StageAll,
+                &Default::default()
+            )
+            .is_err()
+        );
     }
 
     #[cfg(unix)]
@@ -1309,6 +1401,7 @@ mod tests {
         std::os::unix::fs::symlink(out.path(), d.path().join("dir")).unwrap();
         let err = apply(
             d.path(),
+            d.path(),
             &env(),
             true,
             &Act::Stage("lnk".into()),
@@ -1317,12 +1410,21 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("leaves the project"), "{err}");
         assert!(inside(d.path(), "dir/t").is_err());
-        let note = apply(d.path(), &env(), true, &Act::StageAll, &Default::default()).unwrap();
+        let note = apply(
+            d.path(),
+            d.path(),
+            &env(),
+            true,
+            &Act::StageAll,
+            &Default::default(),
+        )
+        .unwrap();
         assert!(note.contains("leaving the project"), "{note}");
         assert!(st(d.path()).staged.is_empty());
         // a link inside the project is a file like another
         std::os::unix::fs::symlink("a.txt", d.path().join("ok")).unwrap();
         apply(
+            d.path(),
             d.path(),
             &env(),
             true,
@@ -1342,9 +1444,18 @@ mod tests {
         assert!(!e.contains("abcdef123456"));
         let d = repo();
         std::fs::write(d.path().join("a.txt"), "two\n").unwrap();
-        apply(d.path(), &env(), true, &Act::StageAll, &Default::default()).unwrap();
+        apply(
+            d.path(),
+            d.path(),
+            &env(),
+            true,
+            &Act::StageAll,
+            &Default::default(),
+        )
+        .unwrap();
         assert!(
             apply(
+                d.path(),
                 d.path(),
                 &env(),
                 true,
@@ -1371,8 +1482,17 @@ mod tests {
             ("HOME", h.path().to_string_lossy().to_string()),
         ]);
         std::fs::write(d.path().join("a.txt"), "two\n").unwrap();
-        apply(d.path(), &e, true, &Act::StageAll, &Default::default()).unwrap();
+        apply(
+            d.path(),
+            d.path(),
+            &e,
+            true,
+            &Act::StageAll,
+            &Default::default(),
+        )
+        .unwrap();
         let err = apply(
+            d.path(),
             d.path(),
             &e,
             true,

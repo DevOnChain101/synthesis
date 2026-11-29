@@ -757,6 +757,12 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    /// The workspace folder the user's secret patterns are written for (the session folder or one above it);
+    /// `None` without a local session.
+    pub fn workspace_root(&self) -> Option<PathBuf> {
+        self.live.as_ref().map(|l| l.host.workspace.root.clone())
+    }
+
     /// The permission mode in force: the engine's own, as it reported it for a remote engine.
     pub fn mode(&self) -> Mode {
         match (&self.live, &self.remote) {
