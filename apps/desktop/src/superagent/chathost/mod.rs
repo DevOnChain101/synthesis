@@ -22,7 +22,6 @@ use gpui::{
     IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, prelude::*, px,
 };
-use gpui_component::ActiveTheme as _;
 use gpui_component::input::Textarea;
 use synthesis_harness::sanitize_for_display;
 use synthesis_view::convo::{ApprovalState, Item};
@@ -106,10 +105,6 @@ impl ChatHost {
 
     // ------------------------------------------------------------------------------------------ pieces
 
-    fn mono(&self, cx: &App) -> SharedString {
-        cx.theme().mono_font_family.clone()
-    }
-
     fn assistant_text(
         &self,
         at: usize,
@@ -118,12 +113,8 @@ impl ChatHost {
         cx: &App,
     ) -> AnyElement {
         let id = format!("sa-asst-{at}");
-        // the code of a fenced block is mono (it inherits), the prose around it keeps the UI font
         let mut prose = |i: usize, s: String| {
-            div()
-                .font_family(crate::brand::UI_FONT)
-                .child(md(SharedString::from(format!("{id}-{i}")), &s))
-                .into_any_element()
+            md(SharedString::from(format!("{id}-{i}")), &s).into_any_element()
         };
         let blocks = crate::tui_view::run_block::embed_blocks(
             &self.tui,
@@ -134,7 +125,7 @@ impl ChatHost {
             cx,
         );
         let inner = match blocks {
-            Some(b) => div().font_family(self.mono(cx)).child(b).into_any_element(),
+            Some(b) => div().child(b).into_any_element(),
             None => md(SharedString::from(id.clone()), body).into_any_element(),
         };
         div()
@@ -226,7 +217,7 @@ impl ChatHost {
                     .child(if open { "\u{2304}" } else { "\u{203a}" }),
             );
         }
-        let body = open.then(|| self.tool_body(at, &card, cx));
+        let body = open.then(|| self.tool_body(at, &card));
         div()
             .debug_selector(move || format!("sa-tool-{at}"))
             .rounded(px(t::R_CONTROL))
@@ -239,8 +230,8 @@ impl ChatHost {
             .into_any_element()
     }
 
-    fn tool_body(&self, at: usize, card: &Card, cx: &App) -> AnyElement {
-        let gut = card.gutter as f32 * 7.5 + 8.;
+    fn tool_body(&self, at: usize, card: &Card) -> AnyElement {
+        let gut = card.gutter as f32 * crate::brand::DIGIT_EM * 12. + 8.;
         div()
             .id(("sa-tool-body", at))
             .debug_selector(move || format!("sa-tool-body-{at}"))
@@ -248,7 +239,6 @@ impl ChatHost {
             .border_color(t::stroke())
             .bg(t::well())
             .py(px(t::S1))
-            .font_family(self.mono(cx))
             .text_size(px(12.))
             .line_height(px(18.))
             .max_h(px(360.))
@@ -273,11 +263,10 @@ impl ChatHost {
                     div()
                         .min_w(px(0.))
                         .whitespace_normal()
-                        .child(if r.text.is_empty() {
-                            " ".into()
-                        } else {
-                            r.text.clone()
-                        }),
+                        .child(crate::widgets::syntax::code(
+                            if r.text.is_empty() { " " } else { &r.text },
+                            [],
+                        )),
                 )
             }))
             .children((card.hidden > 0 || card.rows.len() > BODY_ROWS).then(|| {
@@ -386,7 +375,6 @@ impl ChatHost {
         Some(
             div()
                 .debug_selector(|| "sa-chat-dialog".to_string())
-                .font_family(self.mono(cx))
                 .text_size(px(12.))
                 .child(card)
                 .into_any_element(),

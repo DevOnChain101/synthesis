@@ -642,8 +642,6 @@ pub fn usage_body(u: &Usage) -> Div {
     }))
 }
 
-/// Width of one character of the panel text (12.5px monospace), for fitting the CLI's titles.
-const CH: f32 = 7.5;
 /// Pitch of a day cell of the month grid and its dot.
 const CELL: f32 = 12.;
 const DOT: f32 = 8.;
@@ -715,7 +713,7 @@ pub fn month_section(m: &MonthUse, mode: MonthMode, body_w: f32) -> Div {
     let titles = if year { &m.year_titles } else { &m.titles };
     let title = titles
         .iter()
-        .find(|t| t.chars().count() as f32 * CH <= body_w)
+        .find(|t| crate::brand::text_w(t, 12.5) <= body_w)
         .unwrap_or(&titles[2]);
     d = d.child(
         div()

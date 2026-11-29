@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use gpui::{HighlightStyle, Hsla, StyledText};
+use gpui::{HighlightStyle, Hsla, SharedString, StyledText};
 use synthesis_cli_ui_render::theme as t;
 
 use crate::theme::hsla;
@@ -171,12 +171,48 @@ pub fn block_highlights(
     }
 }
 
+/// Preformatted text in Inter, its indentation and drawings in the fallback monospace, with `colours`.
+pub fn code(
+    text: &str,
+    colours: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
+) -> StyledText {
+    StyledText::new(text.to_owned())
+        .with_highlights(split_at_mono(text, colours))
+        .with_font_family_overrides(
+            crate::brand::mono_ranges(text)
+                .into_iter()
+                .map(|r| (r, SharedString::from(crate::brand::FALLBACK_FONT))),
+        )
+}
+
+/// gpui gives a family override only to a run that lies wholly inside its range, so the runs are cut at the
+/// ends of every [`crate::brand::mono_ranges`].
+fn split_at_mono(
+    text: &str,
+    colours: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mono = crate::brand::mono_ranges(text)
+        .into_iter()
+        .map(|r| (r, HighlightStyle::default()));
+    gpui::combine_highlights(colours, mono).collect()
+}
+
 pub fn styled(line: &str) -> StyledText {
-    StyledText::new(line.to_owned()).with_highlights(highlights(line))
+    code(line, highlights(line))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_run_ends_where_the_indentation_ends_even_without_a_colour_there() {
+        let line = "    for x in y";
+        let cut = super::split_at_mono(line, super::highlights(line));
+        assert!(cut.iter().any(|(r, _)| *r == (0..4)), "{cut:?}");
+        // a colour that starts inside the indentation is cut there too
+        let all = super::split_at_mono("  ab", [(0..4, Default::default())]);
+        assert!(all.iter().any(|(r, _)| *r == (0..2)), "{all:?}");
+    }
+
     use super::*;
 
     #[test]
