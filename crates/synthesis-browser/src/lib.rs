@@ -24,7 +24,7 @@ pub use input::{ALT, CTRL, MAX_TEXT, META, PageButton, PageInput, SHIFT};
 pub use mouse::{MAX_WHEEL, MouseOp, MouseTarget};
 pub use policy::{Origin, Resolver, UrlPolicy, loopback_target};
 pub use redact::{MASK_MIN, mask_secret, redact_text, redact_url};
-pub use screencast::{Frame, FrameMeta, FrameStream};
+pub use screencast::{Frame, FrameMeta, FrameStream, decode_bgra};
 pub use untrusted::UntrustedText;
 
 use base64::Engine;
