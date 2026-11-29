@@ -224,31 +224,40 @@ struct InputQueue {
 }
 
 const MAX_PENDING: usize = 64;
+/// A wheel turn joins a waiting one only this close to it (CSS pixels per axis): further away it may be over another
+/// scroll box.
+const WHEEL_SLOP: f64 = 4.0;
 
 impl InputQueue {
     /// Queues `ev`; true when the caller must start the sender (none runs).
     fn push(&mut self, ev: PageInput) -> bool {
         let pointer = |e: &PageInput| matches!(e, PageInput::Move { .. } | PageInput::Wheel { .. });
+        // only the nearest waiting event of the same kind may take it, so nothing jumps over a turn left unmerged
         let waiting = pointer(&ev)
             && self
                 .q
                 .iter_mut()
                 .rev()
                 .take_while(|e| pointer(e))
-                .any(|old| match (old, &ev) {
+                .find(|e| std::mem::discriminant(*e) == std::mem::discriminant(&ev))
+                .is_some_and(|old| match (old, &ev) {
                     (last @ PageInput::Move { .. }, PageInput::Move { .. }) => {
                         *last = ev.clone();
                         true
                     }
                     (
-                        PageInput::Wheel { dx, dy, mods, .. },
+                        PageInput::Wheel { x, y, dx, dy, mods },
                         PageInput::Wheel {
+                            x: bx,
+                            y: by,
                             dx: ax,
                             dy: ay,
                             mods: m2,
-                            ..
                         },
-                    ) if mods == m2 => {
+                    ) if mods == m2
+                        && (*x - bx).abs() <= WHEEL_SLOP
+                        && (*y - by).abs() <= WHEEL_SLOP =>
+                    {
                         (*dx, *dy) = (*dx + ax, *dy + ay);
                         true
                     }
@@ -1006,7 +1015,7 @@ async fn worker(
             _ = retarget.notified(), if applied => {
                 let m = *fit.borrow_and_update();
                 if let Err(e) = src.view(true, m).await {
-                    lock(&shared).note = Some(e);
+                    view_lost(&shared, &mut wake, e);
                 }
             }
             r = fit.changed(), if applied => {
@@ -1025,7 +1034,7 @@ async fn worker(
                 }
                 let m = *fit.borrow_and_update();
                 if let Err(e) = src.view(true, m).await {
-                    lock(&shared).note = Some(e);
+                    view_lost(&shared, &mut wake, e);
                 }
             }
         }
@@ -1035,6 +1044,14 @@ async fn worker(
     if applied {
         let _ = src.view(false, None).await;
     }
+}
+
+/// A re-target or resize failed, which leaves the view off: the last frame goes and the warning is drawn now.
+fn view_lost(shared: &Mutex<Shared>, wake: &mut Sender<()>, why: String) {
+    let mut s = lock(shared);
+    (s.frame, s.note) = (None, Some(why));
+    drop(s);
+    let _ = wake.try_send(());
 }
 
 /// Decodes the newest frame, over and over; only the latest is kept.
@@ -1948,6 +1965,39 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_retarget_or_resize_drops_the_frame_and_repaints() {
+        use futures::FutureExt as _;
+        let fake = FakeSource::new(sample_jpeg(16, 16), PageState::default());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        for resize in [true, false] {
+            let mut bp = BrowserPane::default();
+            let mut woken = bp.wake_rx.take().unwrap();
+            bp.attach(fake.clone(), rt.handle().clone());
+            bp.sync(true);
+            wait("a frame and the page", || {
+                let s = bp.snapshot();
+                s.0.is_some() && s.2.is_some()
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            while woken.next().now_or_never().is_some() {}
+            fake.view_fails
+                .store(1, std::sync::atomic::Ordering::SeqCst);
+            if resize {
+                bp.fit.send_replace(ViewMetrics::fit(800., 600., 2.));
+            } else {
+                bp.link.as_ref().unwrap().retarget.notify_one();
+            }
+            wait("the repaint", || woken.next().now_or_never().is_some());
+            let s = bp.snapshot();
+            assert!(s.0.is_none() && s.3.is_some(), "resize {resize}: {s:?}");
+        }
+    }
+
+    #[test]
     fn the_url_bar_refuses_what_the_browser_policy_refuses() {
         let p = UrlPolicy::default();
         for u in [
@@ -2318,6 +2368,19 @@ mod tests {
         q.push(w(2.));
         q.push(mv(1.));
         assert_eq!(q.q, [mv(499.), w(507.), key, w(2.), mv(1.)]);
+        // wheel turns far apart (two scroll boxes) stay apart, also with a move between them
+        let at = |x, dy| PageInput::Wheel {
+            x,
+            y: 1.,
+            dx: 0.,
+            dy,
+            mods: 0,
+        };
+        let mut far = InputQueue::default();
+        for e in [at(10., 1.), mv(1.), at(300., 2.), at(302., 3.), at(10., 4.)] {
+            far.push(e);
+        }
+        assert_eq!(far.q, [at(10., 1.), mv(1.), at(300., 5.), at(10., 4.)]);
         // presses and keys keep their order and are bounded
         let k = |n: usize| PageInput::Key {
             key: n.to_string(),
