@@ -508,3 +508,149 @@ fn the_model_chip_of_a_session_opens_the_picker_and_a_running_task_locks_the_mod
     c.v.run_until_parked();
     assert!(c.v.debug_bounds("sa-model-picker").is_none());
 }
+
+// ------------------------------------------------------------------------------------------ popovers and asks
+
+fn always_dialog() -> Dialog {
+    Dialog {
+        kind: DialogKind::Approval(crate::engine::AskApproval {
+            id: "a1".into(),
+            agent_id: None,
+            tool: "Bash".into(),
+            input: json!({"command": "rm -rf build"}),
+            dialog: "permission",
+            prompt: String::new(),
+            reason: "needs a look".into(),
+            origin: None,
+            suggestions: vec![],
+        }),
+        options: vec![
+            ("yes".into(), "Yes".into()),
+            ("always".into(), "Yes, and don't ask again".into()),
+            ("no".into(), "No".into()),
+        ],
+        sel: 0,
+        armed_until: 0,
+        engaged: false,
+    }
+}
+
+/// A fixture whose embedded view takes keys, as the front session's does (its key interceptor made as `start` makes
+/// it; a fixture launches no engine).
+fn front(cx: &mut TestAppContext) -> Chat<'_> {
+    let c = chat(cx, vec![Item::User("go".into())], vec![], false);
+    c.v.update(|window, cx| {
+        c.tui.update(cx, |t, cx| {
+            t.start(window, cx);
+            t.active = true;
+            t.shown = true;
+        })
+    });
+    c.v.run_until_parked();
+    c
+}
+
+/// `(dialogs, selected, engaged)` of the front dialog.
+fn asked(c: &mut Chat<'_>) -> (usize, usize, bool) {
+    c.tui.read_with(c.v, |t, _| {
+        let l = t.embed_live().unwrap();
+        let d = l.dialogs.first();
+        (
+            l.dialogs.len(),
+            d.map_or(0, |d| d.sel),
+            d.is_some_and(|d| d.engaged),
+        )
+    })
+}
+
+/// The approval arrives as the engine's pump delivers it; `told`: the view's observers heard of it already.
+fn push_ask(c: &mut Chat<'_>, told: bool) {
+    c.tui.update(c.v, |t, cx| {
+        let l = t.embed_live_mut().unwrap();
+        l.push_dialog(always_dialog(), 0);
+        if told {
+            cx.notify();
+        }
+    });
+}
+
+fn open_chip(c: &mut Chat<'_>) {
+    let at = c.v.debug_bounds("sa-chat-model").unwrap().center();
+    c.v.simulate_click(at, gpui::Modifiers::none());
+    c.v.run_until_parked();
+}
+
+#[gpui::test]
+fn an_approval_closes_the_picker_and_its_keys_never_grant_always(cx: &mut TestAppContext) {
+    let mut c = front(cx);
+    open_chip(&mut c);
+    assert!(c.v.debug_bounds("sa-model-picker").is_some());
+    push_ask(&mut c, true);
+    c.v.run_until_parked();
+    assert!(c.v.debug_bounds("sa-model-picker").is_none());
+    assert!(c.v.debug_bounds("sa-popover-backdrop").is_none());
+    // Down+Enter typed ahead, at once: the dialog stays, armed
+    c.v.simulate_keystrokes("down enter");
+    c.v.run_until_parked();
+    assert_eq!(asked(&mut c).0, 1, "nothing was granted");
+}
+
+#[gpui::test]
+fn a_key_that_finds_the_picker_beside_an_approval_only_closes_it_and_resets_the_dialog(
+    cx: &mut TestAppContext,
+) {
+    let mut c = front(cx);
+    open_chip(&mut c);
+    // the worst order: the dialog is there, nothing was told yet, and the keys come
+    push_ask(&mut c, false);
+    c.tui.update(c.v, |t, _| {
+        let d = &mut t.embed_live_mut().unwrap().dialogs[0];
+        (d.sel, d.engaged) = (1, true);
+    });
+    c.v.simulate_keystrokes("enter");
+    assert_eq!(asked(&mut c), (1, 0, false), "swallowed, and started over");
+    c.v.run_until_parked();
+    assert!(c.v.debug_bounds("sa-model-picker").is_none());
+    c.v.simulate_keystrokes("down enter");
+    c.v.run_until_parked();
+    assert_eq!(asked(&mut c).0, 1, "armed again: Enter waits");
+    // the control: without a popover the same keys do answer once the dialog is armed
+    c.tui.update(c.v, |t, _| {
+        let d = &mut t.embed_live_mut().unwrap().dialogs[0];
+        (d.sel, d.armed_until) = (0, 0);
+    });
+    c.v.simulate_keystrokes("down enter");
+    c.v.run_until_parked();
+    assert_eq!(asked(&mut c).0, 0, "the keys reach the dialog");
+}
+
+#[gpui::test]
+fn no_popover_opens_while_a_dialog_waits(cx: &mut TestAppContext) {
+    let mut c = front(cx);
+    push_ask(&mut c, true);
+    c.v.run_until_parked();
+    open_chip(&mut c);
+    assert!(c.v.debug_bounds("sa-model-picker").is_none());
+    let at = c.v.debug_bounds("sa-attach").unwrap().center();
+    c.v.simulate_click(at, gpui::Modifiers::none());
+    c.v.run_until_parked();
+    assert!(!c.v.cx.did_prompt_for_paths());
+}
+
+#[gpui::test]
+fn the_completion_popup_gives_way_to_an_approval(cx: &mut TestAppContext) {
+    let mut c = front(cx);
+    // the fixture's project folder is what `@` lists
+    std::fs::write(c._fx.base.join("f0/a.rs"), "x").unwrap();
+    let prompt = c.tui.read_with(c.v, |t, _| t.embed_prompt().unwrap());
+    c.v.update(|window, cx| window.focus(&gpui::Focusable::focus_handle(&prompt, cx), cx));
+    c.v.simulate_input("@");
+    c.v.run_until_parked();
+    assert!(c.v.debug_bounds("sa-chat-completion").is_some(), "popup");
+    push_ask(&mut c, true);
+    c.v.run_until_parked();
+    assert!(c.v.debug_bounds("sa-chat-completion").is_none());
+    c.v.simulate_keystrokes("down enter");
+    c.v.run_until_parked();
+    assert_eq!(asked(&mut c).0, 1);
+}

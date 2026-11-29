@@ -1112,3 +1112,42 @@ fn attach_writes_mentions_by_the_engines_rules_and_the_ring_and_branch_show_what
         "@a.md @docs/ "
     );
 }
+
+#[gpui::test]
+fn an_ask_closes_the_picker_and_nothing_opens_over_it(cx: &mut TestAppContext) {
+    use crate::superagent::model_picker::ModelChoice;
+    let (r, v) = mount(cx, Confirm::All);
+    r.chat.update(v, |c, cx| {
+        c.models = Some((vec![ModelChoice::default()], "p/a".into()));
+        cx.notify();
+    });
+    v.run_until_parked();
+    let click = |v: &mut VisualTestContext, id: &'static str| {
+        let at = v.debug_bounds(id).unwrap().center();
+        v.simulate_click(at, Modifiers::none());
+        v.run_until_parked();
+    };
+    click(v, "sa-chat-model");
+    assert!(v.debug_bounds("sa-model-picker").is_some());
+    r.chat.update(v, |c, cx| {
+        c.on_msg(UiMsg::Approval(Box::new(ask("a1"))), cx)
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("sa-model-picker").is_none());
+    r.chat.update_in(v, |c, window, cx| {
+        assert!(c.composer.focus_handle(cx).is_focused(window), "keys left");
+    });
+    // neither the chip (pointer or keyboard) nor the attach button opens anything, the modal closed or not
+    r.chat.update_in(v, |c, window, cx| {
+        c.toggle_picker(window, cx);
+        c.dismiss_modal(cx);
+        c.attach(false, window, cx);
+    });
+    v.run_until_parked();
+    click(v, "sa-chat-model");
+    assert!(v.debug_bounds("sa-model-picker").is_none());
+    assert!(!v.cx.did_prompt_for_paths());
+    v.simulate_keystrokes("down enter");
+    v.run_until_parked();
+    assert_eq!(r.chat.read_with(v, |c, _| c.asks.all().len()), 1);
+}

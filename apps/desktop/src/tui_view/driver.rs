@@ -1501,6 +1501,17 @@ impl TuiView {
         if self.embed.is_some() && !self.shown {
             return false;
         }
+        // a key that finds a composer popover and a dialog together was aimed at the popover: it only removes the
+        // popover, and the dialog starts over
+        if self.embed.is_some()
+            && self.live.as_ref().is_some_and(|l| {
+                !l.live.dialogs.is_empty() && (self.popover_open || l.comp.is_some())
+            })
+        {
+            self.embed_drop_popovers();
+            cx.notify();
+            return true;
+        }
         // Esc cancels a pending Run approval (it never approves); the key then goes on as before
         if ks.key == "escape" {
             self.gate.borrow_mut().cancel();

@@ -568,3 +568,30 @@ fn the_queues_gaps_and_records_keep_the_welcome_page_away() {
     };
     assert!(!only_records.is_empty());
 }
+
+#[test]
+fn a_model_name_is_cut_for_the_card() {
+    let long = format!("p/{}", "x".repeat(5000));
+    let l = super::welcome::model_label(&long);
+    assert_eq!(l.chars().count(), 81);
+    assert!(l.ends_with('\u{2026}'));
+    assert_eq!(super::welcome::model_label("p/m"), "p/m");
+}
+
+#[gpui::test]
+fn the_workspace_menu_goes_when_something_waits_for_the_person(cx: &mut TestAppContext) {
+    let (h, v) = welcome_with(cx, Some(usage()));
+    h.update(v, |h, cx| h.card_control_key(1, "enter", cx));
+    v.run_until_parked();
+    assert!(v.debug_bounds("sa-usage-ws-0").is_some());
+    let o = h.read_with(v, |h, _| h.outcomes.clone());
+    o.update(v, |o, cx| {
+        o.set_chat_asks(
+            vec![("ask:1".into(), "Super-Agent: Bash needs permission".into())],
+            cx,
+        )
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("sa-usage-ws-0").is_none());
+    assert!(!h.read_with(v, |h, _| h.welcome.menu));
+}

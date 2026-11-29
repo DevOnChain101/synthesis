@@ -569,6 +569,10 @@ pub fn render(
     } else {
         (None, conversation)
     };
+    if !welcome {
+        // the workspace menu never outlives its page (it would come back over what waits for the person)
+        home.welcome.menu = false;
+    }
     let page = welcome.then(|| home.welcome_page(window, cx));
     let body: Vec<AnyElement> = if m.loading {
         vec![home.skeleton()]

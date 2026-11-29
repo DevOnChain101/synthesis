@@ -125,6 +125,8 @@ pub struct ConductorChat {
     /// The effort level chosen here (`None`: auto).
     effort: Option<String>,
     picker: Option<(Entity<ModelPicker>, Subscription)>,
+    /// An ask closed the picker: the next draw gives the keys back to the box.
+    picker_yielded: bool,
     chip_focus: FocusHandle,
     attach_focus: [FocusHandle; 2],
     place: Entity<Place>,
@@ -203,6 +205,7 @@ impl ConductorChat {
             pick: None,
             effort: None,
             picker: None,
+            picker_yielded: false,
             chip_focus: cx.focus_handle().tab_stop(true),
             attach_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             place: {
@@ -311,9 +314,24 @@ impl ConductorChat {
         }
     }
 
+    /// A permission ask waits (its modal may have been closed with Esc: it is still undecided).
+    fn ask_pending(&self) -> bool {
+        !self.asks.all().is_empty()
+    }
+
+    /// No popover of the composer stays while an ask waits.
+    fn yield_to_ask(&mut self) {
+        if self.ask_pending() && self.picker.take().is_some() {
+            self.picker_yielded = true;
+        }
+    }
+
     fn toggle_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.picker.is_some() {
             return self.close_picker(window, cx);
+        }
+        if self.ask_pending() {
+            return;
         }
         let data = self.picker_data();
         let p = cx.new(|cx| ModelPicker::new(data, cx));
@@ -358,6 +376,9 @@ impl ConductorChat {
 
     /// The attach button: the native picker, then [`Self::attach_paths`].
     fn attach(&mut self, folders: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ask_pending() {
+            return;
+        }
         let mixed = cx.can_select_mixed_files_and_dirs();
         let rx = cx.prompt_for_paths(composer::prompt_options(mixed, folders));
         cx.spawn_in(window, async move |this, cx| {
@@ -528,6 +549,8 @@ impl ConductorChat {
                 {
                     e.answer(&a.id, Choice::Deny);
                 }
+                // nothing stays open over the ask's modal
+                self.yield_to_ask();
             }
             UiMsg::Withdraw(id) => self.asks.withdraw(&id),
             UiMsg::Input(a) => {
@@ -1017,6 +1040,10 @@ impl Render for ConductorChat {
         self.place.update(cx, |p, cx| p.follow(Some(folder), cx));
         if self.gate == Gate::Ready && self.models.is_none() {
             self.read_models(cx);
+        }
+        self.yield_to_ask();
+        if std::mem::take(&mut self.picker_yielded) {
+            window.focus(&self.composer.focus_handle(cx), cx);
         }
         if let Some((p, _)) = &self.picker {
             let (p, data) = (p.clone(), self.picker_data());

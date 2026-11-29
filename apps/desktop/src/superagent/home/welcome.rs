@@ -97,6 +97,16 @@ pub fn workspace_labels(roots: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// A stored model name (a provider's text) as the card shows it: cleaned and cut.
+pub fn model_label(name: &str) -> String {
+    const MAX: usize = 80;
+    let s = sanitize_for_display(name);
+    match s.char_indices().nth(MAX) {
+        Some((i, _)) => format!("{}\u{2026}", &s[..i]),
+        None => s,
+    }
+}
+
 fn percent(f: f64) -> String {
     format!("{:.1}%", f * 100.)
 }
@@ -399,7 +409,7 @@ impl HomeView {
         }));
         all.extend(s.favourite.as_deref().map(|m| {
             // the tile shows the model's own name, the tooltip adds the provider
-            let full = sanitize_for_display(m);
+            let full = model_label(m);
             let name = full.split_once('/').map_or(full.as_str(), |(_, n)| n);
             tile(
                 "sa-usage-favourite",
@@ -462,7 +472,7 @@ impl HomeView {
                 .into_any_element();
         }
         let rows = s.models.iter().enumerate().map(|(i, m)| {
-            let name = sanitize_for_display(&m.name);
+            let name = model_label(&m.name);
             let mut facts = vec![
                 plural(m.c.replies, "reply", "replies"),
                 format!("{} tokens", compact(m.c.tokens())),

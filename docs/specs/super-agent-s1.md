@@ -465,7 +465,9 @@ Both composers (orchestrator and session) have:
 - **Attach** in front of the model chip (tab stop, Enter, Space or click, tooltip): the native picker, files and folders in one where the platform can, else a file and a folder button. It writes the `@path` mention a person would type at the cursor (relative to the working folder; `@"..."` with spaces). Refused with a visible notice, nothing written: outside the working folders, secret files, read-deny rules, unreadable settings, names with hidden or control characters. A session attaches PNG and JPEG as images (the dropped-file path); the orchestrator chat sends text only and takes no images. A WSL session refuses (type the `@path`). Before the orchestrator chat starts, the check uses the folder with the user and managed settings (untrusted project); the engine applies its rules again when the mention is expanded.
 - **Context ring** before the send button whenever the window is known: the engine's `context.usage` numbers; before the first one an empty ring, "No context used yet". An unknown window draws no ring.
 
-Open item: text an `@` mention inlines into the orchestrator chat (typed or attached) does not mark the turn as tainted for its proposal cards.
+A dialog and a composer popover never coexist (model picker, completion popup, workspace menu): a pending dialog or ask closes them, they do not open while one waits, and a key that finds both only closes the popover and resets the dialog (not engaged, nothing chosen, armed again). The attach button does nothing then; a line starting with `!` refuses attach.
+
+Open item (blocking for auto-eligibility, approvals.md 12a): text an `@` mention inlines into the orchestrator chat (typed or attached) does not mark the turn as tainted for its proposal cards.
 
 ### 5.6 New session and the session frame (owner decisions 2026-11-20 and 2026-11-21)
 

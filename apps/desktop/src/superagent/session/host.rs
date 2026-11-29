@@ -742,6 +742,31 @@ pub(crate) mod tests {
             assert!(said.contains("attach outside.txt: outside"), "{said}");
         });
         assert!(v.debug_bounds("sa-chat-folder").is_some());
+        // a `!` line runs as a shell command: nothing picked goes into it
+        view.update_in(v, |t, w, cx| {
+            let prompt = t.embed_prompt().unwrap();
+            prompt.update(cx, |s, cx| s.set_value("  !cat ".to_string(), w, cx));
+            t.embed_attach(&paths[..1], w, cx);
+        });
+        view.read_with(v, |t, cx| {
+            let prompt = t.embed_prompt().unwrap();
+            assert_eq!(prompt.read(cx).value().as_ref(), "  !cat ");
+            let said = format!("{:?}", t.embed_live().unwrap().convo().items);
+            assert!(said.contains("runs as a shell command"), "{said}");
+        });
+        // a session off screen takes no image, and says so
+        h.update(v, |h, cx| h.sync(&fr, false, cx));
+        view.update_in(v, |t, w, cx| {
+            let prompt = t.embed_prompt().unwrap();
+            prompt.update(cx, |s, cx| s.set_value(String::new(), w, cx));
+            t.embed_attach(&paths[3..], w, cx);
+        });
+        view.read_with(v, |t, _| {
+            let live = t.embed_live().unwrap();
+            assert_eq!(live.images.len(), 1, "still only the first");
+            let said = format!("{:?}", live.convo().items);
+            assert!(said.contains("was not on screen"), "{said}");
+        });
         h.update(v, |h, cx| h.sync(&Frames::default(), true, cx));
         drop(view);
         v.run_until_parked();

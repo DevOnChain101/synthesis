@@ -77,6 +77,7 @@ impl ChatHost {
             cx.observe(&place, |_, _, cx| cx.notify()),
             // the engine, a dialog or the gate changed: draw again; a line handed back unsent returns to the box
             cx.observe_in(&tui, window, |this, tui, window, cx| {
+                this.yield_to_dialog(window, cx);
                 tui.update(cx, |t, cx| t.embed_restore_prompt(window, cx));
                 let _ = this;
                 cx.notify();
@@ -112,6 +113,9 @@ impl ChatHost {
 
     /// The attach button: the native picker, then the session takes what was chosen under its own rules.
     fn attach(&mut self, folders: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tui.read(cx).embed_dialog_pending() {
+            return;
+        }
         let mixed = cx.can_select_mixed_files_and_dirs();
         let rx = cx.prompt_for_paths(composer::prompt_options(mixed, folders));
         cx.spawn_in(window, async move |this, cx| {
@@ -129,6 +133,9 @@ impl ChatHost {
     fn toggle_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.picker.is_some() {
             return self.close_picker(window, cx);
+        }
+        if self.tui.read(cx).embed_dialog_pending() {
+            return;
         }
         let Some(data) = self.tui.read(cx).embed_live().map(picker_data) else {
             return;
@@ -148,11 +155,33 @@ impl ChatHost {
         });
         window.focus(&p.focus_handle(cx), cx);
         self.picker = Some((p, sub));
+        self.tui.update(cx, |t, _| t.embed_set_popover(true));
+        cx.notify();
+    }
+
+    /// A pending dialog owns the keyboard: no popover stays over the composer beside it.
+    fn yield_to_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tui = self.tui.read(cx);
+        if !tui.embed_dialog_pending()
+            || (self.picker.is_none() && tui.embed_completion().is_none())
+        {
+            return;
+        }
+        // the keys leave a closed popover (a hidden frame's popover never holds them: nothing moves then)
+        let held = self
+            .picker
+            .take()
+            .is_some_and(|p| p.0.focus_handle(cx).contains_focused(window, cx));
+        self.tui.update(cx, |t, _| t.embed_drop_popovers());
+        if held && let Some(p) = self.tui.read(cx).embed_prompt() {
+            window.focus(&p.focus_handle(cx), cx);
+        }
         cx.notify();
     }
 
     fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.picker = None;
+        self.tui.update(cx, |t, _| t.embed_set_popover(false));
         if let Some(p) = self.tui.read(cx).embed_prompt() {
             window.focus(&p.focus_handle(cx), cx);
         }
@@ -850,6 +879,7 @@ impl Focusable for ChatHost {
 
 impl Render for ChatHost {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.yield_to_dialog(window, cx);
         let tui = self.tui.clone();
         // the follow rule reads the last draw's scroll position
         let (max, off) = (

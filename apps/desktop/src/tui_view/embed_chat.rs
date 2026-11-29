@@ -8,13 +8,18 @@ use gpui::{Context, Focusable as _, Window};
 use gpui_component::input::TextareaState;
 
 use super::TuiView;
-use crate::live::{Action, Live};
+use crate::live::{ARM_MS, Action, Live, now_ms};
 use crate::superagent::composer;
 
 impl TuiView {
     /// The engine state the host draws from.
     pub(crate) fn embed_live(&self) -> Option<&Live> {
         self.live.as_ref().map(|l| &l.live)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn embed_live_mut(&mut self) -> Option<&mut Live> {
+        self.live.as_mut().map(|l| &mut l.live)
     }
 
     /// The prompt box: the host draws it as its composer, so Enter, focus, paste and the send rules (held while the
@@ -103,6 +108,33 @@ impl TuiView {
         cx.notify();
     }
 
+    /// A permission, plan, question or picker dialog waits.
+    pub(crate) fn embed_dialog_pending(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|l| !l.live.dialogs.is_empty())
+    }
+
+    /// The host's composer opened or closed a popover of its own.
+    pub(crate) fn embed_set_popover(&mut self, open: bool) {
+        self.popover_open = open;
+    }
+
+    /// A dialog and a popover over the composer never coexist: the completion popup goes (the host drops its own),
+    /// and the front dialog starts over: nothing chosen, not engaged, armed again.
+    pub(crate) fn embed_drop_popovers(&mut self) {
+        self.popover_open = false;
+        self.auto_ready.clear();
+        let Some(lu) = &mut self.live else { return };
+        lu.comp = None;
+        if let Some(d) = lu.live.dialogs.first_mut() {
+            d.engaged = false;
+            d.sel = 0;
+            d.armed_until = d.armed_until.max(now_ms() + ARM_MS);
+        }
+        lu.dirty = true;
+    }
+
     /// The files and folders of the attach button: an image goes the way of a dropped one, anything else is
     /// written into the prompt as its `@` mention; what the rules refuse is said.
     pub(crate) fn embed_attach(
@@ -120,6 +152,15 @@ impl TuiView {
             lu.dirty = true;
             return cx.notify();
         };
+        // a `!` line runs as a shell command: nothing picked from a dialog goes into one
+        if lu.prompt.read(cx).value().trim_start().starts_with('!') {
+            lu.live.note(
+                "attach: a line that starts with ! runs as a shell command; nothing was attached",
+                true,
+            );
+            lu.dirty = true;
+            return cx.notify();
+        }
         let (images, others): (Vec<PathBuf>, Vec<PathBuf>) = paths
             .iter()
             .cloned()
@@ -134,7 +175,15 @@ impl TuiView {
         lu.dirty = true;
         let prompt = lu.prompt.clone();
         if !images.is_empty() {
-            self.drop_files(&images, cx);
+            // a hidden frame takes no drop: picked files must not vanish without a word
+            if self.shown {
+                self.drop_files(&images, cx);
+            } else if let Some(lu) = &mut self.live {
+                lu.live.note(
+                    "image: not attached, this session was not on screen; attach it again here",
+                    true,
+                );
+            }
         }
         if !mentions.is_empty() {
             let (value, cursor) = {

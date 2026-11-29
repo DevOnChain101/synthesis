@@ -527,6 +527,14 @@ Rollback per slice: P1 is reads plus an additive event field (revert the PR; old
 
 ---
 
+## 12a. Blocking items before any proposal becomes auto-eligible
+
+Nothing runs on `auto_eligible` today (`Confirm::Auto` only marks it). Before anything does, both of these hold, with tests:
+1. **Mention expansion in the conductor role taints.** The engine inlines `@path` mentions into the orchestrator chat's turn (typed or attached) like any session's; that file text is data from the workspace, so the turn must set the host's `tainted` (with a source), which it does not today.
+2. **`@` tokens are stripped before `names()`.** `conductor/host.rs` `names()` splits the person's line on non-alphanumerics, so a mention such as `@notes/s3-plan.md` counts as the person naming session `s3`. Mentions must be removed from the line before that test (and the `@s3` handle form decided with it).
+
+---
+
 ## 13. Open questions for the owner (defaults apply if unanswered)
 
 | Q | Question | Recommended default |
