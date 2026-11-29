@@ -68,6 +68,15 @@ pub fn git_listing(cwd: &Path, env: &Env, trusted: bool) -> GitListing {
             return out;
         }
     };
+    // status paths are relative to the repository's top folder, which may be above this one
+    let Some(prefix) = git
+        .run(cwd, &["rev-parse", "--show-prefix"], b'\n')
+        .map(|(o, _)| clean_line(String::from_utf8_lossy(&o).trim_end_matches(['\r', '\n'])))
+    else {
+        out.notes
+            .push("git did not say where this folder is: no badges".to_string());
+        return out;
+    };
     git.exec = RealExec {
         timeout: STATUS_TIME,
         max: STATUS_BYTES,
@@ -92,7 +101,15 @@ pub fn git_listing(cwd: &Path, env: &Env, trusted: bool) -> GitListing {
     }
     out.listing.git = true;
     for (p, c) in parse_status(&st) {
-        let p = p.trim_end_matches('/').to_string();
+        let p = p.trim_end_matches('/');
+        // an ignored folder at or above this one: everything here is ignored ("")
+        if c == '!' && prefix.starts_with(&format!("{p}/")) {
+            out.listing.ignored.insert(String::new());
+            continue;
+        }
+        let Some(p) = p.strip_prefix(&prefix).map(str::to_string) else {
+            continue; // elsewhere in the repository
+        };
         if c == '!' {
             out.listing.ignored.insert(p);
         } else {
@@ -286,46 +303,53 @@ fn comps_of(dir: &str) -> Option<Vec<&str>> {
     .then_some(comps)
 }
 
-/// Whether `dir` or a folder above it is ignored.
-fn under_ignored(l: &Listing, dir: &str) -> bool {
-    !dir.is_empty()
-        && (l.ignored.contains(dir)
-            || dir
+impl Listing {
+    /// Whether `path` or a folder above it is ignored ("" in the set: the whole folder is).
+    pub fn is_ignored(&self, path: &str) -> bool {
+        self.ignored.contains("")
+            || self.ignored.contains(path)
+            || path
                 .match_indices('/')
-                .any(|(i, _)| l.ignored.contains(&dir[..i])))
+                .any(|(i, _)| self.ignored.contains(&path[..i]))
+    }
 }
 
 /// Which ignored entries are not listed at all: secret-shaped names and the user's deny patterns. An ignored
-/// `.env` was never in the tree and stays out of it.
+/// `.env` was never in the tree and stays out of it. The policy is asked about ABSOLUTE paths against the
+/// WORKSPACE folder, which may be above the folder shown.
 struct Hide<'a> {
     secrets: &'a SecretPolicy,
     root: &'a Path,
+    workspace: &'a Path,
     real: PathBuf,
+    real_workspace: PathBuf,
 }
 
 impl<'a> Hide<'a> {
-    fn new(root: &'a Path, secrets: &'a SecretPolicy) -> Self {
-        let real = synthesis_core::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    fn new(root: &'a Path, workspace: &'a Path, secrets: &'a SecretPolicy) -> Self {
+        let real = |p: &Path| synthesis_core::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         Self {
             secrets,
             root,
-            real,
+            workspace,
+            real: real(root),
+            real_workspace: real(workspace),
         }
     }
 
     fn hidden(&self, rel: &str, link: bool) -> bool {
-        let p = Path::new(rel);
+        let (given, real) = (self.root.join(rel), self.real.join(rel));
         if link {
             // where it points counts too (this one asks the disk)
-            return self.secrets.is_secret_shaped_in(p, self.root);
+            return self.secrets.is_secret_target_in(&given, self.workspace);
         }
-        // no link on the way (the folder was opened that way), so the names are the real path: no disk access
-        synthesis_core::secrets::is_secret_shaped_in(p, self.root)
-            || self.secrets.deny_list().matches(p, self.root)
+        // no link on the way (the folder was opened that way), so these are the real path: no disk access
+        synthesis_core::secrets::is_secret_shaped_in(&real, &self.real_workspace)
+            || self.secrets.deny_list().matches(&given, self.workspace)
             || self
                 .secrets
                 .deny_list()
-                .matches(&self.real.join(p), &self.real)
+                .matches(&real, &self.real_workspace)
     }
 }
 
@@ -336,9 +360,12 @@ pub fn dir_mtime(root: &Path, dir: &str) -> Option<SystemTime> {
 
 /// Reads the directory `dir` (relative, `/`-separated, "" is `root`) NOW. `progress` gets sorted partial
 /// listings of a large directory while it is read. `None`: cancelled, or not a directory of the project (a link
-/// on the way is not entered, it could lead out of the folder or round in a loop).
+/// on the way is not entered, it could lead out of the folder or round in a loop). `workspace` is the folder the
+/// user's deny patterns are written for (`root` or a folder above it).
+#[allow(clippy::too_many_arguments)]
 pub fn read_dir(
     root: &Path,
+    workspace: &Path,
     dir: &str,
     listing: &Listing,
     secrets: &SecretPolicy,
@@ -348,8 +375,8 @@ pub fn read_dir(
     let comps = comps_of(dir)?;
     let mtime = dir_mtime(root, dir);
     let here = open_here(root, &comps)?;
-    let hide = Hide::new(root, secrets);
-    let inherited = under_ignored(listing, dir);
+    let hide = Hide::new(root, workspace, secrets);
+    let inherited = listing.is_ignored(dir);
     let mut path = if dir.is_empty() {
         String::new()
     } else {
@@ -645,8 +672,10 @@ pub struct SearchEnd {
 /// against the path), nearest the top first. Reads as [`read_dir`] does (no link followed, the same entries
 /// hidden); only version-control directories are skipped. `report` gets the matches in batches with the number
 /// of entries looked at. Memory holds the directories still to visit and one batch.
+#[allow(clippy::too_many_arguments)]
 pub fn search(
     root: &Path,
+    workspace: &Path,
     query: &str,
     listing: &Listing,
     secrets: &SecretPolicy,
@@ -655,9 +684,9 @@ pub fn search(
 ) -> SearchEnd {
     let needle = query.to_lowercase();
     let by_path = needle.contains('/');
-    let hide = Hide::new(root, secrets);
+    let hide = Hide::new(root, workspace, secrets);
     let mut end = SearchEnd::default();
-    let mut queue = VecDeque::from([(String::new(), false)]);
+    let mut queue = VecDeque::from([(String::new(), listing.is_ignored(""))]);
     let (mut batch, mut found, mut last) = (vec![], 0, Instant::now());
     let mut folded = String::new();
     while let Some((dir, inherited)) = queue.pop_front() {

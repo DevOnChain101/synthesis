@@ -23,6 +23,7 @@ use gpui_component::text::TextView;
 use synthesis_cli_ui_render::theme as t;
 use synthesis_view::project::{self, tree};
 
+use super::explorer_tree::Scanned;
 use super::panels::{OnClick, dim, icon, strong, text};
 use super::{ChatTab, TuiView, WantPane};
 use crate::live::NoticeKind;
@@ -39,6 +40,8 @@ pub const PREVIEW_LINES: usize = 2000;
 pub struct Preview {
     pub path: String,
     pub body: Result<PreviewText, String>,
+    /// The text holds what looks like a secret (the check diffs are withheld by).
+    pub secretish: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,10 +54,12 @@ pub struct PreviewText {
 }
 
 /// Reads `rel` (a path of the project tree) under `root` for the preview. Refuses what must not be shown: a
-/// path that leaves the folder (`..`, an absolute path, a link out of it), a secret file, a file that is not
-/// regular, binary content; reads at most [`PREVIEW_BYTES`] and shows at most [`PREVIEW_LINES`] lines.
+/// path that leaves the folder (`..`, an absolute path, a link out of it), a secret file (`workspace` is the
+/// folder the user's deny patterns are written for), a file that is not regular, binary content. On unix the file
+/// that was checked is opened with no link followed and without blocking (as the engine opens it). Reads at most [`PREVIEW_BYTES`] and shows at most [`PREVIEW_LINES`] lines.
 pub fn read_preview(
     root: &Path,
+    workspace: &Path,
     rel: &str,
     secrets: &synthesis_core::secret_policy::SecretPolicy,
 ) -> Result<PreviewText, String> {
@@ -74,16 +79,34 @@ pub fn read_preview(
     if !real.starts_with(&real_root) {
         return Err("the file is outside the project folder".into());
     }
-    if secrets.is_secret_shaped_in(&real, &real_root) || secrets.is_secret_shaped_in(p, root) {
+    let real_workspace = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.into());
+    if secrets.is_secret_shaped_in(&real, &real_workspace)
+        || secrets.is_secret_shaped_in(&full, workspace)
+    {
         return Err("a secret file (keys, .env, credentials) is not shown".into());
     }
-    let meta = std::fs::metadata(&real).map_err(|e| e.to_string())?;
+    // looked at before it is opened: a pipe is never opened, even to look
+    if !std::fs::symlink_metadata(&real)
+        .map_err(|e| e.to_string())?
+        .is_file()
+    {
+        return Err("not a regular file".into());
+    }
+    #[cfg(unix)]
+    let file = {
+        let inner = real.strip_prefix(&real_root).map_err(|e| e.to_string())?;
+        synthesis_app::engine_fs::open_beneath(&real_root, inner)
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(&real);
+    let file = file.map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err("not a regular file".into());
     }
     let mut buf = Vec::new();
-    std::fs::File::open(&real)
-        .and_then(|f| f.take(PREVIEW_BYTES as u64 + 1).read_to_end(&mut buf))
+    file.take(PREVIEW_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
         .map_err(|e| e.to_string())?;
     let cut_bytes = buf.len() > PREVIEW_BYTES;
     buf.truncate(PREVIEW_BYTES);
@@ -337,17 +360,19 @@ impl TuiView {
         let (dir, env, trusted) = (PathBuf::from(&cwd), lu.cfg.env.clone(), lu.live.trusted);
         // WSL mode: the engine scans its own folder (a path of this machine would be the Windows view of it)
         let remote = lu.live.engine.clone().filter(|e| e.is_remote());
+        let before = self.tree.git.clone();
         let job = cx.background_spawn(async move {
+            let scanned = |git, root| (Scanned::new(git, before.as_ref()), root);
             let Some(e) = remote else {
-                return (tree::git_listing(&dir, &env, trusted), None);
+                return scanned(tree::git_listing(&dir, &env, trusted), None);
             };
             match e
                 .remote()
                 .ok_or_else(|| "not a WSL engine".to_string())
                 .and_then(|r| r.fs_list())
             {
-                Ok((git, root)) => (git, Some(root)),
-                Err(why) => (
+                Ok((git, root)) => scanned(git, Some(root)),
+                Err(why) => scanned(
                     tree::GitListing {
                         refused: Some(why),
                         ..Default::default()
@@ -357,25 +382,24 @@ impl TuiView {
             }
         });
         cx.spawn(async move |this, cx| {
-            let (git, root) = job.await;
+            let (mut scanned, root) = job.await;
             this.update(cx, |t, cx| {
                 let now = t
                     .live
                     .as_ref()
                     .map(|l| l.live.cwd.clone())
                     .unwrap_or_default();
-                let refused = git.refused.is_some();
-                let Some(changed) = t.tree.land(epoch, &now, git, cwd, changes, trusted) else {
+                let refused = scanned.git.refused.is_some();
+                let auto_open = std::mem::take(&mut scanned.auto_open);
+                let Some(changed) = t.tree.land(epoch, &now, scanned, cwd, changes, trusted) else {
                     return cx.notify();
                 };
                 if refused {
                     return cx.notify();
                 }
                 // the first look opens the parents of the changed files
-                if !t.ts.tree_init
-                    && let Some(g) = &t.tree.git
-                {
-                    t.ts.tree_open = tree::changed_dirs(&g.listing).into_iter().collect();
+                if !t.ts.tree_init {
+                    t.ts.tree_open = auto_open.into_iter().collect();
                     t.ts.tree_init = true;
                 }
                 let force = std::mem::take(&mut t.tree.force) || changed;
@@ -416,28 +440,31 @@ impl TuiView {
         let (rel, for_diff) = (path.clone(), path.clone());
         let epoch = self.tree.epoch;
         let remote = lu.live.engine.clone().filter(|e| e.is_remote());
-        let secrets = lu
-            .live
-            .engine
-            .as_ref()
-            .map(|e| e.secrets())
-            .unwrap_or_default();
+        let (secrets, workspace) = self.secrets();
         let job = cx.background_spawn(async move {
-            match remote {
+            let body = match remote {
                 Some(e) => e
                     .remote()
                     .ok_or_else(|| "not a WSL engine".to_string())
                     .and_then(|r| r.fs_read(&rel))
                     .map(|(lines, size, cut)| PreviewText { lines, size, cut }),
-                None => read_preview(&root, &rel, &secrets),
-            }
+                None => read_preview(&root, &workspace, &rel, &secrets),
+            };
+            let secretish = body
+                .as_ref()
+                .is_ok_and(|b| project::unless_secret(b.lines.clone()).is_err());
+            (body, secretish)
         });
         cx.spawn(async move |this, cx| {
-            let body = job.await;
+            let (body, secretish) = job.await;
             this.update(cx, |t, cx| {
                 // a file read under another session's root is not this session's preview
                 if t.tree.epoch == epoch && t.ts.tree_sel.as_deref() == Some(path.as_str()) {
-                    t.ts.preview = Some(Preview { path, body });
+                    t.ts.preview = Some(Preview {
+                        path,
+                        body,
+                        secretish,
+                    });
                     cx.notify();
                 }
             })
@@ -921,7 +948,8 @@ impl TuiView {
         .on_click(cx.listener(|this, _, _, cx| {
             this.ts.sel = None;
             this.copy_selection(cx);
-            this.ts.copied_at = Some(std::time::Instant::now());
+            // no check mark for a copy that was refused
+            this.ts.copied_at = this.withheld().is_none().then(std::time::Instant::now);
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(1550))
@@ -974,9 +1002,13 @@ impl TuiView {
                         .flex()
                         .flex_col()
                         .child(head(info).child(toggle).child(refresh))
-                        .child(div().p(px(14.)).text_color(text()).child(
-                            TextView::markdown(("fx-md", id), b.lines.join("\n")).selectable(true),
-                        ));
+                        .child(
+                            div().p(px(14.)).text_color(text()).child(
+                                TextView::markdown(("fx-md", id), b.lines.join("\n"))
+                                    // selected text is copied by the view itself: none for a withheld file
+                                    .selectable(self.withheld().is_none()),
+                            ),
+                        );
                 }
                 div()
                     .flex()
@@ -1144,9 +1176,13 @@ mod tests {
 
     #[test]
     fn a_scan_of_the_session_left_is_dropped_and_one_of_this_session_lands() {
-        let git = |note: &str| tree::GitListing {
-            notes: vec![note.into()],
-            ..Default::default()
+        // a scan as it comes back: compared with what the tree held when it began
+        let git = |note: &str, held: &Tree| {
+            let git = tree::GitListing {
+                notes: vec![note.into()],
+                ..Default::default()
+            };
+            Scanned::new(git, held.git.as_ref())
         };
         let mut t = Tree::default();
         // session A starts a scan, the person switches to B before it ends
@@ -1156,27 +1192,33 @@ mod tests {
         let b = t.begin();
         assert_ne!(a, b);
         // A's result lands late: nothing changes, B is still loading
-        assert_eq!(t.land(a, "/b", git("a"), "/b".into(), 0, true), None);
+        let late = git("a", &t);
+        assert_eq!(t.land(a, "/b", late, "/b".into(), 0, true), None);
         assert!(t.git.is_none() && t.loading);
         // B's own result is kept
-        assert_eq!(t.land(b, "/b", git("b"), "/b".into(), 0, true), Some(true));
+        let first = git("b", &t);
+        assert_eq!(t.land(b, "/b", first, "/b".into(), 0, true), Some(true));
         assert!(t.git.as_ref().is_some_and(|g| g.notes == ["b"]) && !t.loading);
         assert_eq!(t.for_cwd, "/b");
         // the same answer again is no change
         let b2 = t.begin();
-        assert_eq!(
-            t.land(b2, "/b", git("b"), "/b".into(), 1, true),
-            Some(false)
-        );
+        let again = git("b", &t);
+        assert_eq!(t.land(b2, "/b", again, "/b".into(), 1, true), Some(false));
+        // compared with an answer another scan has replaced meanwhile: taken as a change
+        let stale = git("b", &Tree::default());
+        let b3 = t.begin();
+        assert_eq!(t.land(b3, "/b", stale, "/b".into(), 1, true), Some(true));
         // the same session with another folder (a result for a folder no longer shown) is dropped too
         let c = t.begin();
-        assert_eq!(t.land(c, "/c", git("c"), "/b".into(), 0, true), None);
+        let other = git("c", &t);
+        assert_eq!(t.land(c, "/c", other, "/b".into(), 0, true), None);
         assert!(!t.loading);
         // back to A: a fresh scan, B's tree is gone
         t.reset();
         assert!(t.git.is_none() && t.for_cwd.is_empty());
         let a2 = t.begin();
-        assert!(t.land(a2, "/a", git("a"), "/a".into(), 0, true).is_some());
+        let back = git("a", &t);
+        assert!(t.land(a2, "/a", back, "/a".into(), 0, true).is_some());
         assert_eq!(t.for_cwd, "/a");
     }
 
@@ -1200,21 +1242,21 @@ mod tests {
         std::fs::write(root.join(".env"), "KEY=1\n").unwrap();
         std::fs::write(root.join("bin.dat"), [0u8, 1, 2, 3]).unwrap();
         std::fs::write(root.join("big.txt"), "x\n".repeat(PREVIEW_LINES + 10)).unwrap();
-        let ok = read_preview(root, "a.txt", &Default::default()).unwrap();
+        let ok = read_preview(root, root, "a.txt", &Default::default()).unwrap();
         assert_eq!((ok.lines.len(), ok.cut), (2, false));
         assert!(
-            read_preview(root, ".env", &Default::default())
+            read_preview(root, root, ".env", &Default::default())
                 .unwrap_err()
                 .contains("secret")
         );
         assert!(
-            read_preview(root, "bin.dat", &Default::default())
+            read_preview(root, root, "bin.dat", &Default::default())
                 .unwrap_err()
                 .contains("binary")
         );
-        assert!(read_preview(root, "../a.txt", &Default::default()).is_err());
-        assert!(read_preview(root, "/etc/hosts", &Default::default()).is_err());
-        let big = read_preview(root, "big.txt", &Default::default()).unwrap();
+        assert!(read_preview(root, root, "../a.txt", &Default::default()).is_err());
+        assert!(read_preview(root, root, "/etc/hosts", &Default::default()).is_err());
+        let big = read_preview(root, root, "big.txt", &Default::default()).unwrap();
         assert_eq!((big.lines.len(), big.cut), (PREVIEW_LINES, true));
         #[cfg(unix)]
         {
@@ -1222,7 +1264,7 @@ mod tests {
             std::fs::write(out.path().join("o.txt"), "outside").unwrap();
             std::os::unix::fs::symlink(out.path().join("o.txt"), root.join("link.txt")).unwrap();
             assert!(
-                read_preview(root, "link.txt", &Default::default())
+                read_preview(root, root, "link.txt", &Default::default())
                     .unwrap_err()
                     .contains("outside")
             );

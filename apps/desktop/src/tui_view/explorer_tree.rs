@@ -3,7 +3,7 @@
 //! reading itself is `synthesis_view::project::tree`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -64,6 +64,29 @@ pub struct Tree {
     pub epoch: u64,
 }
 
+/// A scan's answer with everything that takes time worked out, off the UI thread.
+pub struct Scanned {
+    pub git: Arc<GitListing>,
+    /// The folders the first look opens.
+    pub auto_open: Vec<String>,
+    marks: HashMap<String, char>,
+    /// What it was compared with, and whether it says something else.
+    before: Option<Arc<GitListing>>,
+    changed: bool,
+}
+
+impl Scanned {
+    pub fn new(git: GitListing, before: Option<&Arc<GitListing>>) -> Self {
+        Self {
+            auto_open: tree::changed_dirs(&git.listing),
+            marks: super::explorer_git::folder_marks(&git.listing),
+            changed: before.is_none_or(|b| **b != git),
+            before: before.cloned(),
+            git: Arc::new(git),
+        }
+    }
+}
+
 impl Tree {
     /// Another session's explorer: nothing of the old tree stays, and what is still being read for it is dropped.
     pub fn reset(&mut self) {
@@ -86,7 +109,7 @@ impl Tree {
         &mut self,
         epoch: u64,
         now_cwd: &str,
-        git: GitListing,
+        scanned: Scanned,
         cwd: String,
         changes: usize,
         trusted: bool,
@@ -100,10 +123,15 @@ impl Tree {
         if cwd != now_cwd {
             return None;
         }
-        let changed = self.git.as_deref() != Some(&git);
+        // another scan landed since this one was compared: taken as a change
+        let same = |a: &Option<Arc<GitListing>>, b: &Option<Arc<GitListing>>| match (a, b) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        let changed = scanned.changed || !same(&self.git, &scanned.before);
         if changed {
-            self.marks = super::explorer_git::folder_marks(&git.listing);
-            self.git = Some(Arc::new(git));
+            self.marks = scanned.marks;
+            self.git = Some(scanned.git);
         }
         (self.for_cwd, self.at_changes, self.trusted) = (cwd, changes, trusted);
         Some(changed)
@@ -174,12 +202,25 @@ enum FindMsg {
 }
 
 impl TuiView {
-    fn secrets(&self) -> SecretPolicy {
-        self.live
-            .as_ref()
-            .and_then(|l| l.live.engine.as_ref())
-            .map(|e| e.secrets())
-            .unwrap_or_default()
+    /// The session's secret policy and the workspace folder its patterns are written for (the session folder
+    /// or one above it; the session folder itself without a local session).
+    pub(super) fn secrets(&self) -> (SecretPolicy, PathBuf) {
+        let engine = self.live.as_ref().and_then(|l| l.live.engine.as_ref());
+        let cwd = || Path::new(self.live.as_ref().map_or("", |l| l.live.cwd.as_str())).into();
+        (
+            engine.map(|e| e.secrets()).unwrap_or_default(),
+            engine.and_then(|e| e.workspace_root()).unwrap_or_else(cwd),
+        )
+    }
+
+    /// Whether git ignores the file `path` shown, or nobody can say yet (no scan landed).
+    pub(super) fn maybe_ignored(&self, path: &str) -> bool {
+        self.tree.entry(path).is_some_and(|e| e.ignored)
+            || self
+                .tree
+                .git
+                .as_ref()
+                .is_none_or(|g| g.listing.is_ignored(path))
     }
 
     /// Reads the directory `dir` off the UI thread. Without `force` a cached listing whose directory has not
@@ -193,7 +234,7 @@ impl TuiView {
         }
         let (root, epoch) = (PathBuf::from(&lu.live.cwd), self.tree.epoch);
         let remote = lu.live.engine.clone().filter(|e| e.is_remote());
-        let secrets = self.secrets();
+        let (secrets, workspace) = self.secrets();
         let cached = self
             .tree
             .dirs
@@ -232,8 +273,16 @@ impl TuiView {
                     ReadMsg::Same
                 }
                 None => ReadMsg::Done(
-                    tree::read_dir(&root, &name, &git.listing, &secrets, &stop, &mut part)
-                        .ok_or_else(|| "it is not a folder of the project any more".to_string()),
+                    tree::read_dir(
+                        &root,
+                        &workspace,
+                        &name,
+                        &git.listing,
+                        &secrets,
+                        &stop,
+                        &mut part,
+                    )
+                    .ok_or_else(|| "it is not a folder of the project any more".to_string()),
                 ),
             };
             tx.unbounded_send(msg).ok();
@@ -561,7 +610,7 @@ impl TuiView {
             return;
         };
         let root = PathBuf::from(&lu.live.cwd);
-        let (secrets, epoch) = (self.secrets(), self.tree.epoch);
+        let ((secrets, workspace), epoch) = (self.secrets(), self.tree.epoch);
         let Some(f) = self.tree.find.as_mut() else {
             return;
         };
@@ -581,6 +630,7 @@ impl TuiView {
         cx.background_spawn(async move {
             let end = tree::search(
                 &root,
+                &workspace,
                 &query,
                 &git.listing,
                 &secrets,

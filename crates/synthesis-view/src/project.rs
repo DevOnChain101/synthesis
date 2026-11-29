@@ -139,7 +139,7 @@ mod filediff;
 pub mod gutter;
 pub mod scm;
 pub mod tree;
-pub use filediff::{DIFF_LINES, FileDiff, all_added, file_diff, safe_rel};
+pub use filediff::{DIFF_LINES, FileDiff, all_added, file_diff, safe_rel, unless_secret};
 
 const MAX_ROWS: usize = 400;
 /// Rows of the project tree (every directory and file, collapsed in the window until opened).

@@ -30,7 +30,7 @@ fn write(w: &Path, p: &str, s: &str) {
 }
 
 fn read_with(w: &Path, dir: &str, l: &Listing, secrets: &SecretPolicy) -> Option<DirList> {
-    read_dir(w, dir, l, secrets, &AtomicBool::new(false), &mut |_| {})
+    read_dir(w, w, dir, l, secrets, &AtomicBool::new(false), &mut |_| {})
 }
 
 fn read(w: &Path, dir: &str, l: &Listing) -> Option<DirList> {
@@ -93,6 +93,7 @@ fn a_huge_directory_shows_every_entry_in_order_with_no_cut_and_no_label() {
     }
     let mut partial = vec![];
     let list = read_dir(
+        w,
         w,
         "target",
         &Listing::default(),
@@ -207,6 +208,7 @@ fn ignored_entries_are_listed_and_marked_but_ignored_secrets_stay_hidden() {
     let mut found = vec![];
     search(
         w,
+        w,
         "e",
         &g.listing,
         &secrets,
@@ -262,6 +264,7 @@ fn links_are_listed_as_links_and_never_entered_even_in_a_loop() {
     let mut found = vec![];
     let end = search(
         &w,
+        &w,
         "",
         &l,
         &SecretPolicy::default(),
@@ -270,6 +273,112 @@ fn links_are_listed_as_links_and_never_entered_even_in_a_loop() {
     );
     assert_eq!(end.scanned, 5);
     assert!(!found.iter().any(|f| f.contains("secret")), "{found:?}");
+}
+
+/// Names and paths of what [`search`] finds for the empty query (everything shown).
+fn all_found(w: &Path, ws: &Path, l: &Listing, secrets: &SecretPolicy) -> Vec<String> {
+    let mut found = vec![];
+    search(
+        w,
+        ws,
+        "",
+        l,
+        secrets,
+        &AtomicBool::new(false),
+        &mut |h, _| found.extend(h.into_iter().map(|h| h.path)),
+    );
+    found
+}
+
+#[cfg(unix)]
+#[test]
+fn an_ignored_link_to_a_secret_or_into_a_credential_folder_stays_hidden() {
+    let d = tempfile::tempdir().unwrap();
+    let w = d.path().join("w");
+    let out = d.path().join("out");
+    write(&out, ".aws/config", "x");
+    write(&w, ".env", "x");
+    write(&w, ".aws/config", "x");
+    write(&w, "plain.txt", "x");
+    git(&w, &["init", "-q"]);
+    write(&w, ".gitignore", "lnk_*\nbuild/\n");
+    std::fs::create_dir(w.join("build")).unwrap();
+    for (to, at) in [
+        (w.join(".env"), "lnk_env"),
+        (w.join(".aws"), "lnk_aws"),
+        (w.join(".aws/config"), "lnk_config"),
+        (out.join(".aws"), "lnk_outside"),
+        (w.join(".env"), "build/inside"),
+        (w.join("plain.txt"), "lnk_plain"),
+    ] {
+        std::os::unix::fs::symlink(to, w.join(at)).unwrap();
+    }
+    let g = git_listing(&w, &env(), true);
+    let sp = SecretPolicy::default();
+    let top = read(&w, "", &g.listing).unwrap();
+    assert!(top.position("lnk_plain").is_some());
+    for n in ["lnk_env", "lnk_aws", "lnk_config", "lnk_outside"] {
+        assert!(top.position(n).is_none(), "{n}: {:?}", names(&top));
+    }
+    assert!(names(&read(&w, "build", &g.listing).unwrap()).is_empty());
+    let found = all_found(&w, &w, &g.listing, &sp);
+    assert!(found.contains(&"lnk_plain".to_string()));
+    for n in [
+        "lnk_env",
+        "lnk_aws",
+        "lnk_config",
+        "lnk_outside",
+        "build/inside",
+    ] {
+        assert!(!found.contains(&n.to_string()), "{n}: {found:?}");
+    }
+}
+
+#[test]
+fn a_folder_below_the_workspace_has_its_own_status_paths_and_the_workspace_patterns() {
+    let d = tempfile::tempdir().unwrap();
+    let top = d.path();
+    git(top, &["init", "-q"]);
+    write(top, ".gitignore", "*.log\n");
+    write(top, "pkg/src/a.rs", "one\n");
+    write(top, "other/b.rs", "one\n");
+    git(top, &["add", "."]);
+    git(top, &["commit", "-qm", "x"]);
+    write(top, "pkg/src/a.rs", "two\n");
+    write(top, "other/b.rs", "two\n");
+    for p in ["pkg/vault/k.log", "pkg/ok.log", "pkg/secrets/data.log"] {
+        write(top, p, "x");
+    }
+    let sub = top.join("pkg");
+    let g = git_listing(&sub, &env(), true);
+    assert_eq!(
+        g.listing.status.get("src/a.rs"),
+        Some(&'M'),
+        "{:?}",
+        g.listing
+    );
+    assert!(!g.listing.status.keys().any(|p| p.contains("b.rs")));
+    assert!(g.listing.is_ignored("ok.log"));
+    // a pattern written for the workspace holds in a folder below it
+    let (deny, _) = synthesis_core::secret_policy::DenyList::new(
+        &["pkg/vault/**".to_string()],
+        None,
+        Some(top),
+        synthesis_core::PathPolicy::NATIVE,
+    );
+    let sp = SecretPolicy::new(deny);
+    let found = all_found(&sub, top, &g.listing, &sp);
+    assert!(found.contains(&"ok.log".to_string()), "{found:?}");
+    assert!(!found.contains(&"vault/k.log".to_string()), "{found:?}");
+    assert!(
+        !found.contains(&"secrets/data.log".to_string()),
+        "{found:?}"
+    );
+    // a folder that is itself ignored: everything in it is
+    write(top, ".gitignore", "pkg/\n");
+    git(top, &["rm", "-rq", "--cached", "pkg"]);
+    let g = git_listing(&sub, &env(), true);
+    assert!(g.listing.is_ignored("src/a.rs"), "{:?}", g.listing);
 }
 
 #[test]
@@ -343,6 +452,7 @@ fn a_cancelled_read_and_search_give_nothing_and_a_changed_folder_has_a_new_mtime
     let cancel = AtomicBool::new(false);
     let r = read_dir(
         w,
+        w,
         "d",
         &Listing::default(),
         &SecretPolicy::default(),
@@ -352,6 +462,7 @@ fn a_cancelled_read_and_search_give_nothing_and_a_changed_folder_has_a_new_mtime
     assert!(r.is_none());
     let mut reports = 0;
     let end = search(
+        w,
         w,
         "f",
         &Listing::default(),
@@ -384,6 +495,7 @@ fn search_finds_names_everywhere_but_version_control_and_says_when_it_stops() {
     let all = |q: &str| {
         let mut found = vec![];
         let end = search(
+            w,
             w,
             q,
             &Listing::default(),
@@ -488,6 +600,7 @@ fn explorer_bench() {
         let mut first = None;
         let big = read_dir(
             &w,
+            &w,
             "big",
             l,
             &SecretPolicy::default(),
@@ -535,6 +648,7 @@ fn explorer_bench() {
         );
         let (t, mut first, mut n) = (Instant::now(), None, 0);
         let end = search(
+            &w,
             &w,
             "file999",
             l,

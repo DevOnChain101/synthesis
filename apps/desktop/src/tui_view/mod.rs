@@ -1781,6 +1781,69 @@ mod tests {
         });
     }
 
+    /// Text of an ignored file that looks like a secret is neither copied nor quoted, even a harmless part of
+    /// it; the same text in a file git does not ignore is.
+    #[gpui::test]
+    fn an_ignored_file_with_a_secret_shaped_line_is_not_copied_or_quoted(cx: &mut TestAppContext) {
+        use crate::live::Live;
+        cx.update(gpui_component::init);
+        let a = tempfile::tempdir().unwrap();
+        let w = a.path();
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(w)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        };
+        git(&["init", "-q"]);
+        std::fs::write(w.join(".gitignore"), "local.conf\n").unwrap();
+        let body = "name = demo\nAPI_KEY=abcdef123456\n";
+        std::fs::write(w.join("local.conf"), body).unwrap();
+        std::fs::write(w.join("shared.conf"), body).unwrap();
+        let mut l = Live::new();
+        l.starting = false;
+        l.sid = "a".into();
+        l.trusted = true;
+        l.cwd = w.to_string_lossy().into_owned();
+        let path = synthesis_config::Env::from_process()
+            .get("PATH")
+            .unwrap_or_default()
+            .to_string();
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let mut c = live_cfg();
+            c.env = synthesis_config::Env::from_pairs([("PATH", path)]);
+            TuiView::live(window, cx, c, Hidden::default(), 0.)
+        });
+        view.update(vcx, |t, _| t.set_live(l));
+        view.update(vcx, |t, cx| {
+            t.select_tab(ChatTab::Files, cx);
+            t.tabs_tick(cx);
+        });
+        vcx.run_until_parked();
+        for (file, withheld) in [("local.conf", true), ("shared.conf", false)] {
+            view.update(vcx, |t, cx| t.select_file(file, cx));
+            vcx.run_until_parked();
+            vcx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+            view.update(vcx, |t, cx| {
+                // the harmless first line alone
+                t.ts.sel = t.shown_lines().map(|l| filesel::Sel::lines(l, 0, 0));
+                t.ts.quotes.clear();
+                t.quote_selection(cx);
+                t.copy_selection(cx);
+            });
+            let copied = vcx.read_from_clipboard().and_then(|c| c.text());
+            assert_eq!(copied.as_deref() == Some("before"), withheld, "{file}");
+            view.read_with(vcx, |t, _| {
+                assert_eq!(t.ts.quotes.is_empty(), withheld, "{file}");
+            });
+        }
+    }
+
     /// Frame and key timings of the explorer on the tree `synthesis-view`'s `explorer_bench` makes. Run with
     /// `SYNT_BENCH_TREE=<dir> cargo test -p synthesis-desktop --features shot explorer_frames -- --ignored --nocapture`.
     #[gpui::test]

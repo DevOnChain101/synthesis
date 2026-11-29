@@ -99,19 +99,14 @@ impl TuiView {
         );
         let epoch = self.tree.epoch;
         let rel = path.clone();
-        let secrets = lu
-            .live
-            .engine
-            .as_ref()
-            .map(|e| e.secrets())
-            .unwrap_or_default();
+        let (secrets, workspace) = self.secrets();
         let job = cx.background_spawn(async move {
             if letter == '?' {
                 // not in git yet: all of it is added; read as the preview reads (no links out, no secrets)
-                let b = read_preview(&root, &rel, &secrets)?;
-                project::all_added(&root, &rel, &b.lines, &secrets)
+                let b = read_preview(&root, &workspace, &rel, &secrets)?;
+                project::all_added(&root, &workspace, &rel, &b.lines, &secrets)
             } else {
-                project::file_diff(&root, &env, trusted, &rel, &secrets)
+                project::file_diff(&root, &workspace, &env, trusted, &rel, &secrets)
             }
         });
         cx.spawn(async move |this, cx| {

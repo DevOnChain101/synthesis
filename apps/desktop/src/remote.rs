@@ -989,6 +989,13 @@ const APPLY_TIMEOUT: Duration = Duration::from_secs(300);
 /// bounds only an engine that never stops.
 const MAX_DIR_ENTRIES: usize = 2_000_000;
 const MAX_CHANGES: usize = 5000;
+/// And for the engine's answers about files: rows of one page (it sends no more), bytes of one name, bytes of all
+/// names of a folder, the time all pages of a folder together may take, and the bytes of all changed paths.
+const MAX_PAGE_ROWS: usize = 5000;
+const MAX_NAME_BYTES: usize = 1024;
+const MAX_DIR_BYTES: usize = 64 << 20;
+const MAX_DIR_TIME: Duration = Duration::from_secs(120);
+const MAX_CHANGE_BYTES: usize = 1 << 20;
 const MAX_LINES: usize = 2000;
 const MAX_RECORDS: usize = 100;
 const MAX_ENTRIES: usize = 2000;
@@ -1012,6 +1019,9 @@ fn rows_of(v: &Value, key: &str, max: usize) -> Result<Vec<Value>, String> {
 /// One entry of the engine's tree, or `None` for a row that is not an entry of the folder asked for or whose
 /// name could corrupt a path. (An older engine also sends deeper rows and "more" and notice rows.)
 fn tree_entry(r: &Value, depth: usize) -> Option<synthesis_view::project::tree::Entry> {
+    if r[1].as_str().is_some_and(|n| n.len() > MAX_NAME_BYTES) {
+        return None;
+    }
     let name = text(&r[1]);
     let row = r[0].as_u64() == Some(depth as u64)
         && r[6].as_u64().unwrap_or(0) == 0
@@ -1064,10 +1074,19 @@ impl Remote {
         let depth = dir.split('/').filter(|c| !c.is_empty()).count();
         let mut list = synthesis_view::project::tree::DirList::default();
         let (mut v, mut offset, mut report) = (first, 0u64, 0);
+        let (started, mut bytes) = (Instant::now(), 0);
         loop {
             let rows = v["rows"].as_array().ok_or("unreadable answer: no rows")?;
-            list.entries
-                .extend(rows.iter().filter_map(|r| tree_entry(r, depth)));
+            if rows.len() > MAX_PAGE_ROWS {
+                return Err("unreadable answer: a page of too many rows".into());
+            }
+            for e in rows.iter().filter_map(|r| tree_entry(r, depth)) {
+                bytes += e.name.len();
+                list.entries.push(e);
+            }
+            if list.entries.len() > MAX_DIR_ENTRIES || bytes > MAX_DIR_BYTES {
+                return Err("this folder is too large to list over this connection".into());
+            }
             list.odd = usize::try_from(
                 v["odd"]
                     .as_u64()
@@ -1081,8 +1100,11 @@ impl Remote {
             else {
                 break;
             };
-            if list.entries.len() > MAX_DIR_ENTRIES || next > MAX_DIR_ENTRIES as u64 {
+            if next > MAX_DIR_ENTRIES as u64 {
                 return Err("this folder is too large to list over this connection".into());
+            }
+            if started.elapsed() > MAX_DIR_TIME {
+                return Err("listing this folder took too long".into());
             }
             offset = next;
             // what has arrived, at every doubling
@@ -1123,12 +1145,17 @@ impl Remote {
         } else if v["truncated"].as_bool().unwrap_or(false) {
             git.notes = vec!["git status is too large: some badges are missing".into()];
         }
+        let mut bytes = 0;
         for c in v["changes"]
             .as_array()
             .into_iter()
             .flatten()
             .take(MAX_CHANGES)
         {
+            bytes += c[0].as_str().map_or(0, str::len);
+            if bytes > MAX_CHANGE_BYTES {
+                break;
+            }
             if let Some(letter) = status_of(&c[1]) {
                 git.listing.status.insert(text(&c[0]), letter);
             }

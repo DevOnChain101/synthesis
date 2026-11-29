@@ -694,9 +694,11 @@ impl Srv<'_> {
                     self.dir_cache.clear();
                 }
                 let root = self.files_root()?;
-                let secrets = self.session()?.host.workspace.secrets.clone();
+                let ws = &self.session()?.host.workspace;
+                let (secrets, workspace) = (ws.secrets.clone(), ws.root.clone());
                 Ok(engine_fs::list_dir(
                     &root,
+                    &workspace,
                     self.tree.as_ref().ok_or("no scan")?,
                     &dir,
                     offset as usize,
@@ -707,6 +709,7 @@ impl Srv<'_> {
             }
             Call::FsRead { path } => Ok(engine_fs::read(
                 &self.files_root()?,
+                &self.session()?.host.workspace.root,
                 &path,
                 &self.session()?.host.workspace.secrets,
             )?),
