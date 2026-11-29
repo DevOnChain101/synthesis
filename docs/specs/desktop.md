@@ -494,8 +494,8 @@ validated in `synthesis-permissions`, not wired here yet (follow-up). A managed 
 form and the two built-in cards (Anthropic, OpenAI: key only, official address) take a pasted key in a masked field (copy and cut
 disabled). Save stores it in the OS credential store (service `Synthesis`, account `<8 hex of the synt home>/provider/<id>/apiKey`)
 and writes `"apiKey": "{secret:provider/<id>/apiKey}"` to `synt.json`. With no usable store a dialog asks before the key goes
-unencrypted into `<synt home>/secrets/` (0600); the card then says "Saved unencrypted on this computer", and saving again once a
-store works moves it. `secrets.json` (0600) lists names, backend, last four characters (keys of 16+), time and binding, never a
+unencrypted into `<synt home>/secrets/` (0600); the card then says "Saved unencrypted on this computer", and pasting the key again
+once a store works moves it. `secrets.json` (0600) lists names, backend, last four characters (keys of 16+), time and binding, never a
 value; the cards read only that. A key is bound to provider id, base URL and protocol: changing one asks for the key again, and the
 engine refuses to save or use it otherwise. The eye shows the typed or saved value as a plain label for 20 s, and less when the
 field or the window is left, another tab or view is opened or Settings closes; there is no copy button. Delete key removes the
