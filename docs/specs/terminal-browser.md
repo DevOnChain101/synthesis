@@ -268,7 +268,7 @@ the UI says so, and "Open in your browser" hands a refused or personal URL to th
   consumer took the previous frame, so Chrome itself slows down to the consumer: bounded memory, no queue. Local: the
   drawer takes it at the 16 ms tick; WSL: the client sends `browser.frame_ack {seq}`.
 - Cost signal [A, to measure in PR B1]: a 1280x800 JPEG at q70 is roughly 60-150 KB; at Chrome's typical 10-30 fps
-  that is up to 4.5 MB/s through the WSL pipe, within the client's 32 MiB/s limit. A cap of 30 fps is enforced by acking
+  that is up to 4.5 MB/s through the WSL pipe, within the client's 32 MiB/s limit. A cap of 60 fps (30 until 2026-11-29: scrolling stuttered) is enforced by acking
   no faster.
 - Frames are NEVER events, never written to the store or artifacts, never given to the model. Decoding (JPEG to RGBA)
   happens off the UI thread in the desktop (`image` crate already in the lockfile [A]); dimensions capped at 4096x4096
@@ -479,7 +479,7 @@ programs (vim, pwsh), WSL2 end to end, Linux Wayland input.
 
 Decided in B1 (screencast in `synthesis-browser`; runtime API `view(on, max_w, max_h)` = the `browser.view` method, `frames()` = the consumer end; protocol messages stay B6):
 - Decided in B1: `Page.screencastFrame` events are intercepted in the CDP dispatcher and never enter the event broadcast, so a frame flood cannot lag the policy listener (which fails closed) and frames cannot reach the capture logs.
-- Decided in B1: the ack is sent when the consumer takes a frame (`FrameStream::next`), together with the ids of frames the slot replaced meanwhile, so a stalled consumer leaves Chrome with its in-flight frames unacked and it stops sending; a resumed consumer is acked for all of them. The 30 fps cap is a 33 ms minimum between takes.
+- Decided in B1: the ack is sent when the consumer takes a frame (`FrameStream::next`), together with the ids of frames the slot replaced meanwhile, so a stalled consumer leaves Chrome with its in-flight frames unacked and it stops sending; a resumed consumer is acked for all of them. The 60 fps cap (30 until 2026-11-29) is a 16 ms minimum between takes.
 - Decided in B1: the view is bound to the tab that is current when `view(true)` runs; calling `view(true)` again re-targets it (B2 does so on a tab switch); frames of any other session are dropped. `view(false)` clears the slot and sends `stopScreencast`.
 - Decided in B1: `max_w`/`max_h` outside 1..=4096 are refused (the decode cap of 2.3). The headless viewport stays at the launch size; `device_pixel_ratio` in the frame metadata is 1 until B3 resizes the viewport.
 - Decided in B1: metadata beyond Chrome's own (`deviceWidth/Height`, `pageScaleFactor`, `offsetTop`, scroll offsets, `timestamp`) is only `device_pixel_ratio`; the frame `seq` counts frames received from Chrome, so a gap shows frames the consumer skipped.

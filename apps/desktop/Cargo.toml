@@ -82,7 +82,7 @@ serde_json = "1.0.154"
 serde = { version = "1.0.229", features = ["derive"] }
 # glyph advances of the bundled Inter, to fit text without a window (already in the lock through gpui)
 ttf-parser = "0.25"
-# the Browser tab decodes the live JPEG frames (zune-jpeg is already in the lock through gpui); png for the shot harness
+# the Browser tab's decoded frames (decoded in synthesis-browser); png for the shot harness
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "time", "sync", "macros"] }
 tokio-util = { version = "0.7.20", default-features = false }

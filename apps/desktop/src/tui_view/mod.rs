@@ -1897,6 +1897,69 @@ mod tests {
         assert!(view.read_with(vcx, |t, _| t.attention()).is_some());
     }
 
+    /// Frames that arrive while the window renders must not stay in the atlas (each is megabytes of GPU memory).
+    #[gpui::test]
+    fn frames_arriving_during_a_render_leave_nothing_in_the_atlas(cx: &mut TestAppContext) {
+        use crate::live::Live;
+        use browser_view::{FakeSource, PageState, sample_jpeg};
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        cx.update(gpui_component::init);
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            TuiView::live(window, cx, live_cfg(), Hidden::default(), 0.)
+        });
+        let mut l = Live::new();
+        l.starting = false;
+        view.update(vcx, |t, _| t.set_live(l));
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fake = FakeSource::new(sample_jpeg(8, 8), PageState::default());
+        let put = view.update(vcx, |t, cx| {
+            (t.shown, t.active, t.ts.tab) = (true, true, ChatTab::Browser);
+            t.ts.bv.attach(fake, rt.handle().clone());
+            cx.notify();
+            t.ts.bv.test_slot()
+        });
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let pump = std::thread::spawn({
+            let stop = stop.clone();
+            move || {
+                let mut sent = vec![];
+                while !stop.load(SeqCst) {
+                    sent.extend(put(true));
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                (sent, put)
+            }
+        });
+        for _ in 0..200 {
+            view.update(vcx, |_, cx| cx.notify());
+            vcx.run_until_parked();
+        }
+        stop.store(true, SeqCst);
+        let (sent, put) = pump.join().unwrap();
+        // images of the frames still uploaded: with the last one on screen, then after it left
+        let [shown, left] = [true, false].map(|on_screen| {
+            if !on_screen {
+                put(false);
+            }
+            view.update(vcx, |_, cx| cx.notify());
+            vcx.run_until_parked();
+            vcx.update(|window, _| {
+                sent.iter()
+                    .filter(|i| window.has_image_atlas_entry(i))
+                    .count()
+            })
+        });
+        eprintln!(
+            "atlas: {} frames arrived, {shown} held with the last on screen, {left} after it left",
+            sent.len()
+        );
+        assert_eq!((shown, left), (1, 0));
+    }
+
     /// The page takes keys only while it holds the focus; Esc gives them back; a pending dialog and app chords keep
     /// theirs; while the agent is using the tab the keys are dropped with a status and nothing queues.
     #[gpui::test]
