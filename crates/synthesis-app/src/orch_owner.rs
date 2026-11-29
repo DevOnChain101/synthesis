@@ -95,6 +95,18 @@ fn learn_secrets(r: &synthesis_events::Redactor, env: &Env, h: &crate::Homes) ->
         Err(_) => return vec!["(config)".into()],
     };
     let mut open = vec![];
+    // every saved key, whether or not it is the one a worker sends
+    let (_, found) = crate::saved_keys::Watch::open(
+        synthesis_config::secrets::Secrets::open(&h.synthesis),
+        &cfg,
+    );
+    if !found.unmasked.is_empty() {
+        crate::saved_keys::warn(&found.unmasked);
+        open.push("(saved keys)".into());
+    }
+    for v in &found.values {
+        let _ = r.add_secret_min(v, 8);
+    }
     for (id, p) in &cfg.providers {
         if p.is_no_auth() {
             continue;

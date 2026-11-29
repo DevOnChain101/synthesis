@@ -199,8 +199,12 @@ impl ProviderSpec {
                     format!("No credential for provider \"{id}\". Set SYNT_API_KEY / SYNT_AUTH_TOKEN or the provider's apiKey in config."),
                 )
             })?;
-            // Nothing explicit decided the protocol and the key is an Anthropic one.
-            if p.type_source == TypeSource::Default && c.secret.starts_with("sk-ant-") {
+            // Nothing explicit decided the protocol and the key is an Anthropic one. A saved key is
+            // bound to the configured protocol and never changes it.
+            if p.type_source == TypeSource::Default
+                && synthesis_config::saved_ref(p).is_none()
+                && c.secret.starts_with("sk-ant-")
+            {
                 protocol = Protocol::Anthropic;
             }
             let secret = Secret::new(c.secret.clone());
@@ -557,5 +561,13 @@ mod tests {
         let s = ProviderSpec::from_config("gw", &q, Some(&cred(CredentialKind::Api, "sk-ant-9")))
             .unwrap();
         assert_eq!(s.protocol, Protocol::Anthropic);
+        let saved = Provider {
+            api_key_source: Some("{secret:provider/gw/apiKey}".into()),
+            ..q
+        };
+        let s =
+            ProviderSpec::from_config("gw", &saved, Some(&cred(CredentialKind::Api, "sk-ant-9")))
+                .unwrap();
+        assert_eq!(s.protocol, Protocol::OpenAi);
     }
 }

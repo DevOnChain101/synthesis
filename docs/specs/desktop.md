@@ -520,10 +520,12 @@ unencrypted into `<synt home>/secrets/` (0600); the card then says "Saved unencr
 once a store works moves it. `secrets.json` (0600) lists names, backend, last four characters (keys of 16+), time and binding, never a
 value; the cards read only that. A key is bound to provider id, base URL and protocol: changing one asks for the key again, and the
 engine refuses to save or use it otherwise. The eye shows the typed or saved value as a plain label for 20 s, and less when the
-field or the window is left, another tab or view is opened or Settings closes; there is no copy button. Delete key removes the
+field or the window is left, another tab or view is opened or Settings closes (typed text is dropped on another tab or view,
+and a store reply that arrives afterwards asks and shows nothing); there is no copy button. A saved key is read for this in the
+app's own process; no engine method returns one, so in WSL mode only its last four characters show. Delete key removes the
 stored value, the index row and the reference; Remove provider deletes its key too. "Save and test" saves and runs Test
-connection. In WSL mode the same form calls the engine (`secret.set|delete|reveal`, stdio owner channel only) and the key lives in
-the distro. Not yet: header values as saved keys and an auth scheme select (slice 3), import and "delete all" (slice 2).
+connection. In WSL mode the same form calls the engine (`secret.set|delete`, stdio owner channel only; the form is checked before the
+key replaces another) and the key lives in the distro. Not yet: header values as saved keys and an auth scheme select (slice 3), import and "delete all" (slice 2).
 
 **Design controls with no backend key** (shown read-only or not at all): the user name and task text (USER & PROMPT: session state);
 model and effort (`synt.json` / `state.json`, `/model` `/effort`); safety, policy, sandbox and network toggles (GUARDS: `--sandbox` and

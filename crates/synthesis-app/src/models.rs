@@ -607,7 +607,9 @@ mod saved_key_tests {
         // `Location` points at a second server that must hear nothing
         let moved: &'static str =
             Box::leak(format!("302 Found\r\nLocation: {elsewhere}/models").into_boxed_str());
-        let env = Env::from_pairs::<&str, &str>([]);
+        // a proxy of the environment must not see a request to a loopback gateway
+        let (proxy, proxied) = serve("200 OK");
+        let env = Env::from_pairs([("HTTP_PROXY", proxy.clone()), ("ALL_PROXY", proxy.clone())]);
         let secrets = Secrets::with_store(d.path(), Err("test".into()));
         for (status, ok) in [("200 OK", true), (moved, false)] {
             let (url, got) = serve(status);
@@ -635,5 +637,9 @@ mod saved_key_tests {
             );
         }
         assert!(other.try_recv().is_err(), "the redirect was followed");
+        assert!(
+            proxied.try_recv().is_err(),
+            "a loopback request used the proxy"
+        );
     }
 }

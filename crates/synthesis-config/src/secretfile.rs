@@ -59,7 +59,10 @@ fn under(path: &str, dir: &str) -> bool {
 
 /// Paths under the user's home that hold other tools' credentials (matched as a folder, a file or, for
 /// `.cargo/credentials`, a prefix: `credentials.toml`).
-const SECRET_PATHS: [&str; 17] = [
+const SECRET_PATHS: [&str; 19] = [
+    // the saved keys of the default synt home, also when `SYNT_HOME` points elsewhere
+    ".synt/secrets",
+    ".synt/secrets.json",
     ".ssh",
     ".aws",
     ".gnupg",
@@ -237,6 +240,7 @@ mod tests {
         assert!(ck("/etc/shadow", "/etc").is_err());
         assert!(ck("/home/me/.synt/mykey", "/home/me/.synt").is_ok());
         assert!(ck("/home/me/.synt/secrets/0a.json", "/home/me/.synt").is_err());
+        assert!(ck("/home/me/.synt/secrets/0a.json", "/srv/other-synt").is_err());
     }
 
     #[test]

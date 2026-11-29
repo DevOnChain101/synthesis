@@ -1288,7 +1288,8 @@ mod saved_keys {
         let cred = get(&c, &s, &none).unwrap().unwrap();
         assert_eq!(cred.secret, KEY);
         assert!(cred.source.starts_with("saved key ("), "{}", cred.source);
-        assert!(!format!("{cred:?} {c:?}").contains(KEY));
+        let debug = format!("{cred:?} {c:?}");
+        assert!(!debug.contains(KEY) && !debug.contains("WXYZ"), "{debug}");
 
         // a hand edit, SYNT_BASE_URL and a trusted project's baseURL all break the binding
         let flat = Env::from_pairs([

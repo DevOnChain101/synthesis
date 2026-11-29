@@ -45,30 +45,46 @@ Out of scope: a malicious local user or root, a compromised model provider, a ho
 
 ## Saved API keys (ADR-011 amendment 1)
 
-A key pasted into the desktop Settings goes to the macOS Keychain, Windows Credential Manager or the Linux Secret Service, or, only
-after the person agrees, to an owner-only unencrypted file under `$SYNT_HOME/secrets/`. `synt.json` holds `{secret:NAME}`, which is
-never resolved from a project file. Each key is bound to provider id, base URL and protocol, checked at use; provider requests never
-follow redirects. The value is registered with the session redactor, so a command that prints it returns `[REDACTED:secret]` to the
-model. Only the desktop Settings writes it (in-process, or `secret.*` on the stdio link to its engine; the orchestrator and peer
-endpoints have no such method).
+A key pasted into the desktop Settings goes to the macOS Keychain, Windows Credential Manager (persistence `Local`) or the Linux
+Secret Service, or, only after the person agrees, to an owner-only unencrypted file under `$SYNT_HOME/secrets/` (refused on read
+when others can read it; Windows relies on the profile folder's ACL). `synt.json` holds `{secret:NAME}`, never resolved from a
+project file. Each key is bound to provider id, base URL and protocol, checked at use; it never changes the protocol; provider
+requests never follow redirects and a loopback address never goes through a proxy.
 
-What protects it, per platform, against a command the agent runs:
-- All: sandboxed commands and the file tools are denied `secrets/`, `secrets.json` and `keys/`. `security find-*-password` /
-  `dump-keychain`, `secret-tool lookup|search`, `cmdkey /list`, `Get-StoredCredential` and `keyring get` always ask (denied in
-  dontAsk); no rule or mode skips the question. That list catches the obvious prompt injection, it is not a boundary.
+**Who reads and writes.** The desktop app runs local sessions in its own process, so that process reads the store (to send a key,
+to mask keys, and to show one to the person who presses the eye) and writes it from Settings. `synt` reads it. No protocol method
+returns a value. `secret.set` / `secret.delete` exist on the stdio link to an engine (WSL) and on no other endpoint; the
+permission engine denies an agent command that starts `synt engine` in every mode, bypass included. That check reads the command
+text (through `sh -c`, `eval`, substitutions, paths and backslash, backtick and caret spellings); an alias, a renamed copy or a
+script file gets past it, and then only the sandbox, which hides the saved-key files, stands.
+
+**Masking.** Every saved key (index entries and the user config's references) is registered with the session redactor at session
+start and again when a key is saved while the session runs, so a command that prints any of them returns `[REDACTED:secret]` to
+the model. A key that cannot be read at that moment is named in a warning and only the built-in patterns apply to it. Not covered:
+keys under 8 characters, a value transformed before printing, and text already sent before the key was saved.
+
+What protects the store itself against a command the agent runs, per platform:
+- All: sandboxed commands and the file tools are denied `secrets/`, `secrets.json` and `keys/` of the synt home and of the default
+  `~/.synt`, and `{file:}` may not name them. `security find-*-password` / `dump-keychain`, `secret-tool lookup|search`,
+  `cmdkey /list`, `Get-StoredCredential` and `keyring get` always ask (denied in dontAsk). That list catches the obvious prompt
+  injection; it is not a boundary.
 - macOS: the Seatbelt profile allows no `mach-lookup` of the security server and denies `~/Library/Keychains` (read from the
-  profile; no probe against a real keychain was run). Keychain access control also binds an item to the program that created it,
-  so another binary gets a prompt.
-- Linux: bubblewrap mounts a fresh `/run` and `/tmp`, so the session D-Bus socket is absent. An abstract-namespace bus socket
-  would stay reachable when the network is allowed, and Landlock alone does not cover unix sockets.
-- Windows: no isolation. Any process of the same user can read Credential Manager.
+  profile; no probe against a real keychain was run). Keychain access control also binds an item to the program that created it.
+- **Linux is weaker.** The Secret Service gives any program of the user that reaches the session bus every unlocked item, with no
+  per-program control. Sandboxed commands get no `DBUS_SESSION_BUS_ADDRESS` / `XDG_RUNTIME_DIR`, and bubblewrap mounts a fresh
+  `/run` and `/tmp`, which hides the usual bus socket. A command can still reach it when the bus listens on an abstract socket and
+  the network is allowed, and under the Landlock fallback, which does not restrict unix sockets: it only has to guess
+  `/run/user/<uid>/bus`.
+- **Windows gives no protection.** Any process of the same user can read Credential Manager (and the fallback file), and the
+  sandbox there does not stop it.
 - Everywhere: `!` commands run unsandboxed when that setting is on, hooks and MCP servers are not confined by this, and with
   `--sandbox off` an approved command can read what the person can. A program running as the same user is out of scope.
 
 "Synthesis can't read your saved key": the keychain was reset or the prompt dismissed, the profile or home folder was moved or
-copied (the entry is tied to the OS account and the synt home path), or the Linux keyring changed: enter it again in Settings.
-"Belongs to another address": the base URL, protocol or `SYNT_BASE_URL` changed: enter it again. `synt doctor` lists orphaned and
-unencrypted keys. Release builds are ad-hoc signed, so macOS may ask again after each update.
+copied (the entry is tied to the OS account and the synt home path), the file's permissions were widened, or the Linux keyring
+changed: enter it again in Settings. "Belongs to another address": the base URL, protocol or `SYNT_BASE_URL` changed: enter it
+again. `synt doctor` lists orphaned and unencrypted keys. `synt auth status` shows a saved key's source and address (and its last
+four characters only on a terminal). Release builds are ad-hoc signed, so macOS may ask again after each update.
 
 ## Sandbox guarantees (commands run by the agent)
 

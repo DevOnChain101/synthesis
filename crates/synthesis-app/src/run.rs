@@ -1083,6 +1083,11 @@ pub fn prepare(
     }
     let h = homes(env)?;
     let mut synthesis_deny = synthesis_sandbox::synthesis_state_paths(&h.synthesis);
+    // the saved keys of the default home stay hidden when `SYNT_HOME` points elsewhere
+    let default_home = h.user.join(".synt");
+    if default_home != h.synthesis {
+        synthesis_deny.extend(["secrets", "secrets.json", "keys"].map(|n| default_home.join(n)));
+    }
     // Before anything is created (worktree, store): a bad grant is a usage error.
     let reads = {
         let mut probe = SandboxPolicy::standard(cwd, Path::new("/synthesis-probe-tmp"));
@@ -1280,6 +1285,14 @@ pub fn prepare(
     }
     // files that hold stored secrets are state too: hidden from commands, Read/Grep/Glob and writes
     synthesis_deny.extend(browser.secret_files());
+    // every saved API key is masked, also those this session never sends (`synthesis_deny` hides
+    // their files; a command may reach the system store another way)
+    let (saved_keys, found) = crate::saved_keys::Watch::open(
+        synthesis_config::secrets::Secrets::open(&h.synthesis),
+        &load_config(env, &h, None, ProjectTrust::Untrusted)?,
+    );
+    crate::saved_keys::warn(&found.unmasked);
+    res.secrets.extend(found.values);
 
     // `fallback` of the USER config: tried in order when the primary fails before the first byte
     let failover_slot: Arc<Mutex<Option<EventSink>>> = Arc::default();
@@ -1866,6 +1879,7 @@ pub fn prepare(
         sid.clone(),
         session_redactor.clone(),
     );
+    sink.on_learn(Arc::new(move |r| saved_keys.learn(r)));
     *failover_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink.clone());
     if let Some(t) = &transcript {
         let sink = sink.clone();

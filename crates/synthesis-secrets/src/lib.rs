@@ -264,8 +264,11 @@ impl Secrets {
     fn os_entry(&self, name: &str) -> Result<keyring_core::Entry, String> {
         let home = std::fs::canonicalize(&self.home).unwrap_or_else(|_| self.home.clone());
         let account = format!("{}/{name}", &hex(home.as_os_str().as_encoded_bytes())[..8]);
+        // Windows defaults to a roaming (Enterprise) credential: a key stays on this computer
+        let local = std::collections::HashMap::from([("persistence", "Local")]);
+        let modifiers = (cfg!(windows) && matches!(self.os, Os::Platform)).then_some(&local);
         self.store()?
-            .build(SERVICE, &account, None)
+            .build(SERVICE, &account, modifiers)
             .map_err(|e| why(&e))
     }
 
@@ -423,12 +426,20 @@ impl Secrets {
         Ok((p.secret, backend))
     }
 
-    /// The value for the person to look at (Settings). Never for a request: that is [`Secrets::read`].
+    /// The stored value whatever its binding: for the person to look at (the desktop's own Settings,
+    /// in process) and for the redactor. Never for a request: that is [`Secrets::read`].
     pub fn reveal(&self, name: &str) -> Result<SecretText, String> {
         if !valid_name(name) {
             return Err("not a saved key name".into());
         }
         self.payload(name).map(|(p, _)| p.secret)
+    }
+
+    /// Changes whenever a key is saved or deleted (the index is rewritten): lets a running session
+    /// notice a new key without reading anything.
+    pub fn changed_stamp(&self) -> Option<(std::time::SystemTime, u64)> {
+        let m = std::fs::metadata(self.home.join(INDEX)).ok()?;
+        Some((m.modified().ok()?, m.len()))
     }
 
     /// Removes the value and its index row; `Ok(false)`: there was none.
@@ -460,9 +471,20 @@ fn read_capped(path: &Path) -> Result<Vec<u8>, String> {
         return Err("the key file is not a regular file".into());
     }
     let mut bytes = vec![];
-    std::fs::File::open(path)
-        .and_then(|f| f.take(MAX_PAYLOAD as u64 + 1).read_to_end(&mut bytes))
-        .map_err(|e| format!("the key file cannot be read: {}", e.kind()))?;
+    let no = |e: std::io::Error| format!("the key file cannot be read: {}", e.kind());
+    let file = std::fs::File::open(path).map_err(no)?;
+    // judged on the opened file; Windows relies on the profile folder's ACL
+    #[cfg(unix)]
+    if std::os::unix::fs::PermissionsExt::mode(&file.metadata().map_err(no)?.permissions()) & 0o077
+        != 0
+    {
+        return Err(
+            "the key file can be read by others: chmod 600 it, or save the key again".into(),
+        );
+    }
+    file.take(MAX_PAYLOAD as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(no)?;
     if bytes.len() > MAX_PAYLOAD {
         bytes.zeroize();
         return Err("the key file is too large".into());
@@ -606,6 +628,16 @@ mod tests {
             assert_eq!(mode(&d.path().join(FILE_DIR)), 0o700);
             assert_eq!(mode(&s.file_of(&name)), 0o600);
             assert_eq!(mode(&d.path().join(INDEX)), 0o600);
+        }
+        // a file others can read is not used
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |m| std::fs::set_permissions(s.file_of(&name), PermissionsExt::from_mode(m));
+            mode(0o644).unwrap();
+            let e = s.read(&name, &bind()).unwrap_err().to_string();
+            assert!(e.contains("read by others") && !e.contains(KEY), "{e}");
+            mode(0o600).unwrap();
         }
         // once a store works, saving again moves the key there and removes the file
         let os = mock(d.path());

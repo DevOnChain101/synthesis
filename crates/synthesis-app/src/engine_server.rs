@@ -909,8 +909,7 @@ impl Srv<'_> {
             | Call::ProviderSave { .. }
             | Call::ProviderRemove { .. }
             | Call::SecretSet { .. }
-            | Call::SecretDelete { .. }
-            | Call::SecretReveal { .. } => {
+            | Call::SecretDelete { .. } => {
                 let hide = hide_paths(&h, self.cwd.as_deref());
                 let ctx = self.ctx(&h);
                 Ok(match call {
@@ -930,9 +929,13 @@ impl Srv<'_> {
                         value,
                         bind,
                         allow_file,
+                        form,
+                        editing,
                     } => engine_ops::secret_set(
                         &ctx,
                         &Secrets::open(ctx.home),
+                        *form,
+                        editing,
                         &name,
                         &value,
                         &bind,
@@ -941,9 +944,6 @@ impl Srv<'_> {
                     )?,
                     Call::SecretDelete { name } => {
                         engine_ops::secret_delete(&ctx, &Secrets::open(ctx.home), &name, &hide)?
-                    }
-                    Call::SecretReveal { name } => {
-                        engine_ops::secret_reveal(&Secrets::open(ctx.home), &name, &hide)?
                     }
                     _ => unreachable!("matched above"),
                 })

@@ -98,6 +98,9 @@ pub(super) struct Keys {
     revealed: Option<(Slot, Option<SecretText>)>,
     /// Counts reveals, so an old timer or a late reply changes nothing.
     seq: u64,
+    /// Counts the times the key fields were left: a store reply from before changes no field,
+    /// asks nothing and starts nothing.
+    left: u64,
     /// A save waiting for the consent to an unencrypted file: why there is no secure storage.
     pub consent: Option<(String, Save)>,
     pub after_confirm: After,
@@ -115,6 +118,7 @@ impl Keys {
             saved: None,
             revealed: None,
             seq: 0,
+            left: 0,
             consent: None,
             after_confirm: After::default(),
             busy: false,
@@ -130,6 +134,7 @@ impl Keys {
     /// Drops everything typed in the key fields and a save that waits for consent.
     pub fn wipe(&mut self, window: &mut Window, cx: &mut Context<SettingsView>) {
         self.hide();
+        self.left += 1;
         self.consent = None;
         self.custom = field(Slot::Custom, window, cx);
         self.builtin = [0, 1].map(|i| field(Slot::Builtin(i), window, cx));
@@ -233,9 +238,9 @@ impl SettingsView {
             return;
         }
         let ready = m
-            .check_key_save(&save.draft, save.editing)
-            .and_then(|bind| m.key_store().map(|s| (bind, s)));
-        let (bind, store) = match ready {
+            .new_key(&save.draft, save.editing, save.value.clone())
+            .and_then(|key| m.key_store().map(|s| (key, s)));
+        let (key, store) = match ready {
             Ok(r) => r,
             Err(e) => {
                 self.keys.fail(save.slot, e, &mut self.prov_error);
@@ -245,14 +250,27 @@ impl SettingsView {
         };
         self.keys.busy = true;
         self.keys.hide();
-        let (name, value) = (api_key_name(save.draft.id.trim()), save.value.clone());
+        let left = self.keys.left;
         let job = cx
             .background_executor()
-            .spawn(async move { store.set(&name, &value, &bind, allow_file) });
+            .spawn(async move { store.set(&key, allow_file) });
         cx.spawn_in(window, async move |this, cx| {
             let r = job.await;
             let _ = this.update_in(cx, |v, window, cx| {
                 v.keys.busy = false;
+                if v.keys.left != left {
+                    // a reply after the person left: the stored key still gets its provider (the
+                    // Save they pressed), and nothing else happens
+                    if matches!(r, Ok(Stored::Saved(_)))
+                        && let Some(m) = &mut v.model
+                    {
+                        if let Err(e) = m.save_provider(&save.draft, save.editing) {
+                            v.notice = Some(format!("The provider was not saved: {e}"));
+                        }
+                        cx.notify();
+                    }
+                    return;
+                }
                 match r {
                     Ok(Stored::Saved(_)) => v.write_provider(
                         save.slot,
@@ -313,12 +331,19 @@ impl SettingsView {
             Err(e) => return self.keys.fail(slot, e, &mut self.prov_error),
         };
         self.keys.hide();
+        let left = self.keys.left;
         let job = cx
             .background_executor()
             .spawn(async move { store.delete(&name) });
         cx.spawn_in(window, async move |this, cx| {
             let r = job.await;
             let _ = this.update_in(cx, |v, window, cx| {
+                if v.keys.left != left {
+                    if let Some(m) = &mut v.model {
+                        m.keys_changed();
+                    }
+                    return cx.notify();
+                }
                 match r {
                     Ok(()) => {
                         match slot {
@@ -463,7 +488,6 @@ impl SettingsView {
                     .py(px(6.))
                     .rounded(px(6.))
                     .bg(alpha(t::TEXT, 0.07))
-                    .font_family("JetBrains Mono")
                     .text_size(px(11.5))
                     .text_color(hsla(t::TEXT_STRONG))
                     .child(v.expose().to_string())
@@ -503,7 +527,12 @@ impl SettingsView {
         if use_ref {
             out.push(Input::new(&self.prov_in[2]).into_any_element());
         } else {
-            let saved = self.keys.saved.clone().filter(|_| !moved);
+            // a key inside WSL is never sent back: only its last four characters are shown
+            let saved = self
+                .keys
+                .saved
+                .clone()
+                .filter(|_| !moved && !m.providers_in_wsl());
             if self.keys.saved.is_some() {
                 if moved {
                     out.push(
@@ -574,6 +603,7 @@ impl SettingsView {
             let saved = entry
                 .filter(|e| e.saved.as_ref().is_some_and(|s| s.bound))
                 .map(|_| api_key_name(id));
+            let revealable = saved.clone().filter(|_| !m.providers_in_wsl());
             let has_ref = entry.is_some_and(|e| e.key == reference(&api_key_name(id)));
             let (state, color) = key_state(m, id, entry);
             let mut buttons = div().flex().gap(px(8.)).child(
@@ -633,7 +663,7 @@ impl SettingsView {
                         .children(saved.as_ref().map(|_| small(DOTS, t::TEXT_STRONG)))
                         .child(small(format!("key: {state}"), color)),
                 )
-                .child(self.key_field(slot, saved, cx))
+                .child(self.key_field(slot, revealable, cx))
                 .child(buttons)
                 .children(self.test_lines(m, id, cx));
             if let Some((_, e)) = self.keys.builtin_error.as_ref().filter(|(n, _)| *n == i) {

@@ -1359,7 +1359,7 @@ fn balanced(cmd: &str) -> bool {
 }
 
 /// Inner commands of `$(...)`, `<(...)`, `>(...)` and backticks inside one word.
-fn substitutions(w: &str) -> Vec<String> {
+pub(crate) fn substitutions(w: &str) -> Vec<String> {
     let c: Vec<char> = w.chars().collect();
     let (mut out, mut i) = (Vec::new(), 0);
     while i < c.len() {

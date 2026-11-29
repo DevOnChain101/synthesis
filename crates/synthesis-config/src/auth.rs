@@ -25,6 +25,10 @@ pub struct Credential {
 
 impl Credential {
     pub fn masked(&self) -> String {
+        // not a character of a saved key: only the last four are ever shown, from the index
+        if self.source.starts_with("saved key") {
+            return "\u{2026}".into();
+        }
         mask(&self.secret)
     }
 }

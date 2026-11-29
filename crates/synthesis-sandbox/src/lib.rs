@@ -825,6 +825,9 @@ pub(crate) fn build_env_on(
     if let Some(host) = wsl {
         wsl::scrub_env(&mut env, host);
     }
+    // the session bus reaches the Secret Service (saved API keys). Removing its address makes the
+    // easy paths fail; it is not a boundary (docs/SECURITY.md)
+    env.retain(|(k, _)| k != "DBUS_SESSION_BUS_ADDRESS" && k != "XDG_RUNTIME_DIR");
     env
 }
 
@@ -883,6 +886,30 @@ mod tests {
         p.readable_roots.clear();
         p.network = NetworkPolicy::Proxied(EgressEndpoint::Unix("rel.sock".into()));
         assert!(matches!(validate(&p), Err(SandboxError::InvalidPolicy(_))));
+    }
+
+    #[test]
+    fn a_sandboxed_command_gets_no_session_bus_address() {
+        let pol = SandboxPolicy {
+            env_passthrough: vec!["DBUS_SESSION_BUS_ADDRESS".into()],
+            ..Default::default()
+        };
+        let c = SandboxedCommand {
+            env: vec![
+                (
+                    "DBUS_SESSION_BUS_ADDRESS".into(),
+                    "unix:path=/run/user/1/bus".into(),
+                ),
+                ("XDG_RUNTIME_DIR".into(), "/run/user/1".into()),
+                ("KEEP".into(), "1".into()),
+            ],
+            ..Default::default()
+        };
+        let names: Vec<_> = build_env_on(&pol, &c, None)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(names, ["KEEP"]);
     }
 
     #[test]

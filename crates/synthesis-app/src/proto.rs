@@ -277,10 +277,11 @@ pub enum Call {
     ProviderRemove {
         id: String,
     },
-    /// The three owner-channel methods of the saved keys (ADR-011 amendment 1): served only on the
-    /// stdio link to the desktop that started this engine, and sent only for a person's click in its
-    /// Settings. `set` stores a provider's key bound to its address; `allow_file` is the person's
-    /// consent to an unencrypted file when there is no secure store.
+    /// The owner-channel methods of the saved keys (ADR-011 amendment 1): served only on the stdio
+    /// link to the desktop that started this engine, and sent only for a person's click in its
+    /// Settings. No method returns a value. `set` stores a provider's key bound to its address,
+    /// after the `form` it belongs to was checked; `allow_file` is the person's consent to an
+    /// unencrypted file when there is no secure store.
     #[serde(rename = "secret.set")]
     SecretSet {
         name: String,
@@ -288,15 +289,12 @@ pub enum Call {
         bind: Binding,
         #[serde(default)]
         allow_file: bool,
+        form: Box<ProviderForm>,
+        editing: bool,
     },
     /// Removes the stored key and its reference in the user `synt.json`.
     #[serde(rename = "secret.delete")]
     SecretDelete {
-        name: String,
-    },
-    /// Returns the value, for the reveal control of the Settings view.
-    #[serde(rename = "secret.reveal")]
-    SecretReveal {
         name: String,
     },
     /// `{enabled, protocol, schema}`: the one outcome method that answers while the feature is off.
@@ -648,7 +646,6 @@ impl Call {
             | Call::ProviderRemove { .. }
             | Call::SecretSet { .. }
             | Call::SecretDelete { .. }
-            | Call::SecretReveal { .. }
             | Call::Compact { .. }
             | Call::Clear
             | Call::Cancel

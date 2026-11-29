@@ -106,25 +106,31 @@ pub fn binding_of(id: &str, protocol: Protocol, base_url: &str) -> Result<Bindin
     Ok(Binding::provider(id, &url, protocol.as_str()))
 }
 
-/// `secret.set` of the engine's owner channel: only for a provider's own `apiKey`, bound to an
-/// address the form would accept. Called only for an explicit Save in the desktop Settings.
+/// `secret.set` of the engine's owner channel: only for a provider's own `apiKey`, bound to the
+/// address of the form it comes with, and only when that form can then be saved (`editing` as for
+/// [`save`]): a refused form stores nothing, so it never destroys the key saved before. Called only
+/// for an explicit Save in the desktop Settings.
+#[allow(clippy::too_many_arguments)]
 pub fn set_secret(
+    ctx: &Ctx<'_>,
     secrets: &Secrets,
+    d: &Draft,
+    editing: bool,
     name: &str,
     value: &SecretText,
     bind: &Binding,
     allow_file: bool,
 ) -> Result<Backend, SetError> {
-    let protocol = match bind.protocol.as_str() {
-        "openai" => Protocol::OpenAi,
-        _ => Protocol::Anthropic,
-    };
-    let expected = binding_of(&bind.id, protocol, &bind.base_url).map_err(SetError::Failed)?;
-    if *bind != expected || name != api_key_name(&bind.id) {
+    let id = d.id.trim();
+    let expected = binding_of(id, d.protocol, &d.base_url).map_err(SetError::Failed)?;
+    if *bind != expected || name != api_key_name(id) || d.api_key.trim() != reference(name) {
         return Err(SetError::Failed(
             "a saved key is the apiKey of one provider at its own address".into(),
         ));
     }
+    let mut root = read(ctx.home).map_err(SetError::Failed)?;
+    editor(ctx, d, editing).map_err(SetError::Failed)?(&mut root)
+        .map_err(|e| SetError::Failed(e.to_string()))?;
     secrets.set(name, value, bind, allow_file)
 }
 
@@ -160,19 +166,18 @@ pub fn delete_secret(home: &Path, secrets: &Secrets, name: &str) -> Result<(), S
     .map_err(|e| e.to_string())
 }
 
-/// Points a built-in provider at its saved key. Its address is the vendor's: an entry with another
-/// `baseURL` or an `authToken` is left alone.
-fn save_builtin(home: &Path, id: &str, d: &Draft) -> Result<(), String> {
-    let name = api_key_name(id);
+/// The edit that points a built-in provider at its saved key. Its address is the vendor's: an entry
+/// with another `baseURL` or an `authToken` is left alone.
+fn builtin_editor(id: String, d: &Draft) -> Result<Editor, String> {
+    let name = api_key_name(&id);
     if d.api_key.trim() != reference(&name) {
         return Err(format!(
             "{id} is a built-in provider: only a saved key is set here"
         ));
     }
-    let bind = binding_of(id, builtin_protocol(id), "")?;
-    check_saved(home, &name, &bind)?;
-    let no = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, m.to_string());
-    synthesis_settings::edit_json_atomic(&path_of(home), "synt.json", |root| {
+    Ok(Box::new(move |root: &mut Value| {
+        let id = id.as_str();
+        let no = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, m.to_string());
         let g = group_of(root, id).unwrap_or("providers");
         let top = root
             .as_object_mut()
@@ -188,16 +193,17 @@ fn save_builtin(home: &Path, id: &str, d: &Draft) -> Result<(), String> {
             .entry(id)
             .or_insert_with(|| json!({}));
         let url = eff(entry, "baseURL").and_then(Value::as_str);
-        if url.is_some_and(|u| {
-            u.trim_end_matches('/') != vendor_base_url(builtin_protocol(id))
-        }) || protocol_of(id, entry) != builtin_protocol(id)
+        if url.is_some_and(|u| u.trim_end_matches('/') != vendor_base_url(builtin_protocol(id)))
+            || protocol_of(id, entry) != builtin_protocol(id)
         {
             return Err(no(
                 "this entry has its own baseURL or type in synt.json; a built-in key is saved for the official address only",
             ));
         }
         if eff(entry, "authToken").is_some() {
-            return Err(no("this provider has an authToken in synt.json; remove it there first"));
+            return Err(no(
+                "this provider has an authToken in synt.json; remove it there first",
+            ));
         }
         let entry = entry
             .as_object_mut()
@@ -208,8 +214,7 @@ fn save_builtin(home: &Path, id: &str, d: &Draft) -> Result<(), String> {
         entry.shift_remove("noAuth");
         entry.insert("apiKey".into(), json!(reference(&name)));
         validate_versioned_config(root, "synt.json").map_err(|e| no(&e.to_string()))
-    })
-    .map_err(|e| e.to_string())
+    }))
 }
 
 /// The saved key `name` exists and was saved for `bind` (the index only: no value is read).
@@ -1006,15 +1011,27 @@ fn check(ctx: &Ctx<'_>, d: &Draft) -> Result<Parsed, String> {
 /// Validates `d` and writes `providers.<id>` (creating `synt.json` with `$schema` when it is new).
 /// `editing`: the id must already be there (and only its managed fields change); otherwise it must not be.
 pub fn save(ctx: &Ctx<'_>, d: &Draft, editing: bool) -> Result<(), String> {
-    let home = ctx.home;
+    let edit = editor(ctx, d, editing)?;
     let id = d.id.trim();
-    if BUILTIN_IDS.contains(&id) {
-        return save_builtin(home, id, d);
+    let name = api_key_name(id);
+    if d.api_key.trim() == reference(&name) {
+        check_saved(ctx.home, &name, &binding_of(id, d.protocol, &d.base_url)?)?;
+    }
+    synthesis_settings::edit_json_atomic(&path_of(ctx.home), "synt.json", edit)
+        .map_err(|e| e.to_string())
+}
+
+type Editor = Box<dyn FnMut(&mut Value) -> std::io::Result<()>>;
+
+/// Checks the form and returns the change it makes to `synt.json`, so the same change can be tried
+/// before a key is stored.
+fn editor(ctx: &Ctx<'_>, d: &Draft, editing: bool) -> Result<Editor, String> {
+    let id = d.id.trim().to_string();
+    if BUILTIN_IDS.contains(&id.as_str()) {
+        return builtin_editor(id, d);
     }
     let p = check(ctx, d)?;
-    if let Some(Ref::Saved(name)) = &p.key {
-        check_saved(home, name, &binding_of(id, d.protocol, &d.base_url)?)?;
-    }
+    let protocol = d.protocol;
     let url = p.url;
     let key = p.key.map(|r| r.render());
     let headers: Map<String, Value> = p
@@ -1024,7 +1041,8 @@ pub fn save(ctx: &Ctx<'_>, d: &Draft, editing: bool) -> Result<(), String> {
         .collect();
     let models = parse_models(&d.models)?;
     let no = |m: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, m);
-    synthesis_settings::edit_json_atomic(&path_of(home), "synt.json", |root| {
+    Ok(Box::new(move |root: &mut Value| {
+        let id = id.as_str();
         let top = root
             .as_object_mut()
             .ok_or_else(|| no("synt.json is not an object".into()))?;
@@ -1053,7 +1071,10 @@ pub fn save(ctx: &Ctx<'_>, d: &Draft, editing: bool) -> Result<(), String> {
             .as_object_mut()
             .ok_or_else(|| no(format!("the entry of {id} is not an object")))?;
         // an authToken is a second credential the form does not manage (and it beats the key)
-        for tok in [entry.get("authToken"), entry.get("options").and_then(|o| o.get("authToken"))] {
+        for tok in [
+            entry.get("authToken"),
+            entry.get("options").and_then(|o| o.get("authToken")),
+        ] {
             if tok.is_some_and(|t| !t.is_null()) {
                 return Err(no("this provider has an authToken in synt.json; the form manages apiKey only. Remove the authToken there first".into()));
             }
@@ -1068,7 +1089,7 @@ pub fn save(ctx: &Ctx<'_>, d: &Draft, editing: bool) -> Result<(), String> {
                 entry.shift_remove("options");
             }
         }
-        entry.insert("type".into(), json!(d.protocol.as_str()));
+        entry.insert("type".into(), json!(protocol.as_str()));
         entry.insert("baseURL".into(), json!(url));
         // a top-level apiKey wins over options.apiKey in the loader; no key = explicit "none"
         entry.insert(
@@ -1113,8 +1134,7 @@ pub fn save(ctx: &Ctx<'_>, d: &Draft, editing: bool) -> Result<(), String> {
         }
         // the loader's own verdict: never leave a file it would refuse
         validate_versioned_config(root, "synt.json").map_err(|e| no(e.to_string()))
-    })
-    .map_err(|e| e.to_string())
+    }))
 }
 
 fn sub(o: &Map<String, Value>, k: &str) -> Map<String, Value> {

@@ -136,11 +136,19 @@ USER file only, read by the desktop app (not by `synthesis-settings`): integer >
 
 Implementation notes (slice 1, where the code is narrower or differs from the text above):
 - The desktop runs local sessions in its own process (`desktop.md` section 1), so in local mode it calls the functions behind
-  `secret.set` / `secret.delete` in-process and reads the store itself; the protocol methods serve the WSL engine. The readers of
-  the store are therefore the desktop app and `synt`.
+  `secret.set` / `secret.delete` in-process and reads the store itself (to send a key, to mask keys, and to reveal one to the
+  person). The readers of the store are therefore the desktop app and `synt`.
+- No protocol method returns a value: there is no `secret.reveal`. The WSL view shows the last four characters only. The
+  protocol methods `secret.set` / `secret.delete` serve the WSL engine; `secret.set` carries the provider form and stores nothing
+  unless that form can be saved. The permission engine denies, in every mode and whatever the rules, an agent command that starts
+  `synt engine` (judged on the command text).
+- Every saved key (index entries and the user config's references) is read at session start, and again when the index changes,
+  and registered with the session redactor; those values are never used for a request. A key that cannot be read is named in a
+  warning and only the built-in patterns apply to it.
 - `{secret:}` resolves for `apiKey` and `authToken` only (header values: slice 3). A name is `provider/<id>/apiKey` (`A-Za-z0-9._/-`).
 - The binding is checked when the credential is used (`synthesis_config::try_credential`), against the provider as every layer and
-  `SYNT_BASE_URL` leave it. A saved key that cannot be used is an error: `auth.json` is not sent in its place.
+  `SYNT_BASE_URL` leave it. A saved key that cannot be used is an error: `auth.json` is not sent in its place. A saved key never
+  changes the protocol (an `sk-ant-` prefix does not).
 
 ## Open
 - Project `.synt/config.json` is read from cwd, but `.synt/settings.json` from the project root: keep the inconsistency or unify after cutover?

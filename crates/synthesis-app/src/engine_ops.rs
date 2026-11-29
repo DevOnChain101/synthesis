@@ -683,18 +683,24 @@ pub fn provider_remove(
 }
 
 /// `secret.set`: `{"saved": backend}`, or `{"no_secure_store": reason}` when only a file could take
-/// the key and the person has not agreed to one.
+/// the key and the person has not agreed to one. `form` is validated before anything is stored.
+#[allow(clippy::too_many_arguments)]
 pub fn secret_set(
     ctx: &Ctx,
     secrets: &Secrets,
+    form: crate::proto::ProviderForm,
+    editing: bool,
     name: &str,
     value: &SecretText,
     bind: &Binding,
     allow_file: bool,
     hide: &[&Path],
 ) -> Result<Value, String> {
+    let d = draft_of_form(form)?;
     let _lock = edit_lock(ctx)?;
-    match crate::provider_cfg::set_secret(secrets, name, value, bind, allow_file) {
+    let ctx = provider_ctx(ctx)?;
+    match crate::provider_cfg::set_secret(&ctx, secrets, &d, editing, name, value, bind, allow_file)
+    {
         Ok(backend) => Ok(json!({"saved": backend})),
         Err(SetError::NoSecureStore(why)) => Ok(json!({"no_secure_store": scrub(&why, hide)})),
         Err(SetError::Failed(why)) => Err(scrub(&why, hide)),
@@ -710,12 +716,6 @@ pub fn secret_delete(
     let _lock = edit_lock(ctx)?;
     crate::provider_cfg::delete_secret(ctx.home, secrets, name).map_err(|e| scrub(&e, hide))?;
     Ok(json!({"deleted": clean(name)}))
-}
-
-/// The value itself: the one reply of the engine that carries a key.
-pub fn secret_reveal(secrets: &Secrets, name: &str, hide: &[&Path]) -> Result<Value, String> {
-    let v = secrets.reveal(name).map_err(|e| scrub(&e, hide))?;
-    Ok(json!({"value": v}))
 }
 
 #[cfg(test)]
@@ -1044,8 +1044,20 @@ mod tests {
         let name = "provider/acme/apiKey";
         let bind = Binding::provider("acme", "https://llm.example.com/v1", "openai");
         let key = SecretText::new(KEY);
+        // the form that goes with a binding, as the desktop sends it
         let set = |name: &str, bind: &Binding, consent| {
-            secret_set(&ctx, &s, name, &key, bind, consent, &[&home])
+            let editing = home.join("synt.json").exists()
+                && std::fs::read_to_string(home.join("synt.json"))
+                    .unwrap()
+                    .contains(&format!("\"{}\"", bind.id));
+            let f = crate::proto::ProviderForm {
+                id: bind.id.clone(),
+                protocol: bind.protocol.clone(),
+                base_url: bind.base_url.clone(),
+                api_key: format!("{{secret:{name}}}"),
+                ..Default::default()
+            };
+            secret_set(&ctx, &s, f, editing, name, &key, bind, consent, &[&home])
         };
         let form = |url: &str| crate::proto::ProviderForm {
             id: "acme".into(),
@@ -1084,6 +1096,31 @@ mod tests {
         assert_eq!(set(name, &bind, true).unwrap()["saved"], "file");
         provider_save(&ctx, form("https://llm.example.com/v1"), false, &[]).unwrap();
         assert!(!file().contains(KEY) && file().contains("{secret:provider/acme/apiKey}"));
+        // a form that cannot be saved stores nothing: the key saved before stays as it was
+        let before = s.entries().unwrap();
+        let new = SecretText::new("fake-refused-key-0000000000");
+        let at = |url: &str| Binding::provider("acme", url, "openai");
+        for (f, editing, b) in [
+            // already there: adding it again would take its key
+            (
+                form("https://llm.example.com/v1"),
+                false,
+                at("https://llm.example.com/v1"),
+            ),
+            // a model line the form refuses
+            (
+                crate::proto::ProviderForm {
+                    models: "bad id".into(),
+                    ..form("https://other.example/v1")
+                },
+                true,
+                at("https://other.example/v1"),
+            ),
+        ] {
+            assert!(secret_set(&ctx, &s, f, editing, name, &new, &b, true, &[]).is_err());
+        }
+        assert_eq!(s.entries().unwrap(), before);
+        assert_eq!(s.reveal(name).unwrap().expose(), KEY);
         let row = provider_list(&ctx, &[]).unwrap()["providers"][0].clone();
         assert_eq!(
             row["saved"],
@@ -1115,10 +1152,8 @@ mod tests {
             provider_list(&ctx, &[]).unwrap()["providers"][0]["saved"]["bound"],
             false
         );
-        assert_eq!(secret_reveal(&s, name, &[]).unwrap()["value"], KEY);
         secret_delete(&ctx, &s, name, &[]).unwrap();
         assert!(!file().contains("{secret:") && s.entries().unwrap().is_empty());
-        assert!(secret_reveal(&s, name, &[&home]).is_err());
 
         // a built-in provider: the key only, always at the vendor's address
         let b = Binding::provider("anthropic", "https://api.anthropic.com/", "anthropic");

@@ -1960,14 +1960,23 @@ impl Permissions {
         false
     }
 
-    /// `synt memory <subcommand>` that changes long-term memory, also inside (...), `bash -c` and
-    /// eval. Memory is the person's: the agent may read it, never approve, delete, import or opt out.
-    fn memory_mutation(&self, cmd: &str, depth: u32) -> bool {
-        const MUTATING: [&str; 11] = [
-            "add", "delete", "forget", "approve", "reject", "apply", "import", "optout", "prune",
-            "promote", "reflect",
-        ];
+    /// `hit` on any simple command of `cmd`, also inside (...), `bash -c` and eval; it gets the
+    /// command as written and with its wrappers (sudo, env, xargs, ...) removed.
+    fn any_command(
+        &self,
+        cmd: &str,
+        depth: u32,
+        hit: &dyn Fn(&[String], &[String]) -> bool,
+    ) -> bool {
         for seg in bash::lenient_segments(cmd) {
+            if depth < 3
+                && seg
+                    .iter()
+                    .flat_map(|w| bash::substitutions(w))
+                    .any(|inner| self.any_command(&inner, depth + 1, hit))
+            {
+                return true;
+            }
             let w = bash::unwrap_words(&seg, true);
             let name = paths::basename(w.first().map_or("", String::as_str), self.policy());
             if bash::SHELLS.contains(&name) {
@@ -1978,30 +1987,119 @@ impl Permissions {
                 if let Some(i) = i
                     && depth < 3
                     && w.get(i + 1)
-                        .is_some_and(|s| self.memory_mutation(s, depth + 1))
+                        .is_some_and(|s| self.any_command(s, depth + 1, hit))
                 {
                     return true;
                 }
             } else if name == "eval"
                 && depth < 3
-                && self.memory_mutation(&w[1..].join(" "), depth + 1)
+                && self.any_command(&w[1..].join(" "), depth + 1, hit)
             {
                 return true;
             }
+            if hit(&seg, &w) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `synt memory <subcommand>` that changes long-term memory. Memory is the person's: the agent
+    /// may read it, never approve, delete, import or opt out.
+    fn memory_mutation(&self, cmd: &str) -> bool {
+        const MUTATING: [&str; 11] = [
+            "add", "delete", "forget", "approve", "reject", "apply", "import", "optout", "prune",
+            "promote", "reflect",
+        ];
+        self.any_command(cmd, 0, &|_, w| {
             let mut rest = w.iter().skip_while(|x| {
                 let b = paths::basename(x, self.policy());
                 b != "synt" && b != "synt.exe"
             });
-            if rest.next().is_some() {
-                let mut args = rest.filter(|x| !x.starts_with('-'));
-                if args.next().is_some_and(|x| x == "memory")
-                    && args.next().is_some_and(|x| MUTATING.contains(&x.as_str()))
+            if rest.next().is_none() {
+                return false;
+            }
+            let mut args = rest.filter(|x| !x.starts_with('-'));
+            args.next().is_some_and(|x| x == "memory")
+                && args.next().is_some_and(|x| MUTATING.contains(&x.as_str()))
+        })
+    }
+
+    /// `synt engine` in any spelling the text shows. The engine's owner channel saves and deletes
+    /// API keys and trusts whoever drives it, so the agent never starts one.
+    /// shortcut: judged on the command text; an alias, a copy under another name or a script file
+    /// is not seen (the sandbox, which hides the saved-key files, is the boundary).
+    fn starts_engine(&self, cmd: &str) -> bool {
+        // PowerShell's backtick and cmd's caret escape the next character
+        let unescaped = cmd.replace(['`', '^'], "");
+        // what a shell reading the text would be given (`echo synt engine | sh`, `cmd /c ...`)
+        let flat = cmd.replace(['\'', '"', '\\', '`', '^'], "");
+        static AS_TEXT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?i)\bsynt(?:\.exe|\.cmd|\.ps1|\.bat)?\b[^;|&\n]*\bengine\b")
+                .expect("static regex")
+        });
+        let text_names_it = AS_TEXT.is_match(&flat);
+        let mentions = flat.to_ascii_lowercase().contains("synt");
+        [cmd, unescaped.as_str()].iter().any(|c| {
+            self.any_command(c, 0, &|seg, w| {
+                // the word as Windows (`\` separates) and as a POSIX shell (`\` escapes) read it
+                let plain = |x: &str| x.replace(['\\', '`', '^'], "").to_ascii_lowercase();
+                let is_synt = |x: &str| {
+                    let low = x.to_ascii_lowercase();
+                    let windows = low.rsplit(['/', '\\']).next().unwrap_or("").to_string();
+                    let posix = plain(x).rsplit('/').next().unwrap_or("").to_string();
+                    [windows, posix].iter().any(|n| {
+                        let n = [".exe", ".cmd", ".ps1", ".bat"]
+                            .iter()
+                            .find_map(|e| n.strip_suffix(e))
+                            .unwrap_or(n);
+                        n == "synt"
+                    }) || low.contains("@devonchain101/synthesis")
+                        || (low.contains(['$', '`']) && low.contains("synt"))
+                };
+                let engine = |x: &String| plain(x).split(',').any(|p| p == "engine");
+                let first = w.first().map_or("", String::as_str);
+                let name = plain(first);
+                let name = name.rsplit('/').next().unwrap_or("");
+                let name = name.strip_suffix(".exe").unwrap_or(name);
+                // a program that runs text it is given
+                if text_names_it
+                    && (bash::SHELLS.contains(&name)
+                        || matches!(
+                            name,
+                            "powershell"
+                                | "pwsh"
+                                | "cmd"
+                                | "iex"
+                                | "invoke-expression"
+                                | "start-process"
+                                | "start"
+                                | "source"
+                                | "."
+                        ))
                 {
                     return true;
                 }
-            }
-        }
-        false
+                // the command is a variable
+                if mentions && first.contains('$') && w[1..].iter().any(engine) {
+                    return true;
+                }
+                let mut rest = w.iter().skip_while(|x| !is_synt(x));
+                if rest.next().is_none() {
+                    return false;
+                }
+                // arguments from stdin, or built at run time, could say `engine`
+                let fed = seg
+                    .first()
+                    .is_some_and(|f| matches!(f.as_str(), "xargs" | "parallel"));
+                let rest: Vec<&String> = rest.collect();
+                fed || rest.iter().any(|x| engine(x))
+                    || rest
+                        .iter()
+                        .find(|x| !x.starts_with('-'))
+                        .is_some_and(|x| x.contains(['$', '`']))
+            })
+        })
     }
 
     /// A static path from a command word: (the file, or the directory before the first wildcard;
@@ -2650,6 +2748,13 @@ impl Permissions {
         };
         let auto = mode == Mode::Auto;
         let classify = self.classifies(mode);
+        // first: no other verdict of this block may turn it into a question a person can approve
+        if tool == "Bash" && self.starts_engine(bash_cmd) {
+            return v(
+                Deny,
+                "starts `synt engine`: its owner channel is the desktop app's, never the agent's",
+            );
+        }
         if tool == "Bash" && self.critical_bash(bash_cmd, 0) {
             if mode == Mode::DontAsk {
                 return v(Deny, "dontAsk mode: critical path");
@@ -2664,7 +2769,7 @@ impl Permissions {
             return r;
         }
 
-        if tool == "Bash" && self.memory_mutation(bash_cmd, 0) {
+        if tool == "Bash" && self.memory_mutation(bash_cmd) {
             return v(
                 Deny,
                 "changes long-term memory: only the person may run `synt memory` approve, apply, delete, import, optout or similar",

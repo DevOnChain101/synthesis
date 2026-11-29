@@ -22,7 +22,6 @@ use synthesis_app::proto::{
     Call, Incoming, Out, ROLE_CONDUCTOR, Reply, Request, check_hello, parse_incoming, read_line,
 };
 use synthesis_config::Env;
-use synthesis_config::secrets::{Binding, SecretText};
 use synthesis_harness::{UserReply, sanitize_for_display};
 use synthesis_permissions::Mode;
 
@@ -1487,17 +1486,17 @@ impl Remote {
     /// Saves a key in the engine's store (the Settings view only).
     pub fn secret_set(
         &self,
-        name: &str,
-        value: &SecretText,
-        bind: &Binding,
+        k: &crate::settings_view::model::NewKey,
         allow_file: bool,
     ) -> Result<crate::settings_view::model::Stored, String> {
         use crate::settings_view::model::Stored;
         let v = self.store_call(Call::SecretSet {
-            name: name.into(),
-            value: value.clone(),
-            bind: bind.clone(),
+            name: k.name.clone(),
+            value: k.value.clone(),
+            bind: k.bind.clone(),
             allow_file,
+            form: Box::new(Self::provider_form(&k.draft)),
+            editing: k.editing,
         })?;
         if let Some(why) = v["no_secure_store"].as_str() {
             return Ok(Stored::NoSecureStore(clean(why)));
@@ -1510,14 +1509,6 @@ impl Remote {
     pub fn secret_delete(&self, name: &str) -> Result<(), String> {
         self.store_call(Call::SecretDelete { name: name.into() })
             .map(|_| ())
-    }
-
-    pub fn secret_reveal(&self, name: &str) -> Result<SecretText, String> {
-        let v = self.store_call(Call::SecretReveal { name: name.into() })?;
-        v["value"]
-            .as_str()
-            .map(SecretText::new)
-            .ok_or_else(|| "the engine returned no value".into())
     }
 
     /// `/mcp`: the report lines, as the local one prints them.

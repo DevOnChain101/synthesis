@@ -86,15 +86,19 @@ pub trait ProviderSink: Send + Sync {
     fn confirm(&self, d: &ProviderDraft) -> Result<Option<Confirm>, String>;
     fn save(&self, d: &ProviderDraft, editing: bool) -> Result<(), String>;
     fn remove(&self, id: &str) -> Result<(), String>;
-    fn secret_set(
-        &self,
-        name: &str,
-        value: &SecretText,
-        bind: &Binding,
-        allow_file: bool,
-    ) -> Result<Stored, String>;
+    fn secret_set(&self, key: &NewKey, allow_file: bool) -> Result<Stored, String>;
     fn secret_delete(&self, name: &str) -> Result<(), String>;
-    fn secret_reveal(&self, name: &str) -> Result<SecretText, String>;
+}
+
+/// A pasted key on its way to the store, with the form it belongs to: the store side checks that
+/// the form can be saved before it replaces any key.
+#[derive(Clone, Debug)]
+pub struct NewKey {
+    pub draft: ProviderDraft,
+    pub editing: bool,
+    pub name: String,
+    pub value: SecretText,
+    pub bind: Binding,
 }
 
 /// What became of a key the person asked to save.
@@ -105,43 +109,58 @@ pub enum Stored {
     NoSecureStore(String),
 }
 
-/// Where the Settings view writes and reads saved keys: this computer, or the engine in WSL. Every
-/// call blocks (the system may ask the person to unlock its store): run it off the UI thread.
+/// Where the Settings view writes saved keys: this computer, or the engine in WSL (which never
+/// returns one). Every call blocks (the system may ask the person to unlock its store): run it off
+/// the UI thread.
 #[derive(Clone)]
 pub enum KeyStore {
-    Local { home: PathBuf, secrets: Secrets },
+    Local {
+        home: PathBuf,
+        user_home: PathBuf,
+        env: Env,
+        secrets: Secrets,
+    },
     Engine(Arc<dyn ProviderSink>),
 }
 
 impl KeyStore {
-    pub fn set(
-        &self,
-        name: &str,
-        value: &SecretText,
-        bind: &Binding,
-        allow_file: bool,
-    ) -> Result<Stored, String> {
+    pub fn set(&self, k: &NewKey, allow_file: bool) -> Result<Stored, String> {
         match self {
-            KeyStore::Local { secrets, .. } => {
-                match provider_cfg::set_secret(secrets, name, value, bind, allow_file) {
+            KeyStore::Local {
+                home,
+                user_home,
+                env,
+                secrets,
+            } => {
+                let ctx = Ctx {
+                    home,
+                    user_home,
+                    env,
+                };
+                match provider_cfg::set_secret(
+                    &ctx, secrets, &k.draft, k.editing, &k.name, &k.value, &k.bind, allow_file,
+                ) {
                     Ok(b) => Ok(Stored::Saved(b)),
                     Err(KeyError::NoSecureStore(why)) => Ok(Stored::NoSecureStore(why)),
                     Err(KeyError::Failed(why)) => Err(why),
                 }
             }
-            KeyStore::Engine(s) => s.secret_set(name, value, bind, allow_file),
+            KeyStore::Engine(s) => s.secret_set(k, allow_file),
         }
     }
     pub fn delete(&self, name: &str) -> Result<(), String> {
         match self {
-            KeyStore::Local { home, secrets } => provider_cfg::delete_secret(home, secrets, name),
+            KeyStore::Local { home, secrets, .. } => {
+                provider_cfg::delete_secret(home, secrets, name)
+            }
             KeyStore::Engine(s) => s.secret_delete(name),
         }
     }
+    /// The value, for the reveal control: read in this process, never over a link to an engine.
     pub fn reveal(&self, name: &str) -> Result<SecretText, String> {
         match self {
             KeyStore::Local { secrets, .. } => secrets.reveal(name),
-            KeyStore::Engine(s) => s.secret_reveal(name),
+            KeyStore::Engine(_) => Err("a key saved inside WSL is not shown here".into()),
         }
     }
 }
@@ -202,20 +221,11 @@ impl ProviderSink for WslSink {
     fn remove(&self, id: &str) -> Result<(), String> {
         self.with(|r| r.provider_remove(id))
     }
-    fn secret_set(
-        &self,
-        name: &str,
-        value: &SecretText,
-        bind: &Binding,
-        allow_file: bool,
-    ) -> Result<Stored, String> {
-        self.with(|r| r.secret_set(name, value, bind, allow_file))
+    fn secret_set(&self, key: &NewKey, allow_file: bool) -> Result<Stored, String> {
+        self.with(|r| r.secret_set(key, allow_file))
     }
     fn secret_delete(&self, name: &str) -> Result<(), String> {
         self.with(|r| r.secret_delete(name))
-    }
-    fn secret_reveal(&self, name: &str) -> Result<SecretText, String> {
-        self.with(|r| r.secret_reveal(name))
     }
 }
 
@@ -1190,24 +1200,28 @@ impl Model {
         self.providers_writable()?;
         Ok(KeyStore::Local {
             home: self.cfg.home.clone(),
+            user_home: self.cfg.user_home.clone(),
+            env: self.cfg.env.clone(),
             secrets: self.secrets.clone(),
         })
     }
 
-    /// What must hold BEFORE the key of this form is stored (a refused form must store nothing and
-    /// must not replace another provider's key); returns what the key will be bound to.
-    pub fn check_key_save(&self, d: &ProviderDraft, editing: bool) -> Result<Binding, String> {
+    /// The key of this form, bound to its address. The store side refuses it (and keeps the key
+    /// saved before) when the form cannot be saved.
+    pub fn new_key(
+        &self,
+        d: &ProviderDraft,
+        editing: bool,
+        value: SecretText,
+    ) -> Result<NewKey, String> {
         let id = d.id.trim();
-        let builtin = provider_cfg::BUILTIN_IDS.contains(&id);
-        if !builtin && !editing && self.prov_entries.iter().any(|e| e.id == id) {
-            return Err(format!(
-                "provider {id} already exists in your synt.json; edit it instead"
-            ));
-        }
-        if !builtin && self.prov_sink.is_none() {
-            provider_cfg::check_form(&self.provider_ctx(), d)?;
-        }
-        provider_cfg::binding_of(id, d.protocol, &d.base_url)
+        Ok(NewKey {
+            bind: provider_cfg::binding_of(id, d.protocol, &d.base_url)?,
+            name: synthesis_config::secrets::api_key_name(id),
+            draft: d.clone(),
+            editing,
+            value,
+        })
     }
 
     /// The saved keys or their references changed: read the files again.
@@ -1888,26 +1902,18 @@ mod tests {
         fn save(&self, d: &ProviderDraft, editing: bool) -> Result<(), String> {
             provider_cfg::save(&self.ctx(), d, editing)
         }
-        fn secret_set(
-            &self,
-            name: &str,
-            value: &SecretText,
-            bind: &Binding,
-            allow_file: bool,
-        ) -> Result<Stored, String> {
-            let secrets = Secrets::with_store(&self.home, Err("fake distro".into()));
+        fn secret_set(&self, key: &NewKey, allow_file: bool) -> Result<Stored, String> {
             KeyStore::Local {
                 home: self.home.clone(),
-                secrets,
+                user_home: self.user_home.clone(),
+                env: self.env.clone(),
+                secrets: Secrets::with_store(&self.home, Err("fake distro".into())),
             }
-            .set(name, value, bind, allow_file)
+            .set(key, allow_file)
         }
         fn secret_delete(&self, name: &str) -> Result<(), String> {
             let secrets = Secrets::with_store(&self.home, Err("fake distro".into()));
             provider_cfg::delete_secret(&self.home, &secrets, name)
-        }
-        fn secret_reveal(&self, name: &str) -> Result<SecretText, String> {
-            Secrets::with_store(&self.home, Err("fake distro".into())).reveal(name)
         }
         fn remove(&self, id: &str) -> Result<(), String> {
             provider_cfg::remove(&self.home, id)
@@ -1984,14 +1990,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(m.provider_confirmation(&d), Ok(None));
-        let bind = m.check_key_save(&d, true).unwrap();
-        assert_eq!(bind.base_url, "https://api.openai.com/v1");
+        let key = m.new_key(&d, true, SecretText::new(KEY)).unwrap();
+        assert_eq!(key.bind.base_url, "https://api.openai.com/v1");
         let keys = m.key_store().unwrap();
         let name = "provider/openai/apiKey";
-        assert_eq!(
-            keys.set(name, &SecretText::new(KEY), &bind, false),
-            Ok(Stored::Saved(Backend::Os))
-        );
+        assert_eq!(keys.set(&key, false), Ok(Stored::Saved(Backend::Os)));
         m.save_provider(&d, true).unwrap();
         let status = m.providers.iter().find(|k| k.provider == "openai").unwrap();
         assert_eq!(status.label, "saved key");
@@ -2010,7 +2013,11 @@ mod tests {
         assert!(m.prov_entries.is_empty() && keys.reveal(name).is_err());
         // a new provider must not replace the key of one that exists
         m.save_provider(&draft("acme"), false).unwrap();
-        assert!(m.check_key_save(&draft("acme"), false).is_err());
+        let mut again = draft("acme");
+        again.api_key = "{secret:provider/acme/apiKey}".into();
+        let new = m.new_key(&again, false, SecretText::new(KEY)).unwrap();
+        let e = keys.set(&new, true).unwrap_err();
+        assert!(e.contains("already exists"), "{e}");
     }
 
     #[test]
@@ -2032,19 +2039,10 @@ mod tests {
             fn remove(&self, _: &str) -> Result<(), String> {
                 Err("x".into())
             }
-            fn secret_set(
-                &self,
-                _: &str,
-                _: &SecretText,
-                _: &Binding,
-                _: bool,
-            ) -> Result<Stored, String> {
+            fn secret_set(&self, _: &NewKey, _: bool) -> Result<Stored, String> {
                 Err("x".into())
             }
             fn secret_delete(&self, _: &str) -> Result<(), String> {
-                Err("x".into())
-            }
-            fn secret_reveal(&self, _: &str) -> Result<SecretText, String> {
                 Err("x".into())
             }
         }

@@ -2179,7 +2179,9 @@ impl SettingsView {
                         alpha(t::ACCENT, 0.)
                     })
                     .hover(|d| d.text_color(hsla(t::TEXT_STRONG)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_tab(t, cx)))
+                    .on_click(
+                        cx.listener(move |this, _: &ClickEvent, w, cx| this.set_tab(t, w, cx)),
+                    )
                     .child(tab_label(t)),
             );
         }
@@ -2192,13 +2194,13 @@ impl SettingsView {
             .border_color(alpha(t::TEXT, 0.10))
             .tab_index(0)
             .focus_visible(ring)
-            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, w, cx| {
                 let step = match ev.keystroke.key.as_str() {
                     "left" => -1,
                     "right" => 1,
                     _ => return,
                 };
-                this.step_tab(step, cx);
+                this.step_tab(step, w, cx);
                 cx.stop_propagation();
             }))
             .child(row)
@@ -2209,9 +2211,9 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn set_tab(&mut self, t: Section, cx: &mut Context<Self>) {
+    fn set_tab(&mut self, t: Section, window: &mut Window, cx: &mut Context<Self>) {
         self.tab = t;
-        self.keys.hide();
+        self.keys.wipe(window, cx);
         self.poll_prov_list(cx);
         self.scroll.set_offset(gpui::point(px(0.), px(0.)));
         if let Some(i) = TABS.iter().position(|x| *x == t) {
@@ -2221,9 +2223,10 @@ impl SettingsView {
     }
 
     /// The tab `by` places further (wrapping round).
-    fn step_tab(&mut self, by: isize, cx: &mut Context<Self>) {
+    fn step_tab(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
         let i = TABS.iter().position(|x| *x == self.tab).unwrap_or(0) as isize;
-        self.set_tab(TABS[(i + by).rem_euclid(TABS.len() as isize) as usize], cx);
+        let to = TABS[(i + by).rem_euclid(TABS.len() as isize) as usize];
+        self.set_tab(to, window, cx);
     }
 
     /// The body: cards of rows under section headings (the tab's, or every tab's matches while searching).
@@ -2468,7 +2471,7 @@ impl Render for SettingsView {
                     "tab" if k.modifiers.shift => w.focus_prev(cx),
                     "tab" => w.focus_next(cx),
                     "[" | "]" if k.modifiers.secondary(cx) => {
-                        this.step_tab(if k.key == "[" { -1 } else { 1 }, cx)
+                        this.step_tab(if k.key == "[" { -1 } else { 1 }, w, cx)
                     }
                     _ => return,
                 }
@@ -2716,11 +2719,11 @@ mod tests {
         search(v, "");
         assert!(v.debug_bounds("row-synt.tui.opacity").is_some());
         // the arrow keys of the tab strip step through the tabs and wrap round
-        v.update(|_, cx| {
+        v.update(|w, cx| {
             ent.update(cx, |s, cx| {
-                s.step_tab(-1, cx);
+                s.step_tab(-1, w, cx);
                 assert_eq!(s.tab, TABS[TABS.len() - 1]);
-                s.step_tab(1, cx);
+                s.step_tab(1, w, cx);
                 assert_eq!(s.tab, TABS[0]);
             })
         });
@@ -2873,7 +2876,7 @@ mod tests {
         const KEY: &str = "fake-ui-key-0123456789abcdefWXYZ";
         cx.update(|cx| {
             gpui_component::init(cx);
-            crate::theme::apply("JetBrains Mono", cx);
+            crate::theme::apply(cx);
         });
         let dir = tempfile::tempdir().unwrap();
         let c = cfg(dir.path());
@@ -2996,6 +2999,33 @@ mod tests {
             Some(synthesis_app::provider_cfg::ENTER_AGAIN)
         );
         assert!(!std::fs::read_to_string(&file).unwrap().contains("evil"));
+        // another tab drops what was typed
+        paste(v);
+        act(v, &|s, w, cx| s.step_tab(1, w, cx));
+        ent.read_with(v, |s, cx| {
+            assert!(s.keys.typed(Slot::Custom, cx).is_none(), "tab: wiped");
+        });
+        act(v, &|s, w, cx| s.step_tab(-1, w, cx));
+        // a reply that arrives after Settings was left asks nothing
+        act(v, &|s, w, cx| s.prov_clear(w, cx));
+        act(v, &|s, w, cx| {
+            s.prov_in[0].update(cx, |st, cx| st.set_value("late", w, cx))
+        });
+        url(v, "https://late.example.com/v1");
+        paste(v);
+        v.update(|w, cx| {
+            ent.update(cx, |s, cx| {
+                s.prov_save(w, cx);
+                s.leave(w, cx);
+            })
+        });
+        v.run_until_parked();
+        assert!(v.debug_bounds("key-consent").is_none(), "late reply");
+        assert!(
+            !std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("late.example")
+        );
         // removing the provider removes its key
         act(v, &|s, w, cx| s.prov_remove("acme", w, cx));
         let none = Secrets::with_store(&home, Err("x".into()));
