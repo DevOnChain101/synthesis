@@ -30,6 +30,7 @@ use synthesis_view::toolview::{self, Card, Glyph, Tone};
 
 use super::chat::md;
 use super::kit::text;
+use super::model_picker::{self, Event as PickerEvent, ModelPicker};
 use super::tokens::{self as t, hsla};
 use crate::live::Live;
 use crate::tui_view::TuiView;
@@ -49,6 +50,9 @@ pub struct ChatHost {
     dlg_scroll: ScrollHandle,
     body_scroll: ScrollHandle,
     focus: FocusHandle,
+    chip_focus: FocusHandle,
+    /// The model chip's popover, while open.
+    picker: Option<(Entity<ModelPicker>, Subscription)>,
     /// Tool cards the person toggled (by tool call id): a failed call starts open, the rest closed.
     toggled: HashSet<String>,
     /// The transcript follows its end until the person scrolls up.
@@ -79,6 +83,8 @@ impl ChatHost {
             dlg_scroll: ScrollHandle::new(),
             body_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
+            chip_focus: cx.focus_handle().tab_stop(true),
+            picker: None,
             toggled: HashSet::new(),
             stick: true,
             seen: (0, 0),
@@ -94,6 +100,39 @@ impl ChatHost {
 
     fn stop(&mut self, cx: &mut Context<Self>) {
         self.tui.read(cx).embed_interrupt();
+        cx.notify();
+    }
+
+    fn toggle_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.is_some() {
+            return self.close_picker(window, cx);
+        }
+        let Some(data) = self.tui.read(cx).embed_live().map(picker_data) else {
+            return;
+        };
+        let p = cx.new(|cx| ModelPicker::new(data, cx));
+        let sub = cx.subscribe_in(&p, window, |this, _, ev: &PickerEvent, window, cx| {
+            match ev {
+                PickerEvent::Model(m) => this
+                    .tui
+                    .update(cx, |t, cx| t.embed_set_model(m.clone(), cx)),
+                PickerEvent::Effort(e) => this
+                    .tui
+                    .update(cx, |t, cx| t.embed_set_effort(e.clone(), cx)),
+                PickerEvent::Close => this.close_picker(window, cx),
+            }
+            cx.notify();
+        });
+        window.focus(&p.focus_handle(cx), cx);
+        self.picker = Some((p, sub));
+        cx.notify();
+    }
+
+    fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker = None;
+        if let Some(p) = self.tui.read(cx).embed_prompt() {
+            window.focus(&p.focus_handle(cx), cx);
+        }
         cx.notify();
     }
 
@@ -395,10 +434,6 @@ impl ChatHost {
 
     fn composer_el(&self, live: &Live, window: &Window, cx: &Context<Self>) -> AnyElement {
         let running = live.busy || live.convo().running;
-        let model_name = {
-            let m = sanitize_for_display(&live.view.status.model);
-            if m.is_empty() { "model".to_string() } else { m }
-        };
         let mode = {
             let m = sanitize_for_display(&live.view.status.mode);
             format!("{} mode", if m.is_empty() { "default" } else { &m })
@@ -417,9 +452,20 @@ impl ChatHost {
                     .into_any_element()
             })
             .unwrap_or_else(|| div().into_any_element());
-        // switching the model is `/model` in the box; the mode pill cycles like Shift+Tab
+        // the model chip opens the picker (`/model` and `/effort` in one place); the mode pill cycles like Shift+Tab
+        // weak: a drawn frame must not keep a closed session (and its engine) alive
+        let me = cx.entity().downgrade();
         let left = vec![
-            pill("sa-chat-model", &model_name).into_any_element(),
+            model_picker::chip(
+                "sa-chat-model",
+                picker_data(live).chip(),
+                &self.chip_focus,
+                self.picker.as_ref().map(|p| p.0.clone()),
+                window,
+                move |window, cx| {
+                    me.update(cx, |t, cx| t.toggle_picker(window, cx)).ok();
+                },
+            ),
             pill("sa-chat-mode", &mode)
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -540,6 +586,57 @@ impl ChatHost {
                 .children(rows)
                 .into_any_element(),
         )
+    }
+}
+
+/// What the model picker of a session shows: the engine's models (the `/model` list), the one in use with the
+/// effort levels the engine reports, and the level set in this session.
+fn picker_data(live: &Live) -> model_picker::Data {
+    let Some(e) = &live.engine else {
+        return model_picker::Data {
+            selected: sanitize_for_display(&live.view.status.model),
+            locked: Some("The session is still starting.".into()),
+            ..Default::default()
+        };
+    };
+    let selected = sanitize_for_display(&e.label);
+    let mut choices: Vec<model_picker::ModelChoice> = e
+        .model_rows
+        .iter()
+        .map(|r| model_picker::ModelChoice {
+            value: r.value.clone(),
+            tiers: r.effort_tiers.clone(),
+        })
+        .collect();
+    for m in e.models.iter().map(|m| sanitize_for_display(m)) {
+        if !choices.iter().any(|c| c.value == m) {
+            choices.push(model_picker::ModelChoice {
+                value: m,
+                tiers: vec![],
+            });
+        }
+    }
+    let tiers: Vec<String> = e
+        .effort_tiers
+        .iter()
+        .map(|t| sanitize_for_display(t))
+        .collect();
+    match choices.iter_mut().find(|c| c.value == selected) {
+        Some(c) => c.tiers = tiers,
+        None => choices.insert(
+            0,
+            model_picker::ModelChoice {
+                value: selected.clone(),
+                tiers,
+            },
+        ),
+    }
+    model_picker::Data {
+        choices,
+        selected,
+        effort: live.view.status.effort.clone(),
+        locked: (live.busy || live.convo().running)
+            .then(|| "A task is running: stop it to change the model.".into()),
     }
 }
 
@@ -730,9 +827,17 @@ impl Render for ChatHost {
             self.scroll.scroll_to_bottom();
         }
         self.seen = sig;
+        let fresh = self
+            .picker
+            .as_ref()
+            .map(|p| (p.0.clone(), picker_data(live)));
         let composer = self.composer_el(live, window, cx);
         let dialog = self.dialog(window, cx);
         let empty = rows.is_empty();
+        // an open picker follows the session (the level applied, a task that started)
+        if let Some((p, data)) = fresh {
+            p.update(cx, |p, cx| p.set(data, cx));
+        }
         div()
             .id("sa-chat-host")
             .debug_selector(|| "sa-chat-host".to_string())

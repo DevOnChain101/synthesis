@@ -346,7 +346,13 @@ pub struct Started {
 
 /// Builds and starts the conductor. Blocking (config, model list, engine start): a worker thread only.
 /// User and managed settings only (`ConductorConfig::load`), the folder is only the engine's workspace.
-pub fn start(env: &Env, workspace: &Path, port: Arc<dyn WindowPort>) -> Result<Started, String> {
+/// `model` is the person's pick in the composer; `None`: `synt.conductor.model`, else the user's default.
+pub fn start(
+    env: &Env,
+    workspace: &Path,
+    port: Arc<dyn WindowPort>,
+    model: Option<String>,
+) -> Result<Started, String> {
     // the gate again, now: the setting may have been turned off, or WSL mode on, since the window drew
     match super::model::gate(env) {
         super::model::Gate::Ready => {}
@@ -383,7 +389,7 @@ pub fn start(env: &Env, workspace: &Path, port: Arc<dyn WindowPort>) -> Result<S
     let mut common = Args::try_parse_from(["synthesis-desktop"])
         .map_err(|e| e.to_string())?
         .common;
-    common.model.clone_from(&cfg.model);
+    common.model = model.or_else(|| cfg.model.clone());
     let (engine, rx) = Engine::start_conductor(
         StartOpts {
             project: workspace.to_path_buf(),

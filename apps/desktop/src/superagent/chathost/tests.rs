@@ -491,3 +491,20 @@ fn a_paste_attaches_to_the_frame_that_took_the_key_only(cx: &mut TestAppContext)
     );
     assert_eq!(held(&a, &other), 0);
 }
+
+#[gpui::test]
+fn the_model_chip_of_a_session_opens_the_picker_and_a_running_task_locks_the_model(
+    cx: &mut TestAppContext,
+) {
+    let c = chat(cx, vec![Item::User("go".into())], vec![], true);
+    let at = c.v.debug_bounds("sa-chat-model").unwrap().center();
+    c.v.simulate_click(at, gpui::Modifiers::none());
+    c.v.run_until_parked();
+    assert!(c.v.debug_bounds("sa-model-picker").is_some());
+    // a fixture session has no engine: nothing to pick, and it says why
+    assert!(c.v.debug_bounds("sa-model-locked").is_some());
+    assert!(c.v.debug_bounds("sa-effort-none").is_some());
+    c.v.simulate_keystrokes("escape");
+    c.v.run_until_parked();
+    assert!(c.v.debug_bounds("sa-model-picker").is_none());
+}

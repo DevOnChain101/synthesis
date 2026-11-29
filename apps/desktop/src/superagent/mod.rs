@@ -10,6 +10,7 @@ pub mod goal;
 pub mod home;
 pub mod kit;
 pub mod material;
+pub mod model_picker;
 pub mod outcomes;
 mod picker;
 pub mod port;
@@ -158,6 +159,11 @@ impl SuperAgentView {
             },
         ));
         let home = cx.new(|cx| HomeView::new(outcomes.clone(), cx));
+        let usage_home = conductor
+            .as_ref()
+            .and_then(|(env, _)| synthesis_app::homes(env).ok())
+            .map(|h| h.synthesis);
+        home.update(cx, |h, _| h.welcome.home = usage_home);
         subs.push(cx.subscribe(&home, |v, _, e: &HomeEvent, cx| match e {
             HomeEvent::OpenOutcome(id) => v.open(Frame::Outcome(id.clone()), cx),
             // an ask of the orchestrator chat is answered in its modal or card, not in a session
@@ -182,7 +188,9 @@ impl SuperAgentView {
             );
             // what the chat asks of the person is listed in Needs you
             let outcomes = outcomes.clone();
-            subs.push(cx.observe(&chat, move |_, chat, cx| {
+            subs.push(cx.observe(&chat, move |v, chat, cx| {
+                let rows = chat.read(cx).transcript_len();
+                v.home.update(cx, |h, cx| h.set_chat_rows(rows, cx));
                 let asks = chat.read(cx).waiting_asks();
                 outcomes.update(cx, |o, cx| o.set_chat_asks(asks, cx));
             }));
@@ -239,6 +247,10 @@ impl SuperAgentView {
 
     /// The view was shown: the keys come here (the home, or the front session, takes them at the next draw).
     pub fn shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Settings may have changed the gate or the models since the last look
+        if let Some(c) = &self.chat {
+            c.update(cx, |c, cx| c.recheck(cx));
+        }
         window.focus(&self.focus, cx);
         self.visible = true;
         self.refocus = true;

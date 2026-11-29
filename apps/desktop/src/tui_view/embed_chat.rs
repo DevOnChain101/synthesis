@@ -100,6 +100,20 @@ impl TuiView {
         cx.notify();
     }
 
+    /// The model picker's choice: what `/model <name>` does (refused while a task runs).
+    pub(crate) fn embed_set_model(&mut self, model: String, cx: &mut Context<Self>) {
+        self.run_action(Action::Model(model), cx);
+    }
+
+    /// The picker's effort level (`None`: auto): what `/effort <tier>` does.
+    pub(crate) fn embed_set_effort(&mut self, tier: Option<String>, cx: &mut Context<Self>) {
+        if let Some(lu) = &mut self.live {
+            lu.live.set_effort(tier.as_deref().unwrap_or("auto"));
+            lu.dirty = true;
+        }
+        cx.notify();
+    }
+
     /// A toggle row of the `/rewind` confirmation.
     pub(crate) fn embed_toggle(&mut self, g: usize, cx: &mut Context<Self>) {
         self.rewind_toggle(g, cx);

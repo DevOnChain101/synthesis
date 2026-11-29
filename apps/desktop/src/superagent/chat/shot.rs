@@ -110,6 +110,49 @@ impl Render for Scene {
     }
 }
 
+/// The composer of the welcome page: a ready chat with nothing said and three configured models; `picker` opens
+/// the model chip. Nothing is read.
+pub(crate) fn welcome_chat(
+    picker: bool,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) -> Entity<ConductorChat> {
+    use crate::superagent::model_picker::ModelChoice;
+    let chat = cx.new(|cx| {
+        let mut c = ConductorChat::new(
+            Env::from_pairs([("HOME", "/nonexistent")]),
+            PathBuf::from("/Users/me/code/payments-api"),
+            None,
+            window,
+            cx,
+        );
+        c.gate = Gate::Ready;
+        let choice = |v: &str, t: &[&str]| ModelChoice {
+            value: v.into(),
+            tiers: t.iter().map(|t| t.to_string()).collect(),
+        };
+        c.models = Some((
+            vec![
+                choice(
+                    "anthropic/claude-opus-5",
+                    &["low", "medium", "high", "xhigh", "max"],
+                ),
+                choice("anthropic/claude-sonnet-5-5", &["low", "medium", "high"]),
+                choice("anthropic/claude-haiku-5-5", &[]),
+                choice("openai/gpt-5.6", &["low", "medium", "high", "xhigh"]),
+                choice("local/qwen3-coder", &[]),
+            ],
+            "anthropic/claude-sonnet-5-5".into(),
+        ));
+        c.effort = Some("medium".into());
+        c
+    });
+    if picker {
+        chat.update(cx, |c, cx| c.toggle_picker(window, cx));
+    }
+    chat
+}
+
 type Err = Box<dyn std::error::Error + Send + Sync>;
 
 pub fn render(a: Args) -> Result<(), Err> {

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use synthesis_config::Env;
 use synthesis_view::conductor::ProposalCard;
 
+use crate::superagent::model_picker::ModelChoice;
 use crate::superagent::outcomes::link::gate as orchestrator_gate;
 use crate::superagent::outcomes::model::Screen;
 
@@ -40,6 +41,40 @@ pub fn gate(env: &Env) -> Gate {
         }
     }
     Gate::Ready
+}
+
+/// The models of the composer's picker and the one a chat started now would use (empty: none configured).
+/// Reads config and model caches: a background thread.
+pub fn models(env: &Env, workspace: &std::path::Path) -> (Vec<ModelChoice>, String) {
+    let choices = crate::models::rows(env, workspace)
+        .into_iter()
+        .map(|r| ModelChoice {
+            value: r.value,
+            tiers: r.effort_tiers,
+        })
+        .collect();
+    let configured = synthesis_app::homes(env).ok().and_then(|h| {
+        let conductor = synthesis_app::conductor::ConductorConfig::load(
+            env,
+            &synthesis_settings::managed_settings_path(),
+        )
+        .ok()
+        .and_then(|c| c.model);
+        conductor.or_else(|| {
+            synthesis_app::load_config(
+                env,
+                &h,
+                Some(workspace),
+                synthesis_config::ProjectTrust::Untrusted,
+            )
+            .ok()?
+            .model
+        })
+    });
+    (
+        choices,
+        synthesis_harness::sanitize_for_display(&configured.unwrap_or_default()),
+    )
 }
 
 /// What the person reads when the engine did not start: the CLI's own wording ("pass --model", "set

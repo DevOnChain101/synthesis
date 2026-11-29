@@ -22,4 +22,5 @@ pub mod text;
 pub mod toolview;
 pub mod topology;
 pub mod usage;
+pub mod welcome;
 pub mod workspaces;
