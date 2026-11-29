@@ -2427,7 +2427,7 @@ mod tests {
     ) -> &'a mut VisualTestContext {
         cx.update(|cx| {
             gpui_component::init(cx);
-            crate::theme::apply("JetBrains Mono", cx);
+            crate::theme::apply(cx);
         });
         let c = cfg(dir);
         let (_, vcx) = cx.add_window_view(|window, cx| SettingsView::new(window, cx, Ok(c), 0.));
@@ -2569,7 +2569,7 @@ mod tests {
     fn search_shows_matches_of_every_tab_and_an_empty_state(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
-            crate::theme::apply("JetBrains Mono", cx);
+            crate::theme::apply(cx);
         });
         let dir = tempfile::tempdir().unwrap();
         let c = cfg(dir.path());
@@ -2609,7 +2609,7 @@ mod tests {
     fn the_provider_form_adds_edits_and_removes_a_provider(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
-            crate::theme::apply("JetBrains Mono", cx);
+            crate::theme::apply(cx);
         });
         let dir = tempfile::tempdir().unwrap();
         let c = cfg(dir.path());
@@ -2764,7 +2764,7 @@ mod tests {
     ) {
         cx.update(|cx| {
             gpui_component::init(cx);
-            crate::theme::apply("JetBrains Mono", cx);
+            crate::theme::apply(cx);
         });
         let dir = tempfile::tempdir().unwrap();
         let c = cfg(dir.path());
@@ -2801,7 +2801,7 @@ mod tests {
     fn escape_cancels_a_confirmation_first_then_closes(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
-            crate::theme::apply("JetBrains Mono", cx);
+            crate::theme::apply(cx);
         });
         let dir = tempfile::tempdir().unwrap();
         let c = cfg(dir.path());
@@ -2835,7 +2835,7 @@ mod tests {
     ) {
         cx.update(|cx| {
             gpui_component::init(cx);
-            crate::theme::apply("JetBrains Mono", cx);
+            crate::theme::apply(cx);
         });
         let dir = tempfile::tempdir().unwrap();
         let c = cfg(dir.path());
@@ -2895,7 +2895,7 @@ mod tests {
     fn confirm_dialog_shows_the_reason_and_fits(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
-            crate::theme::apply("JetBrains Mono", cx);
+            crate::theme::apply(cx);
         });
         let dir = tempfile::tempdir().unwrap();
         let c = cfg(dir.path());
@@ -2932,7 +2932,7 @@ mod tests {
         let _g = crate::theme::opacity_guard();
         cx.update(|cx| {
             gpui_component::init(cx);
-            crate::theme::apply("JetBrains Mono", cx);
+            crate::theme::apply(cx);
         });
         let dir = tempfile::tempdir().unwrap();
         let c = cfg(dir.path());

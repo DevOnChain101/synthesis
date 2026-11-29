@@ -666,7 +666,7 @@ pub fn render(a: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     cx.update(|cx| {
         gpui_component::init(cx);
         crate::ui::register_fonts(cx);
-        crate::theme::apply("JetBrains Mono", cx);
+        crate::theme::apply(cx);
     });
     if let Some((w, h)) = a.topo_size {
         let acts = synthesis_view::pulse::Pulses::forced(&a.active).acts(a.phase);

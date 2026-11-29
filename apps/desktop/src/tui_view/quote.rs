@@ -375,14 +375,21 @@ impl TuiView {
     }
 
     /// The point under the pointer: line `i`, the char at window x `x` (the nearest boundary, or the char itself).
-    fn file_pos(&self, i: usize, x: gpui::Pixels, nearest: bool) -> Option<filesel::Pos> {
-        let line = self.shown_lines()?.get(i)?;
+    fn file_pos(
+        &self,
+        i: usize,
+        x: gpui::Pixels,
+        nearest: bool,
+        window: &mut gpui::Window,
+    ) -> Option<filesel::Pos> {
+        let lines = self.shown_lines()?;
+        let line = lines.get(i)?;
         // the row's padding and the gutter come before the text; the gutter is as `preview_view` sizes it
-        let gutter = (self.shown_lines()?.len().to_string().len().max(3)) as f32 * 7.5 + 12.;
-        let px_in = f32::from(x) - self.ts.lines_x.get() - 12. - gutter;
+        let px_in = f32::from(x) - self.ts.lines_x.get() - 12. - filesel::gutter_w(lines.len());
+        let shaped = filesel::shape(window, &filesel::display(line));
         Some(filesel::Pos {
             line: i,
-            col: filesel::col_at(line, px_in, nearest),
+            col: filesel::col_at(line, px_in, nearest, |b| f32::from(shaped.x_for_index(b))),
         })
     }
 
@@ -391,9 +398,10 @@ impl TuiView {
         &mut self,
         i: usize,
         e: &gpui::MouseDownEvent,
+        window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(p) = self.file_pos(i, e.position.x, true) else {
+        let Some(p) = self.file_pos(i, e.position.x, true, window) else {
             return;
         };
         let Some(line) = self.shown_lines().map(|l| l[i].as_str()) else {
@@ -404,7 +412,8 @@ impl TuiView {
             2 => {
                 let (a, b) = filesel::word_at(
                     line,
-                    self.file_pos(i, e.position.x, false).map_or(0, |p| p.col),
+                    self.file_pos(i, e.position.x, false, window)
+                        .map_or(0, |p| p.col),
                 );
                 filesel::Sel {
                     anchor: filesel::Pos { line: i, col: a },
@@ -429,13 +438,19 @@ impl TuiView {
     }
 
     /// The pointer moves over line `i`: while the button is down the head follows it.
-    pub(super) fn file_drag(&mut self, i: usize, e: &gpui::MouseMoveEvent, cx: &mut Context<Self>) {
+    pub(super) fn file_drag(
+        &mut self,
+        i: usize,
+        e: &gpui::MouseMoveEvent,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.ts.sel_drag {
             return;
         }
         if e.pressed_button != Some(gpui::MouseButton::Left) {
             self.ts.sel_drag = false;
-        } else if let Some(p) = self.file_pos(i, e.position.x, true)
+        } else if let Some(p) = self.file_pos(i, e.position.x, true, window)
             && let Some(s) = &mut self.ts.sel
             && s.head != p
         {
@@ -449,10 +464,11 @@ impl TuiView {
         &mut self,
         i: usize,
         e: &gpui::MouseDownEvent,
+        window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
         let inside = self
-            .file_pos(i, e.position.x, false)
+            .file_pos(i, e.position.x, false, window)
             .is_some_and(|p| self.ts.sel.is_some_and(|s| s.contains(p)));
         if !inside && let Some(l) = self.shown_lines() {
             self.ts.sel = Some(filesel::Sel::lines(l, i, i));

@@ -2,13 +2,16 @@
 //! grid of a `term::session::Session`, keys, mouse, selection, clipboard, IME, scrollback and the strip of
 //! shell tabs. The shell is the person's own: unconfined, invisible to the agent, never an event or a log.
 //!
-//! - Painting copies the visible cells under the lock, then draws backgrounds as quads and each row as one
-//!   shaped line with a forced cell width (GPUI caches shaped lines, so an unchanged row costs a lookup);
-//!   repaints are capped at 60 per second and driven by the reader thread's coalesced wake-up.
-//! - shortcut: a wide character is squeezed into one cell's advance (its spacer cell is skipped) and
-//!   combining marks are dropped; upgrade to per-glyph placement if CJK output matters.
+//! - Painting copies the visible cells under the lock, then draws backgrounds as quads and each glyph on its
+//!   own cell (GPUI caches shaped lines, so a repeated glyph costs a lookup); repaints are capped at 60 per
+//!   second and driven by the reader thread's coalesced wake-up.
+//! - The face is Inter, which is proportional: a glyph is centred in its cell (two cells for a wide
+//!   character) and drawn smaller when its ink is wider than that. Box drawing and block elements come from the
+//!   fallback monospace at the size where its advance is the cell, so lines connect.
+//! - shortcut: combining marks are dropped; upgrade to cell clusters if a script needs them.
 
 use std::cell::Cell as StdCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -36,7 +39,9 @@ use crate::term::launch::{self, Launch, Where};
 use crate::term::session::{DEFAULT_BG, Session, Snap};
 use crate::theme::hsla;
 
-const FONT_PX: f32 = 13.;
+const FONT_PX: f32 = 12.;
+/// The cell: nearly every glyph of Inter inks within it; `W`, `@`, `%` and a few more are drawn smaller.
+const CELL_W: f32 = 9.;
 const LINE_H: f32 = 17.;
 const PAD: f32 = 6.;
 /// The context menu: Copy and nothing else (no paste, no select all, no links: those stay on their chords).
@@ -888,15 +893,10 @@ fn paint_grid(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let font = gpui::font(brand::MONO_FONT);
+    let font = brand::ui_font();
     let fs = px(FONT_PX);
-    let cw = {
-        let ts = window.text_system();
-        let id = ts.resolve_font(&font);
-        ts.advance(id, fs, 'm')
-            .map_or(px(FONT_PX * 0.6), |s| s.width)
-    };
-    let (cwf, chf) = (f32::from(cw), LINE_H);
+    let cw = px(CELL_W);
+    let (cwf, chf) = (CELL_W, LINE_H);
     let origin = bounds.origin + point(px(PAD), px(PAD));
     let cols = ((f32::from(bounds.size.width) - 2. * PAD) / cwf)
         .floor()
@@ -950,7 +950,7 @@ fn paint_grid(
             };
             let line = window
                 .text_system()
-                .shape_line(m.to_string().into(), fs, &[run], Some(cw));
+                .shape_line(m.to_string().into(), fs, &[run], None);
             let _ = line.paint(at(c, r), px(chf), TextAlign::Left, None, window, cx);
         }
         geo.set(Geo {
@@ -984,7 +984,7 @@ fn paint_cells(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let fs = px(FONT_PX);
+    let mut glyphs = HashMap::new();
     for (r, row) in snap.cells.chunks(snap.cols).enumerate() {
         let y = origin.y + px(ch * r as f32);
         // backgrounds: one quad per run of equal colour (the selection is exactly the selected cells)
@@ -1002,61 +1002,123 @@ fn paint_cells(
             }
             start = end;
         }
-        // text: one shaped line per row, each cell forced to the cell width
-        let last = row
-            .iter()
-            .rposition(|c| c.ch != ' ' || c.underline || c.link || c.strike);
-        let Some(last) = last else { continue };
-        let mut text = String::with_capacity(last + 1);
-        let mut runs: Vec<TextRun> = vec![];
-        let mut key = None;
-        for c in &row[..=last] {
-            let ch_ = if c.ch.is_control() { ' ' } else { c.ch };
-            let k = (c.fg, c.bold, c.italic, c.underline || c.link, c.strike);
-            if key == Some(k) {
-                if let Some(run) = runs.last_mut() {
-                    run.len += ch_.len_utf8();
-                }
-            } else {
-                let mut f = font.clone();
-                if c.bold {
-                    f = f.bold();
-                }
-                if c.italic {
-                    f = f.italic();
-                }
-                let color = hsla(c.fg);
-                runs.push(TextRun {
-                    len: ch_.len_utf8(),
-                    font: f,
+        // text: each glyph placed on its own cell, lines and strikes as quads so they run unbroken
+        for (col, c) in row.iter().enumerate() {
+            let x = origin.x + px(cw * col as f32);
+            let span = cw * if c.wide { 2. } else { 1. };
+            let color = hsla(c.fg);
+            let mut rule = |dy: f32| {
+                window.paint_quad(gpui::fill(
+                    Bounds::new(point(x, y + px(dy)), size(px(span), px(1.))),
                     color,
-                    background_color: None,
-                    underline: (c.underline || c.link).then_some(UnderlineStyle {
-                        thickness: px(1.),
-                        color: Some(color),
-                        wavy: false,
-                    }),
-                    strikethrough: c.strike.then_some(gpui::StrikethroughStyle {
-                        thickness: px(1.),
-                        color: Some(color),
-                    }),
-                });
-                key = Some(k);
+                ));
+            };
+            if c.underline || c.link {
+                rule(ch - 2.);
             }
-            text.push(ch_);
+            if c.strike {
+                rule((ch / 2.).floor());
+            }
+            if c.ch == ' ' || c.ch.is_control() {
+                continue;
+            }
+            let g = glyphs
+                .entry((c.ch, c.bold, c.italic, c.fg, c.wide))
+                .or_insert_with(|| cell_glyph(c, font, cw, ch, window));
+            let _ = g.line.paint(
+                point(x + g.at.x, y + g.at.y),
+                px(ch),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
         }
-        let line = window
-            .text_system()
-            .shape_line(text.into(), fs, &runs, Some(px(cw)));
-        let _ = line.paint(
-            point(origin.x, y),
-            px(ch),
-            TextAlign::Left,
-            None,
-            window,
-            cx,
-        );
     }
+}
+
+/// A cell's glyph, shaped, and where it goes from the cell's top left.
+struct Glyph {
+    line: gpui::ShapedLine,
+    at: Point<Pixels>,
+}
+
+/// Room kept between the inks of two neighbouring cells.
+const GAP_PX: f32 = 0.4;
+
+/// The size a glyph whose ink is `ink` px wide at the grid's size is drawn at to stay within `span` px.
+fn fit_size(ink: f32, span: f32) -> f32 {
+    let room = span - GAP_PX;
+    if ink > room {
+        FONT_PX * room / ink
+    } else {
+        FONT_PX
+    }
+}
+
+/// Shapes the glyph of `c` for cells `cw` wide and `ch` high: centred in its one or two cells, its ink within,
+/// on the row's common baseline. A box or block character fills the cell (the fallback monospace at the size
+/// where its advance is `cw`).
+fn cell_glyph(
+    c: &crate::term::session::Cell,
+    font: &gpui::Font,
+    cw: f32,
+    ch: f32,
+    window: &mut Window,
+) -> Glyph {
+    let drawing = brand::is_drawing(c.ch);
+    let mut f = font.clone();
+    if drawing {
+        f.family = brand::FALLBACK_FONT.into();
+    }
+    // a drawing is never emboldened or slanted: only the regular face is bundled, and the weight or slant a
+    // platform synthesizes for it (DirectWrite: a wider advance) breaks the joins
+    if c.bold && !drawing {
+        f = f.bold();
+    }
+    if c.italic && !drawing {
+        f = f.italic();
+    }
+    let shape = |s: String, size: f32, window: &mut Window| {
+        let run = TextRun {
+            len: s.len(),
+            font: f.clone(),
+            color: hsla(c.fg),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        window
+            .text_system()
+            .shape_line(s.into(), px(size), &[run], None)
+    };
+    if drawing {
+        let size = cw / brand::FALLBACK_EM;
+        let mut line = shape(c.ch.into(), size, window);
+        // the cell is filled by what this platform's shaper measures, whatever face answered
+        let w = f32::from(line.width);
+        if w > 0. && (w - cw).abs() > 0.01 {
+            line = shape(c.ch.into(), size * cw / w, window);
+        }
+        return Glyph {
+            line,
+            at: point(px(0.), px(0.)),
+        };
+    }
+    let span = cw * if c.wide { 2. } else { 1. };
+    let mut line = shape(c.ch.into(), FONT_PX, window);
+    // gpui centres a line's ascent and descent in the line height: this is the baseline that gives
+    let baseline = |l: &gpui::ShapedLine| (px(ch) - l.ascent - l.descent) / 2. + l.ascent;
+    // the row's baseline is the text face's, whatever face or size this glyph ends up in
+    let row = baseline(&shape("x".into(), FONT_PX, window));
+    // a glyph Inter lacks has no ink box here: its advance stands in
+    let ink = brand::ink_em(c.ch, c.bold).map_or(f32::from(line.width), |em| em * FONT_PX);
+    let size = fit_size(ink, span);
+    if size < FONT_PX {
+        line = shape(c.ch.into(), size, window);
+    }
+    let at = point((px(span) - line.width) / 2., row - baseline(&line));
+    Glyph { line, at }
 }
 
 fn panel(msg: impl Into<String>) -> Div {
@@ -1120,7 +1182,7 @@ impl Render for TermPane {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .font_family(brand::MONO_FONT)
+            .font(brand::ui_font())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|p, e, w, cx| p.mouse_down(e, w, cx)),
@@ -1497,7 +1559,7 @@ impl TuiView {
 
 #[cfg(test)]
 mod tests {
-    use super::{MENU, autoscroll_step, link_ok};
+    use super::{CELL_W, FONT_PX, LINE_H, MENU, autoscroll_step, cell_glyph, fit_size, link_ok};
     use crate::term::session::Session;
     use alacritty_terminal::selection::SelectionType;
 
@@ -1511,6 +1573,59 @@ mod tests {
         assert_eq!(autoscroll_step(-10_000., 17.), 6);
         assert_eq!(autoscroll_step(10_000., 17.), -6);
         assert_eq!(autoscroll_step(5., 0.), -5);
+    }
+
+    /// Every glyph of a proportional face stays inside its cell (two for a wide one), centred; box characters
+    /// are exactly one cell, so lines connect; all text shares one baseline. Against the real shaper.
+    #[test]
+    fn terminal_glyphs_stay_in_their_cells() {
+        crate::text_test::shaped(|window, _| {
+            let font = crate::brand::ui_font();
+            let mut base = None;
+            let text = "WMm@wil1.0%#日\u{2500}\u{2502}\u{253c}\u{2588}\u{2713}";
+            for ch in text.chars() {
+                let wide = ch == '日';
+                let s = Session::scripted(4, 1, ch.to_string().as_bytes(), "t");
+                let c = s.snapshot().cells[0];
+                assert_eq!((c.ch, c.wide), (ch, wide));
+                for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
+                    let mut c = c;
+                    (c.bold, c.italic) = (bold, italic);
+                    let g = cell_glyph(&c, &font, CELL_W, LINE_H, window);
+                    let (x, w) = (f32::from(g.at.x), f32::from(g.line.width));
+                    let span = CELL_W * if wide { 2. } else { 1. };
+                    // the ink (centred with the advance, as Inter's side bearings are even) stays in
+                    let size = f32::from(g.line.font_size);
+                    let ink = crate::brand::ink_em(ch, bold).map_or(w, |em| em * size);
+                    assert!(
+                        ink <= span + 0.05,
+                        "{ch:?} bold {bold} italic {italic}: ink {ink} (advance {w} at {x}, size {size}) in {span}"
+                    );
+                    assert!((2. * x + w - span).abs() < 0.1, "{ch:?} off centre");
+                    if crate::brand::is_drawing(ch) {
+                        assert!(
+                            (w - CELL_W).abs() < 0.05,
+                            "{ch:?} bold {bold} italic {italic}: a drawing {w} wide at size {size} in a {CELL_W} cell"
+                        );
+                    } else {
+                        let l = &g.line;
+                        let b = f32::from(
+                            g.at.y + (gpui::px(LINE_H) - l.ascent - l.descent) / 2. + l.ascent,
+                        );
+                        let first = *base.get_or_insert(b);
+                        assert!((first - b).abs() < 0.05, "{ch:?} baseline {b} vs {first}");
+                    }
+                }
+            }
+            assert_eq!(fit_size(5., CELL_W), FONT_PX);
+            assert!((fit_size(17.2, CELL_W) - FONT_PX / 2.).abs() < 1e-4);
+            // only the widest letters shrink
+            let size = |c| crate::brand::ink_em(c, false).map(|em| fit_size(em * FONT_PX, CELL_W));
+            for c in "abcdefghijklnopqrstuvxyz0123456789ABCDEFGH".chars() {
+                assert_eq!(size(c), Some(FONT_PX), "{c}");
+            }
+            assert!(size('W') < Some(FONT_PX));
+        });
     }
 
     #[test]
