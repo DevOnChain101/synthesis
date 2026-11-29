@@ -428,7 +428,7 @@ Our engine and security model stay as they are. The fork's terminal is **not** p
 
 #### 5.5.1 Welcome page (owner request 2026-11-29)
 
-Shown while the home holds nothing: no Needs you, Running or Finished row and nothing said in the orchestrator chat. The first row or message replaces it, so the queue is never covered. A session frame is unchanged. Super Agent tokens only: no gradient, art, mascot, price or quota.
+Shown while the home holds nothing: no Needs you, Running or Finished row, no lapsed or answered record or queue gap, and nothing said in the orchestrator chat. The first row or message replaces it, so the queue is never covered. A session frame is unchanged. Super Agent tokens only: no gradient, art, mascot, price or quota.
 
 - **Greeting** "What next?" (no user name: the app has none).
 - **Usage card**: tabs Overview and Models, workspace filter (All workspaces or one folder), range All / 30 days / 7 days (calendar days, today included), footnote "Counts sessions saved on this machine". Controls are tab stops (Left/Right, Up/Down, Enter, Esc).

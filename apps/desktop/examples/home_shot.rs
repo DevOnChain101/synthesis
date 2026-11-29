@@ -6,6 +6,7 @@ fn main() {
     let dir = std::env::args().nth(1).unwrap_or_else(|| ".".into());
     for s in [
         "normal",
+        "queue",
         "card",
         "empty",
         "loading",

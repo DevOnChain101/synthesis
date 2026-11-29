@@ -87,7 +87,7 @@ fn sample_usage() -> UsageData {
     b.finish()
 }
 
-/// `state`: normal, card, empty, loading, error, welcome, welcome-empty, welcome-models, welcome-picker.
+/// `state`: normal, queue, card, empty, loading, error, welcome, welcome-empty, welcome-models, welcome-picker.
 pub fn render(path: &Path, state: &str, (w, h): (f32, f32)) -> Result<(), Err> {
     let text = gpui_platform::current_platform(true).text_system();
     let mut cx = HeadlessAppContext::with_platform(
@@ -104,8 +104,11 @@ pub fn render(path: &Path, state: &str, (w, h): (f32, f32)) -> Result<(), Err> {
         let o = cx.new(OutcomesView::sample);
         o.update(cx, |o, cx| {
             o.sample_clock();
-            if state == "normal" {
+            if state == "normal" || state == "queue" {
                 o.set_waiting_tools(vec![("s1".into(), "Fix the flaky login test".into())], cx);
+            }
+            if state == "queue" {
+                o.state.queue = Some(crate::superagent::outcomes::sample::queue());
             }
             match state {
                 "empty" => o.state.items.clear(),
@@ -130,6 +133,10 @@ pub fn render(path: &Path, state: &str, (w, h): (f32, f32)) -> Result<(), Err> {
                 v.welcome.tab = usize::from(state == "welcome-models");
                 let chat = welcome_chat(state == "welcome-picker", window, cx);
                 v.set_conversation(Some(chat.into()), cx);
+            }
+            if state == "queue" {
+                v.show_lapsed = true;
+                v.show_answered = true;
             }
             v
         });
