@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
+use synthesis_config::secrets::Secrets;
 
 use serde_json::{Value, json};
 use synthesis_config::Env;
@@ -906,7 +907,10 @@ impl Srv<'_> {
             | Call::ProviderDraft { .. }
             | Call::ProviderConfirm { .. }
             | Call::ProviderSave { .. }
-            | Call::ProviderRemove { .. } => {
+            | Call::ProviderRemove { .. }
+            | Call::SecretSet { .. }
+            | Call::SecretDelete { .. }
+            | Call::SecretReveal { .. } => {
                 let hide = hide_paths(&h, self.cwd.as_deref());
                 let ctx = self.ctx(&h);
                 Ok(match call {
@@ -918,7 +922,29 @@ impl Srv<'_> {
                     Call::ProviderSave { form, editing } => {
                         engine_ops::provider_save(&ctx, form, editing, &hide)?
                     }
-                    Call::ProviderRemove { id } => engine_ops::provider_remove(&ctx, &id, &hide)?,
+                    Call::ProviderRemove { id } => {
+                        engine_ops::provider_remove(&ctx, &Secrets::open(ctx.home), &id, &hide)?
+                    }
+                    Call::SecretSet {
+                        name,
+                        value,
+                        bind,
+                        allow_file,
+                    } => engine_ops::secret_set(
+                        &ctx,
+                        &Secrets::open(ctx.home),
+                        &name,
+                        &value,
+                        &bind,
+                        allow_file,
+                        &hide,
+                    )?,
+                    Call::SecretDelete { name } => {
+                        engine_ops::secret_delete(&ctx, &Secrets::open(ctx.home), &name, &hide)?
+                    }
+                    Call::SecretReveal { name } => {
+                        engine_ops::secret_reveal(&Secrets::open(ctx.home), &name, &hide)?
+                    }
                     _ => unreachable!("matched above"),
                 })
             }
@@ -1009,6 +1035,15 @@ enum Item {
     End(Result<(), String>),
 }
 
+/// The parser's reason for a log line. It can quote a value, so for a line that names a `secret.`
+/// method nothing of it is repeated.
+fn parse_error(line: &[u8], e: &serde_json::Error) -> String {
+    if line.windows(7).any(|w| w == b"secret.") {
+        return "invalid parameters (not shown)".into();
+    }
+    sanitize_for_display(&e.to_string())
+}
+
 /// Reads and parses the requests. `answer`, `answer_input` and `cancel` are served here, at once, whatever
 /// the worker is busy with; everything else is queued for it (a full queue is refused, never waited for).
 fn read_requests(mut input: impl BufRead, wire: &Wire, oob: &Oob, queue: &mpsc::SyncSender<Item>) {
@@ -1026,7 +1061,7 @@ fn read_requests(mut input: impl BufRead, wire: &Wire, oob: &Oob, queue: &mpsc::
             Err(e) => {
                 eprintln!(
                     "synt engine: refused a malformed request: {}",
-                    sanitize_for_display(&e.to_string())
+                    parse_error(&line, &e)
                 );
                 // a request with a usable id is answered (the client does not wait out a timeout)
                 if let Some(id) = serde_json::from_slice::<Value>(&line)
@@ -1353,6 +1388,13 @@ pub fn run_stdio(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_malformed_secret_request_is_logged_without_its_content() {
+        let line = br#"{"id":1,"method":"secret.set","params":{"name":"n","value":"v","bind":{},"allow_file":"fake-key-123"}}"#;
+        let e = serde_json::from_slice::<super::Request>(line).unwrap_err();
+        assert!(!super::parse_error(line, &e).contains("fake-key-123"));
+    }
+
     use super::*;
     use std::io::Write;
 

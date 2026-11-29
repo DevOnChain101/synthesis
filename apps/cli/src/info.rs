@@ -5,7 +5,8 @@ use std::path::Path;
 
 use clap::Args;
 use serde_json::json;
-use synthesis_config::{Config, Env, ProjectTrust, list_models, resolve_credential};
+use synthesis_config::secrets::Secrets;
+use synthesis_config::{Config, Env, ProjectTrust, list_models, saved_ref, try_credential};
 use synthesis_harness::sanitize_for_display as san;
 use synthesis_sandbox::SandboxBackend;
 
@@ -17,11 +18,22 @@ pub fn auth_status(env: &Env, cwd: Option<&Path>) -> Result<u8, String> {
     let flat = env.get_nonempty("SYNT_PROVIDER").unwrap_or("anthropic");
     out!("SYNT_HOME: {}", h.synthesis.display());
     out!("flat SYNT_API_KEY / SYNT_AUTH_TOKEN apply to provider: {flat}");
+    let secrets = Secrets::open(&h.synthesis);
     for (id, p) in &cfg.providers {
-        match resolve_credential(id, Some(p), &h.synthesis, env) {
-            Some(c) => out!("{id}: {} (source: {})", c.masked(), c.source),
-            None if p.is_no_auth() => out!("{id}: no authentication required"),
-            None => out!("{id}: not configured"),
+        match try_credential(id, Some(p), &secrets, env) {
+            Ok(Some(c)) => {
+                // a saved key: where it may be sent and since when (from the index)
+                let saved = saved_ref(p)
+                    .filter(|_| c.source.starts_with("saved key"))
+                    .and_then(|(_, name)| secrets.entry(name))
+                    .map_or_else(String::new, |e| {
+                        format!(" for {}, saved {}", san(&e.bind.base_url), san(&e.saved_at))
+                    });
+                out!("{id}: {} (source: {}){saved}", c.masked(), c.source)
+            }
+            Ok(None) if p.is_no_auth() => out!("{id}: no authentication required"),
+            Ok(None) => out!("{id}: not configured"),
+            Err(e) => out!("{id}: {e}"),
         }
     }
     Ok(0)

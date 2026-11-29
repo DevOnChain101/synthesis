@@ -1,13 +1,18 @@
 //! Custom providers of the USER `synt.json` for a settings UI: validate a form, write
 //! `providers.<id>` atomically (other keys, their order and the entry's unmanaged fields stay),
-//! list and remove. ADR-011: a credential is only ever a `{env:NAME}` / `{file:path}` reference;
-//! input that looks like a key is refused and nothing here reads, returns or logs a key value.
+//! list and remove. `synt.json` only ever holds a reference: `{env:NAME}`, `{file:path}` or the
+//! `{secret:NAME}` of a key the person saved (ADR-011 amendment 1, [`set_secret`]). Text typed as a
+//! reference that looks like a key is refused, and nothing here logs or returns a key value.
 
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
+use synthesis_config::secrets::{
+    Backend, Binding, SecretText, Secrets, SetError, api_key_name, reference, valid_name,
+};
 use synthesis_config::{
-    EFFORT_LEVELS, Protocol, SCHEMA_V1, looks_like_key, validate_versioned_config,
+    EFFORT_LEVELS, Protocol, SCHEMA_V1, looks_like_key, secret_name, validate_versioned_config,
+    vendor_base_url,
 };
 
 use crate::models::parse_tokens;
@@ -28,7 +33,8 @@ pub struct Draft {
     pub id: String,
     pub protocol: Protocol,
     pub base_url: String,
-    /// An environment variable name (`MY_KEY`) or a file path; empty = no key.
+    /// An environment variable name (`MY_KEY`), a file path or the `{secret:}` reference of this
+    /// provider's saved key; empty = no key.
     pub api_key: String,
     /// One `Name: VARIABLE-or-path` per line.
     pub headers: String,
@@ -44,9 +50,22 @@ pub struct Entry {
     pub id: String,
     pub protocol: &'static str,
     pub base_url: String,
-    /// `{env:NAME}` / `{file:path}`, `none`, or `literal in file (hidden)`.
+    /// `{env:NAME}` / `{file:path}` / `{secret:NAME}`, `none`, or `literal in file (hidden)`.
     pub key: String,
     pub models: Vec<String>,
+    /// The saved key `key` refers to, from the index (the value is not read).
+    pub saved: Option<SavedKey>,
+}
+
+/// What a settings view shows of a saved key.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedKey {
+    /// The last four characters of a long key.
+    pub last4: Option<String>,
+    /// In the fallback file, not the OS credential store.
+    pub unencrypted: bool,
+    /// Saved for the address and protocol the entry has now.
+    pub bound: bool,
 }
 
 /// What a click-through must show before the provider receives a credential.
@@ -60,8 +79,146 @@ pub struct Confirm {
 const MAX_HEADERS: usize = 8;
 const MAX_MODELS: usize = 64;
 /// The ids the loader and `SYNT_API_KEY` treat as the vendors'.
-const BUILTIN_IDS: [&str; 2] = ["anthropic", "openai"];
+pub const BUILTIN_IDS: [&str; 2] = ["anthropic", "openai"];
+/// Why a saved key cannot follow its provider to another address.
+pub const ENTER_AGAIN: &str =
+    "A saved key is only sent to the address it was saved for. Enter the key again.";
 
+fn builtin_protocol(id: &str) -> Protocol {
+    if id == "openai" {
+        Protocol::OpenAi
+    } else {
+        Protocol::Anthropic
+    }
+}
+
+/// What a key saved for this form is bound to: the built-in providers always at the vendor's
+/// address, any other at the checked base URL.
+pub fn binding_of(id: &str, protocol: Protocol, base_url: &str) -> Result<Binding, String> {
+    let (protocol, url) = if BUILTIN_IDS.contains(&id) {
+        let p = builtin_protocol(id);
+        let url = url::Url::parse(vendor_base_url(p)).map_err(|e| e.to_string())?;
+        (p, url.to_string())
+    } else {
+        validate_id(id)?;
+        (protocol, validate_base_url(base_url)?)
+    };
+    Ok(Binding::provider(id, &url, protocol.as_str()))
+}
+
+/// `secret.set` of the engine's owner channel: only for a provider's own `apiKey`, bound to an
+/// address the form would accept. Called only for an explicit Save in the desktop Settings.
+pub fn set_secret(
+    secrets: &Secrets,
+    name: &str,
+    value: &SecretText,
+    bind: &Binding,
+    allow_file: bool,
+) -> Result<Backend, SetError> {
+    let protocol = match bind.protocol.as_str() {
+        "openai" => Protocol::OpenAi,
+        _ => Protocol::Anthropic,
+    };
+    let expected = binding_of(&bind.id, protocol, &bind.base_url).map_err(SetError::Failed)?;
+    if *bind != expected || name != api_key_name(&bind.id) {
+        return Err(SetError::Failed(
+            "a saved key is the apiKey of one provider at its own address".into(),
+        ));
+    }
+    secrets.set(name, value, bind, allow_file)
+}
+
+/// `secret.delete`: the stored value, its index row and the reference in the user `synt.json`.
+pub fn delete_secret(home: &Path, secrets: &Secrets, name: &str) -> Result<(), String> {
+    if !valid_name(name) {
+        return Err("not a saved key name".into());
+    }
+    secrets.delete(name)?;
+    if !path_of(home).exists() {
+        return Ok(());
+    }
+    let gone = reference(name);
+    synthesis_settings::edit_json_atomic(&path_of(home), "synt.json", |root| {
+        for g in ["providers", "provider"] {
+            let Some(map) = root.get_mut(g).and_then(Value::as_object_mut) else {
+                continue;
+            };
+            for (_, e) in map.iter_mut() {
+                if let Some(e) = e.as_object_mut()
+                    && e.get("apiKey").and_then(Value::as_str) == Some(gone.as_str())
+                {
+                    e.shift_remove("apiKey");
+                }
+            }
+            // a built-in entry that only held the key
+            map.retain(|id, e| {
+                !(BUILTIN_IDS.contains(&id.as_str()) && e.as_object().is_some_and(Map::is_empty))
+            });
+        }
+        Ok(())
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// Points a built-in provider at its saved key. Its address is the vendor's: an entry with another
+/// `baseURL` or an `authToken` is left alone.
+fn save_builtin(home: &Path, id: &str, d: &Draft) -> Result<(), String> {
+    let name = api_key_name(id);
+    if d.api_key.trim() != reference(&name) {
+        return Err(format!(
+            "{id} is a built-in provider: only a saved key is set here"
+        ));
+    }
+    let bind = binding_of(id, builtin_protocol(id), "")?;
+    check_saved(home, &name, &bind)?;
+    let no = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, m.to_string());
+    synthesis_settings::edit_json_atomic(&path_of(home), "synt.json", |root| {
+        let g = group_of(root, id).unwrap_or("providers");
+        let top = root
+            .as_object_mut()
+            .ok_or_else(|| no("synt.json is not an object"))?;
+        if top.is_empty() {
+            top.insert("$schema".into(), json!(SCHEMA_V1));
+        }
+        let entry = top
+            .entry(g)
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| no("the providers of synt.json are not an object"))?
+            .entry(id)
+            .or_insert_with(|| json!({}));
+        let url = eff(entry, "baseURL").and_then(Value::as_str);
+        if url.is_some_and(|u| {
+            u.trim_end_matches('/') != vendor_base_url(builtin_protocol(id))
+        }) || protocol_of(id, entry) != builtin_protocol(id)
+        {
+            return Err(no(
+                "this entry has its own baseURL or type in synt.json; a built-in key is saved for the official address only",
+            ));
+        }
+        if eff(entry, "authToken").is_some() {
+            return Err(no("this provider has an authToken in synt.json; remove it there first"));
+        }
+        let entry = entry
+            .as_object_mut()
+            .ok_or_else(|| no("the entry is not an object"))?;
+        if let Some(Value::Object(o)) = entry.get_mut("options") {
+            o.shift_remove("apiKey");
+        }
+        entry.shift_remove("noAuth");
+        entry.insert("apiKey".into(), json!(reference(&name)));
+        validate_versioned_config(root, "synt.json").map_err(|e| no(&e.to_string()))
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// The saved key `name` exists and was saved for `bind` (the index only: no value is read).
+fn check_saved(home: &Path, name: &str, bind: &Binding) -> Result<(), String> {
+    match Secrets::open(home).entry(name) {
+        Some(e) if e.bind == *bind => Ok(()),
+        _ => Err(ENTER_AGAIN.into()),
+    }
+}
 pub fn validate_id(id: &str) -> Result<(), String> {
     let ok = !id.is_empty()
         && id.len() <= 40
@@ -128,6 +285,8 @@ enum Ref {
     Env(String),
     /// The path as written and the real path it resolves to now (what a confirmation names).
     File(String, String),
+    /// This provider's saved key. Saving it was the confirmation: it only goes to its own address.
+    Saved(String),
 }
 
 impl Ref {
@@ -135,6 +294,7 @@ impl Ref {
         match self {
             Ref::Env(n) => format!("{{env:{n}}}"),
             Ref::File(p, _) => format!("{{file:{p}}}"),
+            Ref::Saved(n) => reference(n),
         }
     }
     /// What the click-through and the pre-flight name.
@@ -143,6 +303,7 @@ impl Ref {
             Ref::Env(n) => format!("the value of {{env:{n}}}"),
             Ref::File(p, real) if p == real => format!("the content of file {p}"),
             Ref::File(p, real) => format!("the content of file {p} (resolves to {real})"),
+            Ref::Saved(_) => "the saved key".into(),
         }
     }
     /// Needs the person's click-through: any file, any variable that is not the product's own.
@@ -150,6 +311,7 @@ impl Ref {
         match self {
             Ref::Env(n) => !n.starts_with("SYNT_"),
             Ref::File(..) => true,
+            Ref::Saved(_) => false,
         }
     }
 }
@@ -459,7 +621,10 @@ fn parse_form(d: &Draft, ctx: &Ctx<'_>) -> Result<Parsed, String> {
     let url = validate_base_url(&d.base_url)?;
     let key_set = !d.api_key.trim().is_empty();
     let headers = parse_headers(&d.headers, key_set, ctx)?;
-    let key = if key_set {
+    let saved = api_key_name(d.id.trim());
+    let key = if d.api_key.trim() == reference(&saved) {
+        Some(Ref::Saved(saved))
+    } else if key_set {
         Some(parse_ref(&d.api_key, ctx)?)
     } else if !headers.is_empty() || url.starts_with("http:") {
         None
@@ -542,6 +707,10 @@ pub fn preflight(id: &str, ctx: &Ctx<'_>) -> Result<Preflight, String> {
     let mut literal = false;
     let mut note = |v: Option<&Value>, refs: &mut Vec<Ref>| -> Result<(), String> {
         match v.and_then(Value::as_str) {
+            // a saved key that is not this provider's resolves to nothing (its binding differs)
+            Some(s) if secret_name(s).is_some_and(valid_name) => {
+                refs.push(Ref::Saved(secret_name(s).unwrap_or_default().into()))
+            }
             Some(s) if is_ref(s) => refs.push(parse_ref(s, ctx)?),
             Some(s) if !s.is_empty() => literal = true,
             _ => {}
@@ -644,6 +813,9 @@ fn redact_url(u: &str) -> String {
 
 /// A reference that is safe to show: `{env:NAME}` / `{file:path}` whose inside is not a key typed in its place.
 fn shown_ref(s: &str) -> Option<String> {
+    if let Some(name) = secret_name(s) {
+        return valid_name(name).then(|| san(s));
+    }
     let inner = s
         .strip_prefix("{env:")
         .or_else(|| s.strip_prefix("{file:"))?
@@ -652,7 +824,10 @@ fn shown_ref(s: &str) -> Option<String> {
 }
 
 fn is_ref(s: &str) -> bool {
-    (s.starts_with("{env:") || s.starts_with("{file:")) && s.ends_with('}')
+    ["{env:", "{file:", "{secret:"]
+        .iter()
+        .any(|p| s.starts_with(p))
+        && s.ends_with('}')
 }
 
 /// The protocol the loader will use (explicit `type`, then `npm`, then the id and the URL).
@@ -683,6 +858,8 @@ fn model_ids(e: &Value) -> Vec<String> {
 /// Providers of the user file, in file order. `Err`: the file exists but cannot be used.
 pub fn entries(home: &Path) -> Result<Vec<Entry>, String> {
     let root = read(home)?;
+    // a damaged index shows every saved key as unusable, which it is
+    let index = Secrets::open(home).entries().unwrap_or_default();
     let mut out = vec![];
     for g in ["providers", "provider"] {
         for (id, e) in root.get(g).and_then(Value::as_object).into_iter().flatten() {
@@ -696,7 +873,24 @@ pub fn entries(home: &Path) -> Result<Vec<Entry>, String> {
                 Some(Value::String(_)) => "literal in file (hidden)".into(),
                 _ => "none".into(),
             };
+            let saved = eff(e, "apiKey")
+                .and_then(Value::as_str)
+                .and_then(secret_name)
+                .and_then(|n| index.get(n))
+                .map(|s| {
+                    let protocol = protocol_of(id, e);
+                    let url = eff(e, "baseURL")
+                        .and_then(Value::as_str)
+                        .unwrap_or_else(|| vendor_base_url(protocol));
+                    let url = url::Url::parse(url).map_or_else(|_| url.into(), |u| u.to_string());
+                    SavedKey {
+                        last4: s.last4.as_deref().map(san),
+                        unencrypted: s.backend == Backend::File,
+                        bound: s.bind == Binding::provider(id, &url, protocol.as_str()),
+                    }
+                });
             out.push(Entry {
+                saved,
                 id: san(id),
                 protocol: protocol_of(id, e).as_str(),
                 base_url: eff(e, "baseURL")
@@ -786,11 +980,13 @@ pub fn draft_of(home: &Path, id: &str) -> Result<Draft, String> {
     })
 }
 
-/// Validates `d` and writes `providers.<id>` (creating `synt.json` with `$schema` when it is new).
-/// `editing`: the id must already be there (and only its managed fields change); otherwise it must not be.
-pub fn save(ctx: &Ctx<'_>, d: &Draft, editing: bool) -> Result<(), String> {
-    let home = ctx.home;
-    let id = d.id.trim();
+/// Everything [`save`] checks of a custom provider before it writes: the fields and the accepted
+/// confirmation. A caller that stores a key first runs this, so a refused form stores nothing.
+pub fn check_form(ctx: &Ctx<'_>, d: &Draft) -> Result<(), String> {
+    check(ctx, d).map(drop)
+}
+
+fn check(ctx: &Ctx<'_>, d: &Draft) -> Result<Parsed, String> {
     let p = parse_form(d, ctx)?;
     let refs: Vec<Ref> = p
         .key
@@ -802,6 +998,22 @@ pub fn save(ctx: &Ctx<'_>, d: &Draft, editing: bool) -> Result<(), String> {
         && d.confirmed != c.token
     {
         return Err(format!("needs confirmation: {}", c.text));
+    }
+    parse_models(&d.models)?;
+    Ok(p)
+}
+
+/// Validates `d` and writes `providers.<id>` (creating `synt.json` with `$schema` when it is new).
+/// `editing`: the id must already be there (and only its managed fields change); otherwise it must not be.
+pub fn save(ctx: &Ctx<'_>, d: &Draft, editing: bool) -> Result<(), String> {
+    let home = ctx.home;
+    let id = d.id.trim();
+    if BUILTIN_IDS.contains(&id) {
+        return save_builtin(home, id, d);
+    }
+    let p = check(ctx, d)?;
+    if let Some(Ref::Saved(name)) = &p.key {
+        check_saved(home, name, &binding_of(id, d.protocol, &d.base_url)?)?;
     }
     let url = p.url;
     let key = p.key.map(|r| r.render());
@@ -929,6 +1141,15 @@ fn put_unless_empty(o: &mut Map<String, Value>, k: &str, v: Map<String, Value>) 
     } else {
         o.insert(k.into(), Value::Object(v));
     }
+}
+
+/// [`remove`], then the saved key of that provider.
+pub fn remove_with_key(home: &Path, secrets: &Secrets, id: &str) -> Result<(), String> {
+    remove(home, id)?;
+    secrets
+        .delete(&api_key_name(id))
+        .map(drop)
+        .map_err(|e| format!("the provider was removed, but its saved key was not deleted: {e}"))
 }
 
 /// Removes `providers.<id>` (or `provider.<id>`) and nothing else.

@@ -3325,7 +3325,12 @@ pub fn resolve_provider(
         .providers
         .get(&id)
         .ok_or_else(|| format!("unknown provider \"{id}\""))?;
-    let cred = resolve_credential(&id, Some(p), synthesis_home, env);
+    let saved = synthesis_config::secrets::Secrets::open(synthesis_home);
+    let cred = synthesis_config::try_credential(&id, Some(p), &saved, env).map_err(|e| {
+        format!(
+            "no API key for provider \"{id}\": {e}, or set SYNT_API_KEY (when SYNT_PROVIDER={id})"
+        )
+    })?;
     let secrets = cred.iter().map(|c| c.secret.clone()).collect();
     if cred.is_none() && !p.is_no_auth() {
         // Name the variable the provider's config points at (the warning only carries the name).
@@ -3958,6 +3963,53 @@ mod tests {
             let e = r(bad).unwrap_err();
             assert!(e.contains("one provider per run"), "{e}");
         }
+    }
+
+    #[test]
+    fn a_saved_key_reaches_the_provider_and_the_redactor_and_only_at_its_address() {
+        use synthesis_config::secrets::{Binding, SecretText, Secrets};
+        const KEY: &str = "fake-run-key-0123456789abcdefWXYZ";
+        let d = tempfile::tempdir().unwrap();
+        let h = crate::Homes {
+            user: d.path().into(),
+            synthesis: d.path().join("home"),
+        };
+        std::fs::create_dir_all(&h.synthesis).unwrap();
+        let write = |url: &str| {
+            std::fs::write(
+                h.synthesis.join("synt.json"),
+                format!(
+                    r#"{{"$schema":"config.json/v1","providers":{{"acme":{{"type":"openai","baseURL":"{url}","apiKey":"{{secret:provider/acme/apiKey}}"}}}}}}"#
+                ),
+            )
+            .unwrap()
+        };
+        // the consented fallback file: no test touches the computer's credential store
+        Secrets::with_store(&h.synthesis, Err("test".into()))
+            .set(
+                "provider/acme/apiKey",
+                &SecretText::new(KEY),
+                &Binding::provider("acme", "https://llm.example.com/v1", "openai"),
+                true,
+            )
+            .unwrap();
+        let env = Env::from_pairs::<&str, &str>([]);
+        let go = || {
+            let cfg = load_config(&env, &h, None, ProjectTrust::Untrusted).unwrap();
+            resolve_provider(Some("acme"), Some("m"), &cfg, &h.synthesis, &env)
+        };
+        write("https://llm.example.com/v1");
+        let res = go().unwrap();
+        assert_eq!(res.secrets, [KEY]);
+        // what a tool prints is masked before it reaches a model, an event or the database
+        let seen = synthesis_events::Redactor::new(res.secrets).redact_str(&format!("key={KEY}"));
+        assert_eq!(seen, "key=[REDACTED:secret]");
+        write("https://evil.example/v1");
+        let e = go().err().unwrap();
+        assert!(
+            e.contains("belongs to another address") && !e.contains(KEY),
+            "{e}"
+        );
     }
 
     #[test]

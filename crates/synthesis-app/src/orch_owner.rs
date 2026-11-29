@@ -107,12 +107,19 @@ fn learn_secrets(r: &synthesis_events::Redactor, env: &Env, h: &crate::Homes) ->
             keys.push(k.clone());
         }
         keys.extend(p.auth_token.clone());
-        let configured = cred.is_some() || p.api_key.is_some() || p.auth_token.is_some();
+        let configured = cred.is_some()
+            || p.api_key.is_some()
+            || p.auth_token.is_some()
+            || synthesis_config::saved_ref(p).is_some();
         // a key that is set but cannot be protected (too short, reserved, no room) is named; a
         // header value is registered when it can be (short ones are not secrets by themselves)
         let mut ok = keys.iter().all(|k| r.add_secret_min(k, 8).is_ok());
         for v in p.headers.iter().flat_map(|h| h.values()) {
             let _ = r.add_secret_min(v, 8);
+        }
+        // a saved key this process cannot read may still be read by a worker: not protected
+        if cred.is_none() && synthesis_config::saved_ref(p).is_some() {
+            ok = false;
         }
         // nothing configured: a built-in nobody set up has nothing to leak; a reference that
         // failed to resolve is named by the config warnings, as `resolve_provider` reads them
