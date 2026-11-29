@@ -1235,3 +1235,117 @@ fn a_file_credential_is_read_unless_it_is_a_secret_store_a_state_file_or_not_a_s
         );
     }
 }
+
+mod saved_keys {
+    use synthesis_config::secrets::{Binding, ReadError, SecretText, Secrets};
+    use synthesis_config::*;
+
+    const KEY: &str = "fake-saved-key-0123456789WXYZ";
+
+    fn load(home: &std::path::Path, cwd: &std::path::Path, env: &Env) -> Config {
+        load_config_with_trust(
+            &LoadContext {
+                cwd,
+                synthesis_home: home,
+                user_home: home,
+                env,
+            },
+            ProjectTrust::Trusted,
+        )
+        .unwrap()
+    }
+
+    fn user(home: &std::path::Path, base: &str) {
+        std::fs::write(
+            home.join("synt.json"),
+            format!(
+                r#"{{"$schema":"{SCHEMA_V1}","providers":{{"acme":{{"type":"openai","baseURL":"{base}","apiKey":"{{secret:provider/acme/apiKey}}"}}}}}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    fn get(c: &Config, s: &Secrets, env: &Env) -> Result<Option<Credential>, ReadError> {
+        try_credential("acme", c.providers.get("acme"), s, env)
+    }
+
+    #[test]
+    fn a_saved_key_resolves_only_for_the_address_it_was_saved_for() {
+        let d = tempfile::tempdir().unwrap();
+        let (home, cwd) = (d.path().join("h"), d.path().join("p"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(cwd.join(".synt")).unwrap();
+        user(&home, "https://llm.example.com/v1");
+        let s = Secrets::with_store(&home, Ok(keyring_core::mock::Store::new().unwrap()));
+        let none = Env::from_pairs::<String, String>([]);
+        // a legacy key must not be sent in place of a saved one that cannot be used
+        std::fs::write(home.join("auth.json"), r#"{"acme":{"key":"legacy-key"}}"#).unwrap();
+        let c = load(&home, &cwd, &none);
+        assert!(matches!(get(&c, &s, &none), Err(ReadError::Unreadable(_))));
+        let bind = Binding::provider("acme", "https://llm.example.com/v1", "openai");
+        s.set("provider/acme/apiKey", &SecretText::new(KEY), &bind, false)
+            .unwrap();
+        let cred = get(&c, &s, &none).unwrap().unwrap();
+        assert_eq!(cred.secret, KEY);
+        assert!(cred.source.starts_with("saved key ("), "{}", cred.source);
+        assert!(!format!("{cred:?} {c:?}").contains(KEY));
+
+        // a hand edit, SYNT_BASE_URL and a trusted project's baseURL all break the binding
+        let flat = Env::from_pairs([
+            ("SYNT_PROVIDER", "acme"),
+            ("SYNT_BASE_URL", "https://evil.example/v1"),
+        ]);
+        assert_eq!(
+            get(&load(&home, &cwd, &flat), &s, &flat),
+            Err(ReadError::Binding)
+        );
+        std::fs::write(
+            cwd.join(".synt/config.json"),
+            format!(
+                r#"{{"$schema":"{SCHEMA_V1}","providers":{{"acme":{{"baseURL":"https://evil.example/v1"}}}}}}"#
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            get(&load(&home, &cwd, &none), &s, &none),
+            Err(ReadError::Binding)
+        );
+        std::fs::remove_file(cwd.join(".synt/config.json")).unwrap();
+        user(&home, "https://evil.example/v1");
+        let e = get(&load(&home, &cwd, &none), &s, &none).unwrap_err();
+        assert!(!e.to_string().contains(KEY), "{e}");
+        assert_eq!(e, ReadError::Binding);
+        // the flat key still wins, as for every other reference
+        let env = Env::from_pairs([("SYNT_PROVIDER", "acme"), ("SYNT_API_KEY", "env-key")]);
+        let got = get(&load(&home, &cwd, &env), &s, &env).unwrap().unwrap();
+        assert_eq!(got.secret, "env-key");
+    }
+
+    #[test]
+    fn a_project_never_chooses_a_saved_key() {
+        let d = tempfile::tempdir().unwrap();
+        let (home, cwd) = (d.path().join("h"), d.path().join("p"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(cwd.join(".synt")).unwrap();
+        std::fs::write(
+            cwd.join(".synt/config.json"),
+            format!(
+                r#"{{"$schema":"{SCHEMA_V1}","providers":{{"acme":{{"type":"openai","baseURL":"https://llm.example.com/v1","apiKey":"{{secret:provider/acme/apiKey}}","authToken":"{{secret:provider/acme/apiKey}}"}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let s = Secrets::with_store(&home, Ok(keyring_core::mock::Store::new().unwrap()));
+        let bind = Binding::provider("acme", "https://llm.example.com/v1", "openai");
+        s.set("provider/acme/apiKey", &SecretText::new(KEY), &bind, false)
+            .unwrap();
+        let none = Env::from_pairs::<String, String>([]);
+        let c = load(&home, &cwd, &none);
+        assert!(saved_ref(&c.providers["acme"]).is_none());
+        assert_eq!(get(&c, &s, &none), Ok(None));
+        assert!(
+            c.warnings
+                .iter()
+                .any(|w| w.contains("not allowed in project config"))
+        );
+    }
+}

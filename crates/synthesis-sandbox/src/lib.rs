@@ -596,6 +596,11 @@ fn canon_lossy(p: &Path) -> PathBuf {
 pub fn synthesis_state_paths(synthesis_home: &Path) -> Vec<PathBuf> {
     [
         "auth.json",
+        // saved API keys: the unencrypted fallback files, their index, and the key files the
+        // settings form points `{file:}` references at
+        "secrets",
+        "secrets.json",
+        "keys",
         "settings.json",
         "chain.key",
         "synt.db",
@@ -863,6 +868,9 @@ mod tests {
         assert!(synthesis_state_paths(&home).contains(&home.join("browser-profiles")));
         assert!(synthesis_state_paths(&home).contains(&home.join("chain.key")));
         assert!(synthesis_state_paths(&home).contains(&home.join("backups")));
+        for k in ["secrets", "secrets.json", "keys"] {
+            assert!(synthesis_state_paths(&home).contains(&home.join(k)), "{k}");
+        }
     }
 
     #[test]

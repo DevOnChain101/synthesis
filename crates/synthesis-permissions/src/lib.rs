@@ -1560,6 +1560,9 @@ impl Permissions {
 
     /// A user-level Bash rule that names the hit and covers the command.
     fn user_lifts_hit(&self, cmd: &str, h: &irreversible::Hit) -> bool {
+        if h.key == irreversible::CREDENTIAL_STORE {
+            return false;
+        }
         self.user_named(Some(h.key)).iter().any(|r| {
             bash::bash_all_match_or(std::slice::from_ref(r), cmd, |seg| {
                 bash::is_read_only_simple(seg) || seg.first().is_some_and(|w| w == "cd")
@@ -1575,10 +1578,14 @@ impl Permissions {
             .filter(|h| !self.user_lifts_hit(cmd, h))
             .collect();
         let h = open.iter().find(|h| h.force).or(open.first())?;
-        let why = format!(
-            "irreversible external action: {} (always-allow rules for it go in USER settings, not the project's)",
-            h.reason
-        );
+        let why = if h.key == irreversible::CREDENTIAL_STORE {
+            format!("{}: always asked, no rule allows it", h.reason)
+        } else {
+            format!(
+                "irreversible external action: {} (always-allow rules for it go in USER settings, not the project's)",
+                h.reason
+            )
+        };
         if h.force || matches!(mode, Mode::DontAsk | Mode::Plan) {
             return Some(Verdict::new(Decision::Deny, why));
         }

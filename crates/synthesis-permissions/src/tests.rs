@@ -5174,3 +5174,32 @@ fn deny_and_ask_rules_on_browser_click_bind_browser_mouse_but_allow_does_not() {
             .is_empty()
     );
 }
+
+#[test]
+fn reading_the_credential_store_always_asks_whatever_the_mode_or_rules() {
+    let f = fx();
+    let allow = rules(
+        &["Bash", "Bash(security:*)", "Bash(secret-tool lookup:*)"],
+        &[],
+        &[],
+    );
+    for c in [
+        "security find-generic-password -s Synthesis -w",
+        "/usr/bin/security -q find-internet-password -a x",
+        "security dump-keychain -d",
+        "ls && sudo secret-tool lookup service Synthesis",
+        "secret-tool search --all service Synthesis",
+        "bash -c 'keyring get Synthesis me'",
+        "cmdkey.exe /list",
+        "powershell -Command Get-StoredCredential",
+    ] {
+        for mode in [Mode::Default, Mode::BypassPermissions, Mode::Auto] {
+            assert_eq!(bx(&f.with(allow.clone(), mode), c), Q, "{mode:?} {c}");
+        }
+        assert_eq!(bx(&f.with(allow.clone(), Mode::DontAsk), c), D, "{c}");
+    }
+    let p = f.with(allow, Mode::BypassPermissions);
+    for c in ["security help", "keyring --help", "echo secret-tool lookup"] {
+        assert_eq!(bx(&p, c), A, "{c}");
+    }
+}
