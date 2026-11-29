@@ -112,11 +112,50 @@ async fn dead_port(taken: u16) -> u16 {
     panic!("no refused loopback port found");
 }
 
+/// Where [`mask_page`] puts its three fields, in CSS pixels: `(x, y, width, height)`.
+const MASK_FIELDS: [(u32, u32, u32, u32); 3] =
+    [(20, 20, 240, 40), (20, 80, 240, 40), (20, 140, 240, 40)];
+
 /// A shown-password style text field, a textarea and a password input.
 fn mask_page(otp: &str, note: &str, pw: &str) -> String {
+    let [(x, a, w, h), (_, b, ..), (_, c, ..)] = MASK_FIELDS;
     format!(
-        "<title>Mask</title><input id=otp aria-label=Code value='{otp}'><br><textarea name=pwd aria-label=Note>{note}</textarea><br><input type=password aria-label=Pw value='{pw}'>"
+        "<title>Mask</title><style>input,textarea{{position:absolute;left:{x}px;width:{w}px;height:{h}px;box-sizing:border-box;margin:0;font:24px monospace;resize:none;overflow:hidden}}#otp{{top:{a}px}}textarea{{top:{b}px}}input[type=password]{{top:{c}px}}</style><input id=otp aria-label=Code value='{otp}'><textarea name=pwd aria-label=Note>{note}</textarea><input type=password aria-label=Pw value='{pw}'>"
     )
+}
+
+/// For each field of [`mask_page`]: how many pixels of two captures clearly differ. Faint differences
+/// (the renderer does not always anti-alias the same text the same way) are not counted.
+fn field_diffs(a: &[u8], b: &[u8]) -> [usize; 3] {
+    let decode = |png| image::load_from_memory(png).unwrap().to_rgb8();
+    let (a, b) = (decode(a), decode(b));
+    assert_eq!(a.dimensions(), b.dimensions());
+    let scale = a.width() / BrowserOptions::new(std::path::Path::new(".")).viewport.0;
+    MASK_FIELDS.map(|(x, y, w, h)| {
+        (y * scale..(y + h) * scale)
+            .flat_map(|y| (x * scale..(x + w) * scale).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let (p, q) = (a.get_pixel(x, y).0, b.get_pixel(x, y).0);
+                (0..3).any(|i| p[i].abs_diff(q[i]) > 64)
+            })
+            .count()
+    })
+}
+
+/// Every field of `shot` shows what `expected` shows there, not what `other` shows: it is at least
+/// four times closer to `expected` than the two references are to each other.
+fn assert_fields_show(shot: &[u8], expected: &[u8], other: &[u8], what: &str) {
+    let (off, apart) = (field_diffs(shot, expected), field_diffs(other, expected));
+    for i in 0..MASK_FIELDS.len() {
+        assert!(
+            apart[i] >= 20,
+            "field {i}: the references cannot tell the values apart ({apart:?})"
+        );
+        assert!(
+            off[i] * 4 < apart[i],
+            "field {i}: {what} (differing pixels {off:?}, between the references {apart:?})"
+        );
+    }
 }
 
 async fn serve() -> String {
@@ -2240,25 +2279,13 @@ async fn allowed_screenshot_masks_fields_and_restores_them_even_when_cancelled()
     let starred = rt.screenshot(false).await.unwrap().png;
     go("mask").await;
     let plain = rt.screenshot(false).await.unwrap().png;
-    assert!(
-        plain != starred,
-        "the reference cannot tell the values apart"
-    );
-    go("starred").await;
-    assert!(
-        rt.screenshot(false).await.unwrap().png == starred,
-        "the renderer is not repeatable, so the comparison below would mean nothing"
-    );
-    go("mask").await;
-    // masked in pixels: the capture looks exactly like the page that really holds `***` (all three fields),
-    // and not like the unmasked page
+    // masked in pixels: every field of the capture looks like on the page that really holds `***`, and
+    // not like the unmasked one. Compared as decoded pixels inside the fields, because the renderer does
+    // not repeat a page byte for byte (seen on macOS).
     let masked = rt.screenshot_allowed(false).await.unwrap().png;
-    assert!(masked != plain, "nothing was masked in the capture");
-    assert!(masked == starred, "the capture is not the all-`***` page");
-    assert!(
-        rt.screenshot(false).await.unwrap().png == plain,
-        "the page does not look as before after the capture"
-    );
+    assert_fields_show(&masked, &starred, &plain, "not masked in the capture");
+    let after = rt.screenshot(false).await.unwrap().png;
+    assert_fields_show(&after, &plain, &starred, "not restored after the capture");
     let restored = || async {
         let tree = rt.snapshot(50).await.unwrap().tree.expose().to_owned();
         assert!(

@@ -1198,7 +1198,7 @@ impl TuiView {
                 .child(div().p(px(14.)).child(note(why.clone()))),
             Ok(b) => {
                 let n = b.lines.len();
-                let w = format!("{}", n).len().max(3) as f32 * 7.5 + 12.;
+                let w = super::filesel::gutter_w(n);
                 let md = is_markdown(&p.path);
                 let toggle = div()
                     .id("md-toggle")
@@ -1265,12 +1265,17 @@ impl TuiView {
                             )
                             .children(b.lines.iter().enumerate().map(|(i, l)| {
                                 let shown = super::filesel::display(l);
+                                // the selection is a background of the text itself: it follows the shaped glyphs
                                 let mark =
                                     self.ts.sel.and_then(|s| s.span(i, l.chars().count())).map(
                                         |(a, z)| {
                                             (
-                                                super::filesel::cell_of(l, a),
-                                                super::filesel::width(l, a, z),
+                                                super::filesel::display_byte(l, a)
+                                                    ..super::filesel::display_byte(l, z),
+                                                gpui::HighlightStyle {
+                                                    background_color: Some(hsla(t::SELECT_BG)),
+                                                    ..Default::default()
+                                                },
                                             )
                                         },
                                     );
@@ -1283,14 +1288,14 @@ impl TuiView {
                                     .on_mouse_down(
                                         gpui::MouseButton::Left,
                                         cx.listener(
-                                            move |this, e: &gpui::MouseDownEvent, _, cx| {
-                                                this.file_press(i, e, cx)
+                                            move |this, e: &gpui::MouseDownEvent, window, cx| {
+                                                this.file_press(i, e, window, cx)
                                             },
                                         ),
                                     )
                                     .on_mouse_move(cx.listener(
-                                        move |this, e: &gpui::MouseMoveEvent, _, cx| {
-                                            this.file_drag(i, e, cx)
+                                        move |this, e: &gpui::MouseMoveEvent, window, cx| {
+                                            this.file_drag(i, e, window, cx)
                                         },
                                     ))
                                     .on_mouse_up(
@@ -1300,8 +1305,8 @@ impl TuiView {
                                     .on_mouse_down(
                                         gpui::MouseButton::Right,
                                         cx.listener(
-                                            move |this, e: &gpui::MouseDownEvent, _, cx| {
-                                                this.file_menu_at(i, e, cx)
+                                            move |this, e: &gpui::MouseDownEvent, window, cx| {
+                                                this.file_menu_at(i, e, window, cx)
                                             },
                                         ),
                                     )
@@ -1336,22 +1341,17 @@ impl TuiView {
                                             .flex_1()
                                             .overflow_hidden()
                                             .text_color(text())
-                                            .when_some(mark, |d, (at, n)| {
-                                                d.child(
-                                                    div()
-                                                        .absolute()
-                                                        .top_0()
-                                                        .bottom_0()
-                                                        .left(px(
-                                                            at as f32 * super::filesel::ADVANCE
-                                                        ))
-                                                        .w(px(n as f32 * super::filesel::ADVANCE))
-                                                        .bg(hsla(t::SELECT_BG)),
+                                            .child({
+                                                let shown =
+                                                    if shown.is_empty() { " " } else { &shown };
+                                                crate::widgets::syntax::code(
+                                                    shown,
+                                                    gpui::combine_highlights(
+                                                        crate::widgets::syntax::highlights(shown),
+                                                        mark,
+                                                    ),
                                                 )
-                                            })
-                                            .child(crate::widgets::syntax::styled(
-                                                if shown.is_empty() { " " } else { &shown },
-                                            )),
+                                            }),
                                     )
                             }))
                     })

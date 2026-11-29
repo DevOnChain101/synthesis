@@ -2553,6 +2553,21 @@ impl CodeBlock {
                     .child(lang)
             });
 
+        // (synthesis patch) ranges of the code set in another family, by the application's hook
+        let families: Vec<_> = super::CODE_FONT_RANGES
+            .get()
+            .map(|ranges| ranges(&self.code()))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(range, family)| {
+                let highlight = InlineHighlight {
+                    font_family: Some(family),
+                    ..Default::default()
+                };
+                (range, highlight)
+            })
+            .collect();
+
         let block = div()
             .w_full()
             .min_w_0()
@@ -2576,14 +2591,16 @@ impl CodeBlock {
                     self.state.clone(),
                     vec![],
                     fade_highlights(
-                        node_cx
-                            .code_block_highlighter
-                            .as_ref()
-                            .map(|highlighter| self.highlighted_styles(highlighter))
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|(range, style)| (range, InlineHighlight::from(style)))
-                            .collect(),
+                        combine_highlights(
+                            node_cx
+                                .code_block_highlighter
+                                .as_ref()
+                                .map(|highlighter| self.highlighted_styles(highlighter))
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|(range, style)| (range, InlineHighlight::from(style))),
+                            families, // (synthesis patch)
+                        ),
                         node_cx.stream_fades(leaf_key),
                     ),
                     node_cx.link_click_handler.clone(),
@@ -2728,7 +2745,7 @@ impl PartialEq for NodeContext {
 fn mark_highlight(mark: &TextMark, node_cx: &NodeContext, cx: &App) -> InlineHighlight {
     let mut highlight = HighlightStyle::default();
     if mark.bold {
-        highlight.font_weight = Some(FontWeight::BOLD);
+        highlight.font_weight = node_cx.style.strong_weight().or(Some(FontWeight::BOLD)); // synthesis patch
         highlight.color = node_cx.style.strong(); // synthesis patch
     }
     if mark.italic {

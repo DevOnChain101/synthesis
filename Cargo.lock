@@ -7520,6 +7520,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-util",
+ "ttf-parser",
  "uuid",
 ]
 
