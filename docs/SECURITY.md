@@ -71,7 +71,7 @@ What protects the store itself against a command the agent runs, per platform:
 - macOS: the Seatbelt profile allows no `mach-lookup` of the security server and denies `~/Library/Keychains` (read from the
   profile; no probe against a real keychain was run). Keychain access control also binds an item to the program that created it.
 - **Linux is weaker.** The Secret Service gives any program of the user that reaches the session bus every unlocked item, with no
-  per-program control. Sandboxed commands get no `DBUS_SESSION_BUS_ADDRESS` / `XDG_RUNTIME_DIR`, and bubblewrap mounts a fresh
+  per-program control. Sandboxed commands and confined MCP servers get no `DBUS_SESSION_BUS_ADDRESS` / `XDG_RUNTIME_DIR`, and bubblewrap mounts a fresh
   `/run` and `/tmp`, which hides the usual bus socket. A command can still reach it when the bus listens on an abstract socket and
   the network is allowed, and under the Landlock fallback, which does not restrict unix sockets: it only has to guess
   `/run/user/<uid>/bus`.

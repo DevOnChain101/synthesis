@@ -5265,6 +5265,8 @@ fn the_agent_never_starts_synt_engine_whatever_the_rules_or_mode() {
             "synt auth status",
             "ls engine",
             "grep -r engine src",
+            "bash -c 'grep -n synt src/engine.rs'",
+            "bash -lc 'ls crates/synthesis-app engine'",
         ] {
             assert_ne!(bx(&p, c), D, "{mode:?}: {c}");
         }

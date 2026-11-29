@@ -2035,7 +2035,7 @@ impl Permissions {
         // what a shell reading the text would be given (`echo synt engine | sh`, `cmd /c ...`)
         let flat = cmd.replace(['\'', '"', '\\', '`', '^'], "");
         static AS_TEXT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"(?i)\bsynt(?:\.exe|\.cmd|\.ps1|\.bat)?\b[^;|&\n]*\bengine\b")
+            regex::Regex::new(r"(?i)\bsynt(?:\.exe|\.cmd|\.ps1|\.bat)?(?:\s+[^;|&\n]*?)?\s+engine(?:\s|$|[;|&)<>])")
                 .expect("static regex")
         });
         let text_names_it = AS_TEXT.is_match(&flat);

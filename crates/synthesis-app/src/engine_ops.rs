@@ -1181,12 +1181,11 @@ mod tests {
             r#"{"providers":{"anthropic":{"baseURL":"https://gw.example/"}}}"#,
         )
         .unwrap();
-        set(n, &b, true).unwrap();
-        assert!(
-            provider_save(&ctx, builtin, true, &[])
-                .unwrap_err()
-                .contains("official address")
-        );
+        // refused before anything is stored, and by the save itself
+        assert!(set(n, &b, true).unwrap_err().contains("official address"));
+        assert!(!s.entries().unwrap().contains_key(n));
+        assert!(provider_save(&ctx, builtin, true, &[]).is_err());
+        std::fs::remove_file(home.join("synt.json")).unwrap();
         set(name, &bind, true).unwrap();
         std::fs::write(home.join("synt.json"), r#"{"providers":{"acme":{}}}"#).unwrap();
         provider_remove(&ctx, &s, "acme", &[]).unwrap();
