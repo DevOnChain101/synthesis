@@ -43,7 +43,7 @@ impl Watch {
             secrets,
             seen: Mutex::default(),
         };
-        let mut found = watch.look();
+        let mut found = watch.look(None);
         let known = watch.secrets.entries().unwrap_or_default();
         for p in user.providers.values() {
             if let Some((_, name)) = saved_ref(p)
@@ -55,8 +55,9 @@ impl Watch {
         (watch, found)
     }
 
-    /// The keys saved since the last look. Cheap when nothing changed (one `stat`).
-    fn look(&self) -> Found {
+    /// The keys saved since the last look. Cheap when nothing changed (one `stat`). `r` learns
+    /// them before the lock is released: a parallel caller that finds nothing new may mask at once.
+    fn look(&self, r: Option<&Redactor>) -> Found {
         let mut found = Found::default();
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         let stamp = self.secrets.changed_stamp();
@@ -77,6 +78,11 @@ impl Watch {
             }
             match self.secrets.reveal(&name) {
                 Ok(v) if v.expose().len() >= MIN => {
+                    if r.is_some_and(|r| r.add_secret_min(v.expose(), MIN).is_err()) {
+                        found
+                            .unmasked
+                            .push(format!("{}: could not be registered", san(&name)));
+                    }
                     found.values.push(v.expose().to_string());
                     seen.read.insert(name, entry);
                 }
@@ -91,13 +97,7 @@ impl Watch {
 
     /// Registers what was saved since the last look.
     pub fn learn(&self, r: &Redactor) {
-        let found = self.look();
-        for v in &found.values {
-            if r.add_secret_min(v, MIN).is_err() {
-                warn(&["a saved key could not be registered".into()]);
-            }
-        }
-        warn(&found.unmasked);
+        warn(&self.look(Some(r)).unmasked);
     }
 }
 

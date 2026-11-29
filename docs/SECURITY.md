@@ -55,8 +55,13 @@ requests never follow redirects and a loopback address never goes through a prox
 to mask keys, and to show one to the person who presses the eye) and writes it from Settings. `synt` reads it. No protocol method
 returns a value. `secret.set` / `secret.delete` exist on the stdio link to an engine (WSL) and on no other endpoint; the
 permission engine denies an agent command that starts `synt engine` in every mode, bypass included. That check reads the command
-text (through `sh -c`, `eval`, substitutions, paths and backslash, backtick and caret spellings); an alias, a renamed copy or a
-script file gets past it, and then only the sandbox, which hides the saved-key files, stands.
+text (through `sh -c`, `eval`, substitutions, paths and backslash, backtick and caret spellings). **It is not a boundary.** It
+does not see: an alias, a renamed copy or a script file; inline code of an interpreter (`python -c`, `node -e`); glob or brace
+spellings (`syn? engine`, `synt eng{ine,}`); a variable argument after an option value (`synt --sandbox off $X`). Nor does it
+cover the proxy and CA route: provider calls honour `HTTPS_PROXY` / `ALL_PROXY` and `SSL_CERT_FILE` / `SSL_CERT_DIR`, so an
+unconfined command can run `synt` (for example `synt models --refresh`) with a proxy and a CA of its own and read a saved key
+from the request (loopback base URLs skip the proxy). Against all of these only the sandbox, which hides the saved-key files,
+stands; without it (`--sandbox off`, unsandboxed `!`, hooks, MCP servers) nothing here does.
 
 **Masking.** Every saved key (index entries and the user config's references) is registered with the session redactor at session
 start and again when a key is saved while the session runs, so a command that prints any of them returns `[REDACTED:secret]` to

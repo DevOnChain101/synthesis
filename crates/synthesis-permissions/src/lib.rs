@@ -2027,8 +2027,12 @@ impl Permissions {
 
     /// `synt engine` in any spelling the text shows. The engine's owner channel saves and deletes
     /// API keys and trusts whoever drives it, so the agent never starts one.
-    /// shortcut: judged on the command text; an alias, a copy under another name or a script file
-    /// is not seen (the sandbox, which hides the saved-key files, is the boundary).
+    /// shortcut: judged on the command text, so this rule is NOT a boundary. Not seen: an alias, a
+    /// copy under another name, a script file, inline code of an interpreter (`python -c`,
+    /// `node -e`), glob or brace spellings (`syn? engine`, `synt eng{ine,}`), a variable argument
+    /// after an option value (`synt --sandbox off $X`), and an unconfined `synt` run through a
+    /// proxy and CA of the command's choosing. The sandbox, which hides the saved-key files, is the
+    /// boundary.
     fn starts_engine(&self, cmd: &str) -> bool {
         // PowerShell's backtick and cmd's caret escape the next character
         let unescaped = cmd.replace(['`', '^'], "");
