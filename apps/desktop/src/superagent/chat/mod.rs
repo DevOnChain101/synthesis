@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use futures::StreamExt as _;
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, prelude::*, px,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Subscription,
+    Window, div, prelude::*, px,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use synthesis_app::conductor::{Payload, PersonClick};
@@ -33,11 +33,13 @@ use synthesis_config::Env;
 use synthesis_harness::sanitize_for_display;
 use synthesis_view::conductor::CardButton;
 use synthesis_view::convo::{Convo, Item};
+use synthesis_view::status::StatusModel;
 
 use self::cards::Acts;
 use self::glue::{Live, NoPort, WindowPort};
 use self::model::{Gate, Shown};
 use super::chathost;
+use super::composer::{self, Place};
 use super::kit::{self, ButtonKind, text};
 use super::model_picker::{self, Event as PickerEvent, ModelChoice, ModelPicker};
 use super::tokens::{self as t, hsla};
@@ -124,6 +126,10 @@ pub struct ConductorChat {
     effort: Option<String>,
     picker: Option<(Entity<ModelPicker>, Subscription)>,
     chip_focus: FocusHandle,
+    attach_focus: [FocusHandle; 2],
+    place: Entity<Place>,
+    /// The engine's own context numbers (the ring); nothing until it reports.
+    status: StatusModel,
     /// A read of the models is running.
     reading: bool,
 }
@@ -198,6 +204,13 @@ impl ConductorChat {
             effort: None,
             picker: None,
             chip_focus: cx.focus_handle().tab_stop(true),
+            attach_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            place: {
+                let place = cx.new(|_| Place::default());
+                cx.observe(&place, |_, _, cx| cx.notify()).detach();
+                place
+            },
+            status: StatusModel::default(),
             reading: false,
         }
     }
@@ -280,6 +293,7 @@ impl ConductorChat {
                     ModelChoice {
                         value: selected.clone(),
                         tiers,
+                        window: None,
                     },
                 ),
             }
@@ -321,6 +335,69 @@ impl ConductorChat {
 
     fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.picker = None;
+        window.focus(&self.composer.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// `(used, window)` of the context ring: the engine's numbers once it reports them; before that nothing is
+    /// used, in the window of the engine or of the model a start would use. A window of 0 is unknown.
+    fn context_numbers(&self, data: &model_picker::Data) -> (u64, u64) {
+        let (used, window) = self.status.context.numbers();
+        if window > 0 {
+            return (used, window);
+        }
+        let engine = self.live.as_ref().and_then(Live::engine);
+        let known = engine.and_then(|e| e.context_window).or_else(|| {
+            let c = data.choices.iter().find(|c| c.value == data.selected)?;
+            c.window
+        });
+        (used, known.unwrap_or(0))
+    }
+
+    // ------------------------------------------------------------------------------------------ attaching
+
+    /// The attach button: the native picker, then [`Self::attach_paths`].
+    fn attach(&mut self, folders: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let mixed = cx.can_select_mixed_files_and_dirs();
+        let rx = cx.prompt_for_paths(composer::prompt_options(mixed, folders));
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                this.update_in(cx, |c, window, cx| c.attach_paths(&paths, window, cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Files and folders become `@` mentions in the box (this chat sends text only: no images). The rules are the
+    /// engine's once it runs, else those it would load for this folder; what they refuse is said under the box.
+    fn attach_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        let (mut mentions, mut refused) = (vec![], vec![]);
+        for p in paths {
+            let r = if composer::is_image(p) {
+                Err("this chat takes no images; attach them in a session".into())
+            } else if let Some(e) = self.live.as_ref().and_then(Live::engine) {
+                e.mention_path(p)
+            } else {
+                composer::mention_before_start(&self.env, &self.workspace, p)
+            };
+            match r {
+                Ok(m) => mentions.push(m),
+                Err(why) => refused.push(composer::refusal(p, &why)),
+            }
+        }
+        self.notice = (!refused.is_empty()).then(|| refused.join("; "));
+        if !mentions.is_empty() {
+            let (value, cursor) = {
+                let s = self.composer.read(cx);
+                (s.value().to_string(), s.cursor())
+            };
+            let (value, cursor) = composer::insert(&value, cursor, &mentions);
+            self.composer.update(cx, |s, cx| {
+                s.set_value(value, window, cx);
+                s.set_selected_range(cursor..cursor, cx);
+            });
+        }
         window.focus(&self.composer.focus_handle(cx), cx);
         cx.notify();
     }
@@ -439,7 +516,10 @@ impl ConductorChat {
 
     fn on_msg(&mut self, m: UiMsg, cx: &mut Context<Self>) {
         match m {
-            UiMsg::Event(e) => self.convo.apply(&e),
+            UiMsg::Event(e) => {
+                self.status.apply(&e, crate::live::now_ms());
+                self.convo.apply(&e)
+            }
             UiMsg::TaskDone(Err(e)) => self.notice = Some(sanitize_for_display(&e)),
             // queued: the modal, a card and a Needs-you row show it until the person answers (or the chat closes)
             UiMsg::Approval(a) => {
@@ -815,9 +895,27 @@ impl ConductorChat {
             )
         };
         let me = cx.entity().downgrade();
+        let data = self.picker_data();
+        let (used, window_tokens) = self.context_numbers(&data);
+        let action = div()
+            .flex()
+            .items_center()
+            .gap(px(t::S3))
+            .children(chathost::ctx::gauge(used, window_tokens).map(|g| chathost::ctx::ring(&g)))
+            .child(action)
+            .into_any_element();
+        let weak = cx.entity().downgrade();
+        let attach = composer::attach_buttons(
+            &self.attach_focus,
+            window,
+            cx,
+            Rc::new(move |folders, window, cx| {
+                weak.update(cx, |c, cx| c.attach(folders, window, cx)).ok();
+            }),
+        );
         let model_chip = model_picker::chip(
             "sa-chat-model",
-            self.picker_data().chip(),
+            data.chip(),
             &self.chip_focus,
             self.picker.as_ref().map(|p| p.0.clone()),
             window,
@@ -826,24 +924,16 @@ impl ConductorChat {
             },
         );
         // where this chat works; it is the window's folder and cannot be changed here
-        let path = sanitize_for_display(&self.workspace.display().to_string());
-        let folder = self.workspace.file_name().map_or_else(
-            || path.clone(),
-            |n| sanitize_for_display(&n.to_string_lossy()),
+        let folder = self.workspace.display().to_string();
+        let place = composer::place_row(
+            "This computer".into(),
+            &folder,
+            self.place.read(cx).branch(),
         );
-        let place = div()
-            .flex()
-            .gap(px(t::S2))
-            .child(kit::composer_chip("sa-chat-scope", "This computer"))
-            .child(
-                div()
-                    .id("sa-chat-folder-tip")
-                    .min_w(px(0.))
-                    .tooltip(move |_, cx| -> gpui::AnyView {
-                        cx.new(|_| crate::ui::Tip(path.clone())).into()
-                    })
-                    .child(kit::composer_chip("sa-chat-folder", folder).truncate()),
-            );
+        let mut left =
+            vec![chathost::pill("sa-chat-chip", "super-agent", "Super-Agent").into_any_element()];
+        left.extend(attach);
+        left.push(model_chip);
         div()
             .flex()
             .flex_col()
@@ -854,10 +944,7 @@ impl ConductorChat {
                     .appearance(false)
                     .bordered(false)
                     .into_any_element(),
-                vec![
-                    chathost::pill("sa-chat-chip", "Super-Agent").into_any_element(),
-                    model_chip,
-                ],
+                left,
                 action,
                 focused,
             ))
@@ -926,6 +1013,8 @@ impl Render for ConductorChat {
                 .entry(s.card.id.clone())
                 .or_insert_with(|| std::array::from_fn(|_| cx.focus_handle().tab_stop(true)));
         }
+        let folder = self.workspace.clone();
+        self.place.update(cx, |p, cx| p.follow(Some(folder), cx));
         if self.gate == Gate::Ready && self.models.is_none() {
             self.read_models(cx);
         }

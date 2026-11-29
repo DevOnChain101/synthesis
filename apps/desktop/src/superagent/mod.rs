@@ -5,6 +5,7 @@
 
 pub mod chat;
 pub mod chathost;
+pub mod composer;
 pub mod frames;
 pub mod goal;
 pub mod home;

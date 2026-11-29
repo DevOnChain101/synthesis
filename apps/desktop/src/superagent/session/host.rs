@@ -696,6 +696,59 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    fn attach_on_a_live_session_mentions_files_attaches_images_and_says_what_it_refuses(
+        cx: &mut TestAppContext,
+    ) {
+        let (f, cfg) = fx(1);
+        cx.executor().allow_parking();
+        let a = f.base.join("f0");
+        std::fs::write(a.join("a.rs"), "fn main() {}").unwrap();
+        std::fs::write(a.join(".env"), "K=v").unwrap();
+        std::fs::write(f.base.join("outside.txt"), "x").unwrap();
+        image::RgbaImage::new(2, 2).save(a.join("p.png")).unwrap();
+        let (h, v) = host(cx, Some(cfg));
+        assert!(open(&h, v, &a));
+        let id = a.to_string_lossy().into_owned();
+        let view = h.read_with(v, |h, _| h.view_of(&id)).unwrap();
+        h.update(v, |h, _| h.window_active = true);
+        let fr = frames(&[], Some(&a));
+        h.update(v, |h, cx| h.sync(&fr, true, cx));
+        let started = |v: &mut VisualTestContext| {
+            view.read_with(v, |t, _| t.embed_live().is_some_and(|l| l.engine.is_some()))
+        };
+        for _ in 0..2400 {
+            v.run_until_parked();
+            if started(v) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(started(v), "the engine came up");
+        let paths = [
+            a.join("a.rs"),
+            a.join(".env"),
+            f.base.join("outside.txt"),
+            a.join("p.png"),
+        ];
+        view.update_in(v, |t, w, cx| t.embed_attach(&paths, w, cx));
+        v.run_until_parked();
+        view.read_with(v, |t, cx| {
+            let prompt = t.embed_prompt().unwrap();
+            assert_eq!(prompt.read(cx).value().as_ref(), "@a.rs ");
+            let live = t.embed_live().unwrap();
+            assert_eq!(live.images.len(), 1);
+            let said = format!("{:?}", live.convo().items);
+            assert!(said.contains("attach .env: a secret file"), "{said}");
+            assert!(said.contains("attach outside.txt: outside"), "{said}");
+        });
+        assert!(v.debug_bounds("sa-chat-folder").is_some());
+        h.update(v, |h, cx| h.sync(&Frames::default(), true, cx));
+        drop(view);
+        v.run_until_parked();
+        wait_free(&f.home);
+    }
+
+    #[gpui::test]
     fn more_than_six_sessions_are_hosted(cx: &mut TestAppContext) {
         let (f, cfg) = fx(12);
         cx.executor().allow_parking();

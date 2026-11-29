@@ -8,7 +8,7 @@
 //! from that view's `Live` (the `Convo` of `synthesis-view`, already redacted for display) and is cleaned again
 //! with `sanitize_for_display` or the inert markdown of the conductor chat, so no text reaches the screen another way.
 
-mod ctx;
+pub(crate) mod ctx;
 pub mod model;
 #[cfg(feature = "shot")]
 pub mod shot;
@@ -29,6 +29,7 @@ use synthesis_view::convo::{ApprovalState, Item};
 use synthesis_view::toolview::{self, Card, Glyph, Tone};
 
 use super::chat::md;
+use super::composer::{self, Place};
 use super::kit::text;
 use super::model_picker::{self, Event as PickerEvent, ModelPicker};
 use super::tokens::{self as t, hsla};
@@ -51,6 +52,8 @@ pub struct ChatHost {
     body_scroll: ScrollHandle,
     focus: FocusHandle,
     chip_focus: FocusHandle,
+    attach_focus: [FocusHandle; 2],
+    place: Entity<Place>,
     /// The model chip's popover, while open.
     picker: Option<(Entity<ModelPicker>, Subscription)>,
     /// Tool cards the person toggled (by tool call id): a failed call starts open, the rest closed.
@@ -69,7 +72,9 @@ impl ChatHost {
                 s.set_placeholder("Message Synthesis", window, cx)
             });
         }
+        let place = cx.new(|_| Place::default());
         let subs = vec![
+            cx.observe(&place, |_, _, cx| cx.notify()),
             // the engine, a dialog or the gate changed: draw again; a line handed back unsent returns to the box
             cx.observe_in(&tui, window, |this, tui, window, cx| {
                 tui.update(cx, |t, cx| t.embed_restore_prompt(window, cx));
@@ -84,6 +89,8 @@ impl ChatHost {
             body_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             chip_focus: cx.focus_handle().tab_stop(true),
+            attach_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            place,
             picker: None,
             toggled: HashSet::new(),
             stick: true,
@@ -101,6 +108,22 @@ impl ChatHost {
     fn stop(&mut self, cx: &mut Context<Self>) {
         self.tui.read(cx).embed_interrupt();
         cx.notify();
+    }
+
+    /// The attach button: the native picker, then the session takes what was chosen under its own rules.
+    fn attach(&mut self, folders: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let mixed = cx.can_select_mixed_files_and_dirs();
+        let rx = cx.prompt_for_paths(composer::prompt_options(mixed, folders));
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                this.update_in(cx, |c, window, cx| {
+                    c.stick = true;
+                    c.tui.update(cx, |t, cx| t.embed_attach(&paths, window, cx));
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     fn toggle_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -438,6 +461,8 @@ impl ChatHost {
             let m = sanitize_for_display(&live.view.status.mode);
             format!("{} mode", if m.is_empty() { "default" } else { &m })
         };
+        let mode_icon = synthesis_permissions::Mode::parse(&live.view.status.mode)
+            .map_or("shield", |m| crate::theme::mode_look(m).1);
         let starting = live.starting;
         let prompt = self.tui.read(cx).embed_prompt();
         let focused = prompt
@@ -455,7 +480,16 @@ impl ChatHost {
         // the model chip opens the picker (`/model` and `/effort` in one place); the mode pill cycles like Shift+Tab
         // weak: a drawn frame must not keep a closed session (and its engine) alive
         let me = cx.entity().downgrade();
-        let left = vec![
+        let weak = cx.entity().downgrade();
+        let mut left = composer::attach_buttons(
+            &self.attach_focus,
+            window,
+            cx,
+            std::rc::Rc::new(move |folders, window, cx| {
+                weak.update(cx, |c, cx| c.attach(folders, window, cx)).ok();
+            }),
+        );
+        left.extend([
             model_picker::chip(
                 "sa-chat-model",
                 picker_data(live).chip(),
@@ -466,13 +500,13 @@ impl ChatHost {
                     me.update(cx, |t, cx| t.toggle_picker(window, cx)).ok();
                 },
             ),
-            pill("sa-chat-mode", &mode)
+            pill("sa-chat-mode", mode_icon, &mode)
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.tui.update(cx, |t, cx| t.embed_cycle_mode(cx))
                 }))
                 .into_any_element(),
-        ];
+        ]);
         let has_text = prompt
             .as_ref()
             .is_some_and(|p| !p.read(cx).value().trim().is_empty());
@@ -529,10 +563,13 @@ impl ChatHost {
                         )
                 }))
         });
+        let (scope, folder) = place_of(live);
+        let place = composer::place_row(scope, &folder, self.place.read(cx).branch());
         let card = div()
             .flex()
             .flex_col()
-            .gap(px(t::S1))
+            .gap(px(t::S2))
+            .child(place)
             .children(chips)
             .child(card)
             .into_any_element();
@@ -589,6 +626,22 @@ impl ChatHost {
     }
 }
 
+/// The scope and folder the chips name: this computer, or the WSL distro the engine runs in.
+fn place_of(live: &Live) -> (String, String) {
+    match live.engine.as_ref().filter(|e| e.is_remote()) {
+        Some(e) => {
+            let distro = e.remote_distro.as_deref().unwrap_or_default();
+            (
+                format!("WSL {}", sanitize_for_display(distro))
+                    .trim_end()
+                    .to_string(),
+                e.remote_cwd.clone().unwrap_or_default(),
+            )
+        }
+        None => ("This computer".into(), live.cwd.clone()),
+    }
+}
+
 /// What the model picker of a session shows: the engine's models (the `/model` list), the one in use with the
 /// effort levels the engine reports, and the level set in this session.
 fn picker_data(live: &Live) -> model_picker::Data {
@@ -606,13 +659,14 @@ fn picker_data(live: &Live) -> model_picker::Data {
         .map(|r| model_picker::ModelChoice {
             value: r.value.clone(),
             tiers: r.effort_tiers.clone(),
+            window: r.context_window,
         })
         .collect();
     for m in e.models.iter().map(|m| sanitize_for_display(m)) {
         if !choices.iter().any(|c| c.value == m) {
             choices.push(model_picker::ModelChoice {
                 value: m,
-                tiers: vec![],
+                ..Default::default()
             });
         }
     }
@@ -628,6 +682,7 @@ fn picker_data(live: &Live) -> model_picker::Data {
             model_picker::ModelChoice {
                 value: selected.clone(),
                 tiers,
+                window: None,
             },
         ),
     }
@@ -661,21 +716,25 @@ pub(crate) fn user_bubble(at: usize, line: &str) -> AnyElement {
         .into_any_element()
 }
 
-/// A quiet chip of the composer footer (the model and the mode, the orchestrator's target): the card's hairline,
-/// no fill; a faint ground on hover.
-pub(crate) fn pill(id: &'static str, label: &str) -> gpui::Stateful<gpui::Div> {
+/// A quiet chip of the composer footer (the model and the mode, the orchestrator's target): a leading icon, the
+/// card's hairline, no fill; a faint ground on hover.
+pub(crate) fn pill(id: &'static str, glyph: &str, label: &str) -> gpui::Stateful<gpui::Div> {
     text(t::T2, t::W_REGULAR, t::TEXT)
         .id(id)
         .debug_selector(move || id.to_string())
-        .px(px(t::S3))
-        .py(px(2.))
+        .flex()
+        .items_center()
+        .gap(px(t::S1))
+        .min_w(px(0.))
+        .h(px(24.))
+        .px(px(t::S2))
         .rounded(px(t::R_PILL))
         .border_1()
         .border_color(t::alpha(t::TEXT_STRONG, 0.09))
         .hover(|d| d.bg(t::hover()))
         .max_w(px(260.))
-        .truncate()
-        .child(label.to_string())
+        .child(crate::widgets::chrome::icon(glyph, 12., hsla(t::TEXT)))
+        .child(div().min_w(px(0.)).truncate().child(label.to_string()))
 }
 
 /// The round send button (28 px): a light disc with a dark arrow when there is text to send, a faint disc and a
@@ -804,6 +863,15 @@ impl Render for ChatHost {
             self.seen.0,
             f32::from(window.viewport_size().width),
         );
+        // a WSL session's folder is in the distro: its branch is not read from here
+        let local = tui
+            .read(cx)
+            .embed_live()
+            .filter(|l| l.engine.as_ref().is_none_or(|e| !e.is_remote()))
+            .map(|l| place_of(l).1)
+            .filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from);
+        self.place.update(cx, |p, cx| p.follow(local, cx));
         let Some(live) = tui.read(cx).embed_live() else {
             return div().size_full().into_any_element();
         };

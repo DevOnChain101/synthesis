@@ -942,6 +942,7 @@ fn the_model_chip_picks_a_model_and_an_effort_by_keyboard_before_the_chat_starts
         let m = |v: &str, t: &[&str]| ModelChoice {
             value: v.into(),
             tiers: t.iter().map(|t| t.to_string()).collect(),
+            window: None,
         };
         c.models = Some((
             vec![m("p/a", &["low", "high"]), m("p/b", &[])],
@@ -1015,4 +1016,99 @@ fn a_chat_that_is_starting_keeps_its_model_and_one_with_words_has_a_transcript(
     refresh(&r, v);
     assert!(r.chat.read_with(v, |c, _| c.has_transcript()));
     assert!(v.debug_bounds("sa-chat-head").is_some());
+}
+
+// ------------------------------------------------------------------------------------------ attach, ring, place
+
+#[gpui::test]
+fn attach_writes_mentions_by_the_engines_rules_and_the_ring_and_branch_show_what_is_known(
+    cx: &mut TestAppContext,
+) {
+    use crate::superagent::model_picker::ModelChoice;
+    cx.update(gpui_component::init);
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+    let base = synthesis_core::canonicalize(dir.path()).unwrap();
+    let (synt, ws) = (base.join(".synt"), base.join("proj"));
+    std::fs::create_dir_all(&synt).unwrap();
+    std::fs::create_dir_all(ws.join("docs")).unwrap();
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    std::fs::write(ws.join(".git/HEAD"), "ref: refs/heads/topic\n").unwrap();
+    for f in ["a.md", ".env", "shot.png"] {
+        std::fs::write(ws.join(f), "x").unwrap();
+    }
+    let env = Env::from_pairs([
+        ("HOME", base.to_str().unwrap()),
+        ("SYNT_HOME", synt.to_str().unwrap()),
+    ]);
+    let folder = ws.clone();
+    let (chat, v) = cx.add_window_view(|window, cx| {
+        let mut c = ConductorChat::new(env, folder, None, window, cx);
+        c.gate = Gate::Ready;
+        c.models = Some((vec![ModelChoice::default()], "p/a".into()));
+        c
+    });
+    v.simulate_resize(size(px(900.), px(900.)));
+    v.run_until_parked();
+    assert!(v.debug_bounds("sa-chat-scope").is_some());
+    assert!(v.debug_bounds("sa-chat-folder").is_some());
+    assert!(v.debug_bounds("sa-chat-branch").is_some());
+    assert!(
+        v.debug_bounds("sa-chat-ctx").is_none(),
+        "the window is unknown: no ring, no invented number"
+    );
+    chat.update(v, |c, cx| {
+        let m = ModelChoice {
+            value: "p/a".into(),
+            window: Some(200_000),
+            ..Default::default()
+        };
+        c.models = Some((vec![m], "p/a".into()));
+        cx.notify();
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("sa-chat-ctx").is_some());
+    assert_eq!(
+        chat.read_with(v, |c, _| c.context_numbers(&c.picker_data())),
+        (0, 200_000)
+    );
+    // the button is before the model chip, and its picker asks for files and folders
+    let (attach, model) = (
+        v.debug_bounds("sa-attach").unwrap(),
+        v.debug_bounds("sa-chat-model").unwrap(),
+    );
+    assert!(attach.right() <= model.left());
+    v.simulate_click(attach.center(), Modifiers::none());
+    v.run_until_parked();
+    assert!(v.cx.did_prompt_for_paths());
+    let picked = [
+        ws.join("a.md"),
+        ws.join("docs"),
+        ws.join(".env"),
+        ws.join("shot.png"),
+    ];
+    v.cx.simulate_path_prompt_response(|o| {
+        assert!(o.files && o.directories && o.multiple);
+        Some(picked.to_vec())
+    });
+    v.run_until_parked();
+    chat.read_with(v, |c, cx| {
+        assert_eq!(c.composer.read(cx).value().as_ref(), "@a.md @docs/ ");
+        let why = c.notice.clone().unwrap();
+        assert!(why.contains(".env: a secret file"), "{why}");
+        assert!(why.contains("shot.png: this chat takes no images"), "{why}");
+    });
+    assert!(v.debug_bounds("sa-chat-hint").is_some(), "said on screen");
+    // the keyboard opens the same picker; cancelling changes nothing
+    chat.update_in(v, |c, window, cx| {
+        window.focus(&c.attach_focus[0], cx);
+    });
+    v.simulate_keystrokes("enter");
+    v.run_until_parked();
+    v.cx.simulate_path_prompt_response(|_| None);
+    v.run_until_parked();
+    assert_eq!(
+        chat.read_with(v, |c, cx| c.composer.read(cx).value().to_string()),
+        "@a.md @docs/ "
+    );
 }

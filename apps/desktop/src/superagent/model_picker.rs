@@ -23,12 +23,14 @@ const LIST_H: f32 = 264.;
 /// A press that opens or closes a popover.
 pub(super) type OnPress = Rc<dyn Fn(&mut Window, &mut App)>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelChoice {
     /// `provider/model`, already cleaned for display.
     pub value: String,
     /// The effort levels it takes; empty: none.
     pub tiers: Vec<String>,
+    /// Its context window in tokens; `None`: unknown.
+    pub window: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -383,11 +385,8 @@ pub fn chip(
 ) -> AnyElement {
     let toggle: OnPress = Rc::new(toggle);
     let (t1, t2) = (toggle.clone(), toggle.clone());
-    let pill = super::chathost::pill(id, "")
-        .flex()
-        .items_center()
+    let pill = super::chathost::pill(id, "cpu", &label)
         .max_w(px(300.))
-        .child(div().min_w(px(0.)).truncate().child(label))
         .child(
             div()
                 .flex_none()

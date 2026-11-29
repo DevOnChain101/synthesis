@@ -121,7 +121,7 @@ pub(crate) fn welcome_chat(
     let chat = cx.new(|cx| {
         let mut c = ConductorChat::new(
             Env::from_pairs([("HOME", "/nonexistent")]),
-            PathBuf::from("/Users/me/code/payments-api"),
+            crate::superagent::composer::shot_repo(),
             None,
             window,
             cx,
@@ -130,6 +130,7 @@ pub(crate) fn welcome_chat(
         let choice = |v: &str, t: &[&str]| ModelChoice {
             value: v.into(),
             tiers: t.iter().map(|t| t.to_string()).collect(),
+            window: Some(200_000),
         };
         c.models = Some((
             vec![

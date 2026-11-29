@@ -60,6 +60,9 @@ fn sample(idle: bool) -> Live {
     l.busy = !idle;
     l.view.status.model = "anthropic/claude-sonnet-5-5".into();
     l.view.status.mode = "default".into();
+    l.cwd = crate::superagent::composer::shot_repo()
+        .display()
+        .to_string();
     // 42 % of the window when idle, 90 % (the amber ring) while a turn runs
     l.view
         .status

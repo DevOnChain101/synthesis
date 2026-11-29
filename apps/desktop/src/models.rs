@@ -18,6 +18,9 @@ pub struct ModelRow {
     /// The effort levels the provider takes for it (`synt.json` first, then the cache, as a request resolves
     /// them); empty: none.
     pub effort_tiers: Vec<String>,
+    /// The context window from `synt.json`, the cache or the built-in table (as a session resolves it);
+    /// `None`: unknown.
+    pub context_window: Option<u64>,
 }
 
 fn k(n: u64) -> String {
@@ -109,16 +112,22 @@ pub fn rows(env: &Env, project: &Path) -> Vec<ModelRow> {
             .and_then(|c| c.as_ref())
             .and_then(|c| c.models.get(&model));
         let price = app::price_of(&h.synthesis, &value, &model);
-        let meta = cfg.providers.get(&pid).and_then(|p| {
-            let m = p.models_meta.as_ref()?.get(&model)?;
-            Some(ProviderCapabilities::resolve(p.protocol, Some(m)).effort_tiers)
+        let caps = cfg.providers.get(&pid).map(|p| {
+            let m = p.models_meta.as_ref().and_then(|t| t.get(&model));
+            ProviderCapabilities::resolve(p.protocol, m)
         });
-        let effort_tiers = meta
+        let context_window = caps
+            .as_ref()
+            .and_then(|c| c.context_window)
+            .or_else(|| facts.and_then(|f| f.context_window));
+        let effort_tiers = caps
+            .map(|c| c.effort_tiers)
             .filter(|t| !t.is_empty())
             .or_else(|| facts.map(|f| f.effort_tiers.clone()))
             .unwrap_or_default();
         out.push(ModelRow {
             effort_tiers: effort_tiers.iter().map(|t| san(t)).collect(),
+            context_window,
             detail: detail(facts, price),
             value: san(&value),
         });

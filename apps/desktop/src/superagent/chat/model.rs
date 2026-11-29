@@ -51,6 +51,7 @@ pub fn models(env: &Env, workspace: &std::path::Path) -> (Vec<ModelChoice>, Stri
         .map(|r| ModelChoice {
             value: r.value,
             tiers: r.effort_tiers,
+            window: r.context_window,
         })
         .collect();
     let configured = synthesis_app::homes(env).ok().and_then(|h| {

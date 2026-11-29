@@ -1448,7 +1448,7 @@ impl TuiView {
     }
 
     /// The text changed (typing, paste, history, completion): refresh the popup.
-    fn on_prompt_changed(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn on_prompt_changed(&mut self, cx: &mut Context<Self>) {
         let Some(lu) = &mut self.live else { return };
         let (text, cursor) = {
             let s = lu.prompt.read(cx);

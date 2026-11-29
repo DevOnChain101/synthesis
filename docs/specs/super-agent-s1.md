@@ -433,7 +433,7 @@ Shown while the home holds nothing: no Needs you, Running or Finished row and no
 - **Greeting** "What next?" (no user name: the app has none).
 - **Usage card**: tabs Overview and Models, workspace filter (All workspaces or one folder), range All / 30 days / 7 days (calendar days, today included), footnote "Counts sessions saved on this machine". Controls are tab stops (Left/Right, Up/Down, Enter, Esc).
 - **Start**: the three kinds side by side (1, 2, 3 or a click; a refused kind says why), nothing preselected.
-- **Composer** at the bottom: chips "This computer" and the window's folder (information only: the orchestrator chat cannot change folder, and it does not run in WSL mode), then the composer with the model chip (5.5.2). Plain home keys act only while the home itself holds the keyboard, never while text is typed.
+- **Composer** at the bottom: the place chips and the composer of 5.5.3 with the model chip (5.5.2). The orchestrator chat cannot change folder and does not run in WSL mode. Plain home keys act only while the home itself holds the keyboard, never while text is typed.
 
 **Data** (`synthesis_view::welcome` over `Reader::for_each_usage_event`; nothing is estimated). Read off the UI thread when the page is first drawn, kept 60 s, never at start-up otherwise. Memory is per session x day x model. Outcome worker and control sessions are not counted (as in the session lists); closed sessions are. A home without `synt.db` is the empty state; a database that cannot be read hides the card.
 
@@ -456,6 +456,16 @@ Both the orchestrator composer and the session composer have a model chip ("mode
 
 - Session frame: a model pick is `/model` (refused, rows locked, while a task runs); a level is `/effort`.
 - Orchestrator chat: a pick before the first message sets that chat's model for this window (not written to settings; default `synt.conductor.model`, else the user's default); once started the model is fixed. A level is saved like `/effort` (`state.json`) and applied to the running chat.
+
+#### 5.5.3 Composer chips, attach, context ring (owner request 2026-11-30)
+
+Both composers (orchestrator and session) have:
+- **Place chips** above the box, each with an icon, information only: scope ("This computer", or "WSL <distro>" for a WSL session), folder (full path in the tooltip), and the git branch when the folder is a work tree (`git_head`: `.git/HEAD` read off the UI thread, no `git` process; detached: short sha; read again on a draw after 5 s and when the folder changes; none for a WSL session).
+- **Footer chips** with an icon: Super-Agent (orchestrator), model, mode (session; the TUI's mode icons).
+- **Attach** in front of the model chip (tab stop, Enter, Space or click, tooltip): the native picker, files and folders in one where the platform can, else a file and a folder button. It writes the `@path` mention a person would type at the cursor (relative to the working folder; `@"..."` with spaces). Refused with a visible notice, nothing written: outside the working folders, secret files, read-deny rules, unreadable settings, names with hidden or control characters. A session attaches PNG and JPEG as images (the dropped-file path); the orchestrator chat sends text only and takes no images. A WSL session refuses (type the `@path`). Before the orchestrator chat starts, the check uses the folder with the user and managed settings (untrusted project); the engine applies its rules again when the mention is expanded.
+- **Context ring** before the send button whenever the window is known: the engine's `context.usage` numbers; before the first one an empty ring, "No context used yet". An unknown window draws no ring.
+
+Open item: text an `@` mention inlines into the orchestrator chat (typed or attached) does not mark the turn as tainted for its proposal cards.
 
 ### 5.6 New session and the session frame (owner decisions 2026-11-20 and 2026-11-21)
 

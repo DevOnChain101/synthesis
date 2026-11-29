@@ -2,11 +2,14 @@
 //! (`Live`, the same one the TUI view draws, so approvals, asks, masking and the session rules are not
 //! re-implemented), a line sent through the same rules as the TUI prompt, a click on a dialog option and the mode.
 
-use gpui::{Context, Window};
+use std::path::PathBuf;
+
+use gpui::{Context, Focusable as _, Window};
 use gpui_component::input::TextareaState;
 
 use super::TuiView;
 use crate::live::{Action, Live};
+use crate::superagent::composer;
 
 impl TuiView {
     /// The engine state the host draws from.
@@ -97,6 +100,55 @@ impl TuiView {
             lu.live.cycle_mode();
             lu.dirty = true;
         }
+        cx.notify();
+    }
+
+    /// The files and folders of the attach button: an image goes the way of a dropped one, anything else is
+    /// written into the prompt as its `@` mention; what the rules refuse is said.
+    pub(crate) fn embed_attach(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lu) = &mut self.live else { return };
+        let Some(engine) = lu.live.engine.clone() else {
+            lu.live.note(
+                "attach: the session is still starting, try again in a moment",
+                true,
+            );
+            lu.dirty = true;
+            return cx.notify();
+        };
+        let (images, others): (Vec<PathBuf>, Vec<PathBuf>) = paths
+            .iter()
+            .cloned()
+            .partition(|p| !engine.is_remote() && composer::is_image(p));
+        let mut mentions = vec![];
+        for p in others {
+            match engine.mention_path(&p) {
+                Ok(m) => mentions.push(m),
+                Err(why) => lu.live.note(composer::refusal(&p, &why), true),
+            }
+        }
+        lu.dirty = true;
+        let prompt = lu.prompt.clone();
+        if !images.is_empty() {
+            self.drop_files(&images, cx);
+        }
+        if !mentions.is_empty() {
+            let (value, cursor) = {
+                let s = prompt.read(cx);
+                (s.value().to_string(), s.cursor())
+            };
+            let (value, cursor) = composer::insert(&value, cursor, &mentions);
+            prompt.update(cx, |s, cx| {
+                s.set_value(value, window, cx);
+                s.set_selected_range(cursor..cursor, cx);
+            });
+            self.on_prompt_changed(cx);
+        }
+        window.focus(&prompt.focus_handle(cx), cx);
         cx.notify();
     }
 

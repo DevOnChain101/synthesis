@@ -2686,6 +2686,7 @@ impl Live {
                     value: m.clone(),
                     detail: crate::models::detail(None, None),
                     effort_tiers: vec![],
+                    context_window: None,
                 });
             }
         }
@@ -2697,6 +2698,7 @@ impl Live {
                     value: e.label.clone(),
                     detail: crate::models::detail(None, None),
                     effort_tiers: vec![],
+                    context_window: None,
                 },
             );
         }
