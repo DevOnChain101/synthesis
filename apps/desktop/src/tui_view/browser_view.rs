@@ -1710,6 +1710,10 @@ fn prepare_page(
 
 // ---- tests ------------------------------------------------------------------------------------------------
 
+#[cfg(test)]
+#[path = "browser_perf.rs"]
+mod perf;
+
 /// A browser that is not there: one fixed frame, and a record of what the pane asked of it.
 #[cfg(any(test, feature = "shot"))]
 pub struct FakeSource {
