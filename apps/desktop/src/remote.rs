@@ -22,6 +22,7 @@ use synthesis_app::proto::{
     Call, Incoming, Out, ROLE_CONDUCTOR, Reply, Request, check_hello, parse_incoming, read_line,
 };
 use synthesis_config::Env;
+use synthesis_config::secrets::{Binding, SecretText};
 use synthesis_harness::{UserReply, sanitize_for_display};
 use synthesis_permissions::Mode;
 
@@ -1410,6 +1411,13 @@ impl Remote {
                     .take(100)
                     .map(text)
                     .collect(),
+                saved: e["saved"]
+                    .is_object()
+                    .then(|| synthesis_app::provider_cfg::SavedKey {
+                        last4: e["saved"]["last4"].as_str().map(clean),
+                        unencrypted: e["saved"]["unencrypted"] == true,
+                        bound: e["saved"]["bound"] == true,
+                    }),
             })
             .collect())
     }
@@ -1474,6 +1482,42 @@ impl Remote {
     pub fn provider_remove(&self, id: &str) -> Result<(), String> {
         self.store_call(Call::ProviderRemove { id: id.into() })
             .map(|_| ())
+    }
+
+    /// Saves a key in the engine's store (the Settings view only).
+    pub fn secret_set(
+        &self,
+        name: &str,
+        value: &SecretText,
+        bind: &Binding,
+        allow_file: bool,
+    ) -> Result<crate::settings_view::model::Stored, String> {
+        use crate::settings_view::model::Stored;
+        let v = self.store_call(Call::SecretSet {
+            name: name.into(),
+            value: value.clone(),
+            bind: bind.clone(),
+            allow_file,
+        })?;
+        if let Some(why) = v["no_secure_store"].as_str() {
+            return Ok(Stored::NoSecureStore(clean(why)));
+        }
+        serde_json::from_value(v["saved"].clone())
+            .map(Stored::Saved)
+            .map_err(|_| "the engine did not say where the key went".into())
+    }
+
+    pub fn secret_delete(&self, name: &str) -> Result<(), String> {
+        self.store_call(Call::SecretDelete { name: name.into() })
+            .map(|_| ())
+    }
+
+    pub fn secret_reveal(&self, name: &str) -> Result<SecretText, String> {
+        let v = self.store_call(Call::SecretReveal { name: name.into() })?;
+        v["value"]
+            .as_str()
+            .map(SecretText::new)
+            .ok_or_else(|| "the engine returned no value".into())
     }
 
     /// `/mcp`: the report lines, as the local one prints them.

@@ -1987,3 +1987,29 @@ fn outcome_methods_are_off_by_default_and_status_still_answers() {
         );
     }
 }
+
+/// The saved-key methods are routed on the stdio link. Only requests that never reach the
+/// computer's credential store are sent: an unknown name and a binding that is refused first.
+#[test]
+fn the_saved_key_methods_answer_on_the_owner_channel() {
+    let (mut e, _) = used_engine();
+    let name = json!({"name": "provider/nobody/apiKey"});
+    assert!(
+        e.err("secret.reveal", name.clone())
+            .contains("no key is saved")
+    );
+    assert_eq!(
+        e.ok("secret.delete", name)["deleted"],
+        "provider/nobody/apiKey"
+    );
+    let refused = e.err(
+        "secret.set",
+        json!({"name": "provider/other/apiKey", "value": "fake-wire-key-0123456789",
+            "bind": {"kind": "provider", "id": "acme", "base_url": "https://a.example/", "protocol": "openai"},
+            "allow_file": true}),
+    );
+    assert!(
+        refused.contains("its own address") && !refused.contains("fake-wire-key"),
+        "{refused}"
+    );
+}

@@ -3,10 +3,13 @@
 //! TUI sample) with the Settings popup over it, offscreen, on a throwaway `SYNT_HOME` (never `~/.synt`), and
 //! writes a few user values so origins, reset links and the restart badge show. `--opacity` paints the window
 //! over coloured stripes (the desktop behind a real window) so the translucency can be seen.
+//! `--key masked|revealed|typed|consent` shows the provider editor with a FAKE saved key (a file of the
+//! throwaway home; the computer's credential store is never touched).
 
 use std::{path::PathBuf, sync::Arc};
 
 use gpui::{AppContext as _, HeadlessAppContext, px, size};
+use synthesis_config::secrets::{Binding, SecretText, Secrets, reference};
 use synthesis_config::{Env, ProjectTrust};
 
 use super::SettingsView;
@@ -27,6 +30,8 @@ pub struct Args {
     tab: Option<String>,
     /// Window opacity in percent.
     opacity: Option<u8>,
+    /// The state of the key field to show.
+    key: Option<String>,
 }
 
 /// `None` unless `--view settings` is given with `--shot`.
@@ -53,6 +58,7 @@ pub fn parse(args: &[String]) -> Option<Args> {
         scroll: val("--scroll").and_then(|s| s.parse().ok()).unwrap_or(0.),
         tab: val("--tab").cloned(),
         opacity: val("--opacity").and_then(|s| s.parse().ok()),
+        key: val("--key").cloned(),
     })
 }
 
@@ -74,6 +80,9 @@ pub fn render(a: Args) -> Result<(), Err> {
         r#"{"$schema":"SCHEMA","providers":{"omniroute":{"type":"openai","baseURL":"http://localhost:20128/v1","apiKey":"{env:OMNIROUTE_API_KEY}","models":["m"]},"other":{"type":"openai","baseURL":"http://localhost:1/v1","apiKey":"{env:OTHER_API_KEY}","models":["m"]}}}"#.replace("SCHEMA", synthesis_config::SCHEMA_V1),
     )?;
     std::fs::write(ws.join("AGENTS.md"), "rules")?;
+    if a.key.is_some() {
+        fake_saved_key(&home)?;
+    }
     // two remembered trusted folders, so the Guards tab shows its list
     {
         use synthesis_session::trust;
@@ -134,6 +143,30 @@ pub fn render(a: Args) -> Result<(), Err> {
         })
     })?;
     cx.run_until_parked();
+    if let Some(key) = a.key.as_deref() {
+        win.update(&mut cx, |behind, window, cx| {
+            let settings = behind.shell.read(cx).settings().clone();
+            settings.update(cx, |v, cx| v.seed_key(key, &home, window, cx));
+        })?;
+        cx.run_until_parked();
+        // the saved key is read on a background thread: press the eye after the form is drawn
+        if key == "revealed" {
+            win.update(&mut cx, |behind, _, cx| {
+                let settings = behind.shell.read(cx).settings().clone();
+                settings.update(cx, |v, cx| v.reveal_for_shot(cx));
+            })?;
+            cx.run_until_parked();
+        }
+        // the form sits under the built-in cards: scroll to it, then draw again
+        win.update(&mut cx, |behind, _, cx| {
+            let settings = behind.shell.read(cx).settings().clone();
+            settings.update(cx, |v, cx| {
+                v.scroll.set_offset(gpui::point(px(0.), px(-a.scroll)));
+                cx.notify();
+            });
+        })?;
+        cx.run_until_parked();
+    }
     let img = cx.capture_screenshot(win.into())?;
     img.save(&a.path)?;
     drop(cx);
@@ -144,6 +177,27 @@ pub fn render(a: Args) -> Result<(), Err> {
         img.width(),
         img.height()
     );
+    Ok(())
+}
+
+/// A provider with a made-up key in the fallback file of the throwaway home.
+fn fake_saved_key(home: &std::path::Path) -> Result<(), Err> {
+    let name = "provider/acme/apiKey";
+    Secrets::with_store(home, std::result::Result::Err("shot".into()))
+        .set(
+            name,
+            &SecretText::new("sk-fake-shot-key-not-real-0000000000WXYZ"),
+            &Binding::provider("acme", "https://llm.example.com/v1", "anthropic"),
+            true,
+        )
+        .map_err(|e| e.to_string())?;
+    std::fs::write(
+        home.join("synt.json"),
+        serde_json::json!({"$schema": synthesis_config::SCHEMA_V1, "providers": {"acme": {
+            "type": "anthropic", "baseURL": "https://llm.example.com/v1",
+            "apiKey": reference(name), "models": ["m"]}}})
+        .to_string(),
+    )?;
     Ok(())
 }
 
@@ -171,6 +225,41 @@ impl gpui::Render for Behind {
 }
 
 impl SettingsView {
+    /// Opens the fake provider in the editor in the wanted state.
+    fn seed_key(
+        &mut self,
+        state: &str,
+        home: &std::path::Path,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if let Some(m) = &mut self.model {
+            m.use_secrets(Secrets::with_store(home, Err("no session bus".into())));
+        }
+        match state {
+            "typed" | "consent" => {
+                self.prov_clear(window, cx);
+                for (i, text) in ["gateway", "https://gw.example.com"].iter().enumerate() {
+                    self.prov_in[i].update(cx, |s, cx| s.set_value(*text, window, cx));
+                }
+                self.keys
+                    .input(super::keys::Slot::Custom)
+                    .update(cx, |s, cx| {
+                        s.set_value("sk-fake-typed-key-not-real", window, cx)
+                    });
+                if state == "consent" {
+                    self.prov_save(window, cx);
+                }
+            }
+            _ => self.prov_edit("acme", window, cx),
+        }
+    }
+
+    fn reveal_for_shot(&mut self, cx: &mut gpui::Context<Self>) {
+        let saved = self.keys.saved.clone();
+        self.toggle_reveal(super::keys::Slot::Custom, saved, cx);
+    }
+
     /// Shot setup: a few user values, a server, a search text, an open confirmation.
     fn seed(
         &mut self,

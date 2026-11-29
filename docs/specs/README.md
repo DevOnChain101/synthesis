@@ -30,7 +30,7 @@ Review record: all seven specs were reviewed and approved by the product owner o
 ## Open questions for the product owner
 1. Can inferred checks alone yield `passed`/exit 0 when the user gave no acceptance criteria, or is the ceiling `unverified`? (verification.md §3 rule 4; doc §13.7)
 2. ~~Approval in headless/CI~~ Resolved by the product owner (2026-10-28): approval depends on the permission mode, plus option 2 (a pre-declared allowlist via `--allow` / settings); no stdin prompting. See decision #4 and tools.md §3.
-3. ~~Credential migration~~ Resolved by the product owner (ADR-011): API keys only, user-managed (env vars / provider config); no keychain, Rust never writes credentials.
+3. ~~Credential migration~~ Resolved by the product owner (ADR-011): API keys only, user-managed (env vars / provider config); no keychain, Rust never writes credentials (amended 2026-11-29: keys saved from the desktop Settings, config.md §8).
 4. Is the Node eval baseline allowed to run through an in-repo adapter that drives `NativeAgent` programmatically (Node has no headless mode)? Without it there is no baseline before Rust exists.
 5. Is `Idle` acceptable in the doc's state machine, and is the doc §7.2 schema allowed to grow (`messages`, `parent_session_id`, `legacy_transcript_path`)?
 Also open, lower stakes: thinking deltas in the stream; artifact retention default; whether the model may call `verify_run`; keeping `TodoWrite` and `TaskCreate/*` both; case-sensitive macOS volumes.

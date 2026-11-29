@@ -49,7 +49,7 @@ Only `SYNT_*` is read for Synthesis's own settings and keys (ADR-011); the Node 
 `ANTHROPIC_*` and `OPENAI_*` are never read [config.js:11, auth.js:4]. Children (Bash, hooks, `!`) get the env minus `^SYNT_(?:[A-Z0-9]+_)*(?:API_KEY|AUTH_TOKEN|TOKEN)$` [auth.js:42-55]; hooks also get `SYNT_PROJECT_DIR` and `CLAUDE_PROJECT_DIR` = cwd [hooks.js:122].
 
 ## 5. Credential resolution [from-node auth.js:121-134]
-env (gated to `SYNT_PROVIDER`) > provider config `authToken`/`apiKey` (after `{env:}`/`{file:}` substitution) > credential store. A `token` credential is sent as `Authorization: Bearer`; an `api` key as `x-api-key` (Anthropic) or Bearer (OpenAI) [providers/anthropic.js:45-53, providers/openai.js:87-89]; `authHeader` can override [configschema.js:160].
+env (gated to `SYNT_PROVIDER`) > provider config `authToken`/`apiKey` (after `{env:}`/`{file:}` substitution, or the saved key a `{secret:NAME}` refers to, §8 amendment 1) > credential store. A `token` credential is sent as `Authorization: Bearer`; an `api` key as `x-api-key` (Anthropic) or Bearer (OpenAI) [providers/anthropic.js:45-53, providers/openai.js:87-89]; `authHeader` can override [configschema.js:160].
 
 ## 6. Schema versioning [from-node configschema.js:1-56, docs/config.schema.v1.json]
 - `synt.json` and `.synt/config.json` MUST declare `$schema: "config.json/v1"`; a missing or unknown `$schema` is a hard error; unknown keys are errors (closed schema); file limit 1 MiB; at most 12 diagnostics; diagnostics never echo file contents [config.js:118-121, configschema.js:16-31].
@@ -116,9 +116,31 @@ USER file only, read by the desktop app (not by `synthesis-settings`): integer >
 ## 8. Credential policy (ADR-011) [new]
 1. API keys only. No subscription/OAuth login flow, no reuse of Claude Code/Codex tokens. `token` in §5 means a Bearer-style API key for a compatible gateway.
 2. **The user manages their own keys.** Sources, in the §5 order: environment variables (`SYNT_*`, see §4) > provider config `apiKey`/`authToken` with `{env:NAME}` / `{file:path}` substitution. Recommended practice: keep keys in environment variables or a secrets file outside the repo.
-3. **No OS keychain, no credential store written by Rust.** `synt` (Rust) never creates or modifies `auth.json`, and has no `auth login` / `auth migrate`. During the parallel run it MAY read a legacy `$SYNT_HOME/auth.json` created by the Node CLI, read-only, as the lowest-priority source.
+3. **No OS keychain, no credential store written by Rust** (replaced by amendment 1 below for keys saved from the desktop Settings). `synt` (Rust) never creates or modifies `auth.json`, and has no `auth login` / `auth migrate`. During the parallel run it MAY read a legacy `$SYNT_HOME/auth.json` created by the Node CLI, read-only, as the lowest-priority source.
 4. `synt auth status` (Rust) reports, per provider, which source supplied the key and a masked value (`abcd…wxyz`) [auth.js:80-84]; it never prints full keys.
 5. Secrets never enter events, logs, transcripts or artifacts (events.md §5). Child processes (Bash, hooks, `!`) get the env minus the key-pattern in §4 [auth.js:42-55].
+
+> **Amendment 1 (owner decision 2026-11-29): API keys saved from Settings.** ADR-011 stays in force: API keys only, no
+> subscription or OAuth login, no reuse of another tool's tokens, only `SYNT_*` environment variables. Point 3 ("No OS keychain, no
+> credential store written by Rust") is replaced by: Synthesis keeps a key store for API keys that the person enters in the
+> desktop Settings. (1) The store is the operating system's credential store (macOS Keychain, Windows Credential Manager, Linux
+> Secret Service); where none is usable, and only after the person agrees in a dialog that says so, an owner-only file in the
+> synt home. (2) Only the `secret.set` / `secret.delete` methods of the engine's stdio owner channel write it, and only the desktop
+> Settings calls them, from an explicit action of the person; the model, tools, hooks, MCP servers, peers, the orchestrator,
+> project files and managed files never write it. (3) A provider config refers to a stored key as `{secret:NAME}`; the reference is
+> never resolved from a project layer. (4) Each stored key is bound to its provider id, base URL and protocol; a change of any of
+> them makes the key unusable until it is entered again. (5) Stored values are registered with the session redactor, are hidden
+> from sandboxed commands and file tools, and never enter events, logs, transcripts, artifacts, screenshots or the clipboard.
+> (6) `{env:}` and `{file:}` references and `SYNT_*` variables keep working unchanged and keep their precedence. Rust still never
+> writes `auth.json`.
+
+Implementation notes (slice 1, where the code is narrower or differs from the text above):
+- The desktop runs local sessions in its own process (`desktop.md` section 1), so in local mode it calls the functions behind
+  `secret.set` / `secret.delete` in-process and reads the store itself; the protocol methods serve the WSL engine. The readers of
+  the store are therefore the desktop app and `synt`.
+- `{secret:}` resolves for `apiKey` and `authToken` only (header values: slice 3). A name is `provider/<id>/apiKey` (`A-Za-z0-9._/-`).
+- The binding is checked when the credential is used (`synthesis_config::try_credential`), against the provider as every layer and
+  `SYNT_BASE_URL` leave it. A saved key that cannot be used is an error: `auth.json` is not sent in its place.
 
 ## Open
 - Project `.synt/config.json` is read from cwd, but `.synt/settings.json` from the project root: keep the inconsistency or unify after cutover?

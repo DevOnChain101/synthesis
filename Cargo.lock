@@ -7617,6 +7617,7 @@ dependencies = [
  "gpui-pre-apple",
  "gpui-pre-platform",
  "image",
+ "keyring-core",
  "libc",
  "portable-pty",
  "rustix",
