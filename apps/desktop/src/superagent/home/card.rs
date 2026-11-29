@@ -117,7 +117,6 @@ impl HomeView {
                         .child(kit::text(t::T2, t::W_MEDIUM, t::TEXT).child(b.label))
                         .child(
                             kit::text(t::T2, t::W_REGULAR, t::TEXT_STRONG)
-                                .font_family(crate::brand::MONO_FONT)
                                 .whitespace_normal()
                                 .line_height(px(20.))
                                 .child(b.text),
@@ -181,7 +180,6 @@ impl HomeView {
         }
         c.child(
             kit::text(t::T1, t::W_REGULAR, t::TEXT)
-                .font_family(crate::brand::MONO_FONT)
                 .whitespace_normal()
                 .child(lay.proof),
         )
