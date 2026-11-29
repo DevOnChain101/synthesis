@@ -3,6 +3,7 @@
 //! under the SIL OFL) and the user-selected monospace is for code, diff, terminal and tokens only.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// The symbol with transparent background (256 px), for the rail.
@@ -22,15 +23,102 @@ pub const UI_FONT_FILES: [&[u8]; 3] = [
     include_bytes!("../assets/fonts/Inter-SemiBold.otf"),
 ];
 
-/// Family name of the monospace of the TUI and Outcomes views (`cli.html` `--mono`, first choice).
-pub const MONO_FONT: &str = "Fira Code";
+/// Family name of the bundled fallback monospace: leading indentation, line drawings and the terminal's
+/// box characters (Inter has no such glyphs and its space is narrow).
+pub const FALLBACK_FONT: &str = "Fira Code";
 
-/// Fira Code regular, medium (the design's body weight) and bold, SIL OFL.
-pub const MONO_FONT_FILES: [&[u8]; 3] = [
-    include_bytes!("../assets/fonts/FiraCode-Regular.ttf"),
-    include_bytes!("../assets/fonts/FiraCode-Medium.ttf"),
-    include_bytes!("../assets/fonts/FiraCode-Bold.ttf"),
-];
+/// Fira Code regular, SIL OFL.
+pub const FALLBACK_FONT_FILE: &[u8] = include_bytes!("../assets/fonts/FiraCode-Regular.ttf");
+
+/// The advance of every Fira Code glyph, in em.
+pub const FALLBACK_EM: f32 = 0.6;
+
+/// The app's text face. `tnum`: digits of one width, so counters and line numbers line up. `calt` off: Inter
+/// would otherwise redraw ASCII in code (the `x` of `0x1F` as a multiplication sign).
+pub fn ui_font() -> gpui::Font {
+    gpui::Font {
+        features: gpui::FontFeatures(Arc::new(vec![("tnum".into(), 1), ("calt".into(), 0)])),
+        ..gpui::font(UI_FONT)
+    }
+}
+
+/// Box drawing and block elements.
+pub fn is_drawing(c: char) -> bool {
+    ('\u{2500}'..='\u{259f}').contains(&c)
+}
+
+/// The byte ranges of preformatted `text` set in [`FALLBACK_FONT`]: a line that is part of a drawing (box
+/// characters, a `|...|` or `+-...+` table row) whole, so its columns line up; else its leading spaces, so
+/// indentation keeps a monospace's width.
+pub fn mono_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut at = 0;
+    let mut out = vec![];
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\n', '\r']);
+        let t = body.trim();
+        let art = t.chars().any(is_drawing)
+            || (t.len() > 1
+                && ((t.starts_with('|') && t.ends_with('|'))
+                    || (t.starts_with("+-") && t.ends_with('+'))));
+        let n = if art {
+            body.len()
+        } else {
+            body.len() - body.trim_start_matches(' ').len()
+        };
+        if n > 0 {
+            out.push(at..at + n);
+        }
+        at += line.len();
+    }
+    out
+}
+
+/// The width of a tabular digit (`tnum`) in Inter Regular, in em.
+pub const DIGIT_EM: f32 = 0.65;
+
+/// The advance of `c` in Inter Regular, in em, from the font's own table. A glyph Inter lacks counts as a
+/// wide (CJK, 1 em) or a fallback monospace one.
+pub fn char_em(c: char) -> f32 {
+    // ASCII is read once: layout asks per char, per frame
+    static ASCII: OnceLock<[f32; 128]> = OnceLock::new();
+    static FACE: OnceLock<ttf_parser::Face<'static>> = OnceLock::new();
+    let read = |c: char| {
+        if c.is_ascii_digit() {
+            return DIGIT_EM;
+        }
+        let face = FACE.get_or_init(|| {
+            ttf_parser::Face::parse(UI_FONT_FILES[0], 0).expect("the bundled Inter parses")
+        });
+        match face.glyph_index(c).and_then(|g| face.glyph_hor_advance(g)) {
+            Some(a) => f32::from(a) / f32::from(face.units_per_em()),
+            None if c >= '\u{2e80}' => 1.,
+            None => FALLBACK_EM,
+        }
+    };
+    match c.is_ascii() {
+        true => ASCII.get_or_init(|| std::array::from_fn(|i| read(i as u8 as char)))[c as usize],
+        false => read(c),
+    }
+}
+
+/// The width of the inked part of `c` in Inter (the SemiBold face when `bold`), in em; `None` for a glyph Inter
+/// lacks or one that draws nothing.
+pub fn ink_em(c: char, bold: bool) -> Option<f32> {
+    static FACES: OnceLock<[ttf_parser::Face<'static>; 2]> = OnceLock::new();
+    let face = &FACES.get_or_init(|| {
+        [0, 2].map(|i| {
+            ttf_parser::Face::parse(UI_FONT_FILES[i], 0).expect("the bundled Inter parses")
+        })
+    })[usize::from(bold)];
+    let b = face.glyph_bounding_box(face.glyph_index(c)?)?;
+    Some(f32::from(b.width()) / f32::from(face.units_per_em()))
+}
+
+/// The width of `s` in Inter Regular at `size` px, for fitting text where no window is at hand (kerning
+/// ignored; a heavier weight is a few percent wider).
+pub fn text_w(s: &str, size: f32) -> f32 {
+    s.chars().map(char_em).sum::<f32>() * size
+}
 
 /// The mark as a texture of exactly `logical * scale` device pixels. gpui samples a texture bilinearly without
 /// mipmaps, so drawing the 256 px PNG at 16-96 px skips most source pixels and the edge turns into stairs; this
@@ -195,7 +283,38 @@ mod tests {
 
     #[test]
     fn chrome_is_sans_and_code_is_the_chosen_mono() {
-        assert_eq!(family(Role::Chrome, "Fira Code"), "Inter");
-        assert_eq!(family(Role::Code, "Fira Code"), "Fira Code");
+        assert_eq!(family(Role::Chrome, "x"), "Inter");
+        assert_eq!(family(Role::Code, "x"), "x");
+    }
+
+    #[test]
+    fn indentation_and_drawings_take_the_fallback_monospace() {
+        let t = "fn a() {\n    let x;\n\u{250c}\u{2500}\u{2510}\n  | a | b |\n+---+\n}";
+        let got: Vec<&str> = mono_ranges(t).into_iter().map(|r| &t[r]).collect();
+        assert_eq!(
+            got,
+            ["    ", "\u{250c}\u{2500}\u{2510}", "  | a | b |", "+---+"]
+        );
+        assert!(mono_ranges("a | b").is_empty() && mono_ranges("").is_empty());
+    }
+
+    /// The estimate of [`text_w`] against the real shaper of this platform.
+    #[test]
+    fn text_widths_match_the_shaped_text() {
+        crate::text_test::shaped(|window, _| {
+            for s in [
+                "Synthesis 0123456789",
+                "claude-sonnet working \u{2026}",
+                "file explorer",
+                "WWWW iiii mmmm",
+            ] {
+                let got = f32::from(crate::text_test::width(window, s, 100.));
+                let want = text_w(s, 100.);
+                assert!(
+                    (got - want).abs() <= got * 0.04,
+                    "{s}: shaped {got}, estimated {want}"
+                );
+            }
+        });
     }
 }

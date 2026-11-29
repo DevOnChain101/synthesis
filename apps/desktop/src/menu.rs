@@ -25,9 +25,9 @@ pub struct Menu {
 
 fn mark(label: &str, current: bool) -> String {
     if current {
-        format!("* {label}  (current)")
+        format!("{label}  (current)")
     } else {
-        format!("  {label}")
+        label.to_string()
     }
 }
 
@@ -71,12 +71,8 @@ impl Menu {
 
     /// The filter header (`None`: a short list needs none).
     pub fn header(&self) -> Option<String> {
-        (self.rows.len() >= FILTER_FROM || !self.filter.is_empty()).then(|| {
-            format!(
-                "filter: {}_   (type to filter \u{b7} * marks the current one)",
-                self.filter
-            )
-        })
+        (self.rows.len() >= FILTER_FROM || !self.filter.is_empty())
+            .then(|| format!("filter: {}_   (type to filter)", self.filter))
     }
 }
 

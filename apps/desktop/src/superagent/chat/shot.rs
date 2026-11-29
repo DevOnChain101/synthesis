@@ -103,6 +103,7 @@ struct Scene(Entity<ConductorChat>);
 impl Render for Scene {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
+            .font(crate::brand::ui_font())
             .size_full()
             .bg(hsla(t::BG))
             .pt(px(24.))
@@ -166,7 +167,7 @@ pub fn render(a: Args) -> Result<(), Err> {
     cx.update(|cx| {
         gpui_component::init(cx);
         crate::ui::register_fonts(cx);
-        crate::theme::apply("JetBrains Mono", cx);
+        crate::theme::apply(cx);
     });
     let home = std::env::temp_dir();
     let win = cx.open_window(size(px(a.w), px(a.h)), |window, cx| {

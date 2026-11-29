@@ -25,7 +25,8 @@ struct Frame(Entity<GoalForm>);
 
 impl Render for Frame {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().p(px(t::S2)).bg(hsla(t::SURFACE)).child(
+        let root = div().font(crate::brand::ui_font()).size_full();
+        root.p(px(t::S2)).bg(hsla(t::SURFACE)).child(
             div()
                 .size_full()
                 .rounded(px(t::R_PANEL))
@@ -74,7 +75,7 @@ pub fn render(path: &Path, kind: &str, state: &str, (w, h): (f32, f32)) -> Resul
     cx.update(|cx| {
         gpui_component::init(cx);
         crate::ui::register_fonts(cx);
-        crate::theme::apply("JetBrains Mono", cx);
+        crate::theme::apply(cx);
     });
     let writes = kind == "writes";
     let (state, kind) = (

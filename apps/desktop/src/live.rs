@@ -2742,11 +2742,6 @@ impl Live {
             .iter()
             .filter(|r| r.value.to_lowercase().contains(&needle))
             .collect();
-        let w = shown
-            .iter()
-            .map(|r| r.value.chars().count())
-            .max()
-            .unwrap_or(0);
         let mut options: Vec<(String, String)> =
             vec![("refresh".into(), refresh_label(pick, now_ms()))];
         options.extend(
@@ -2762,18 +2757,21 @@ impl Live {
         }
         let first = options.len();
         options.extend(shown.iter().map(|r| {
-            let mark = if r.value == current { "*" } else { " " };
             (
                 r.value.clone(),
                 format!(
-                    "{mark} {:<w$}{}{}",
+                    "{}{}{}",
                     r.value,
                     if r.detail.is_empty() {
                         String::new()
                     } else {
-                        format!("  {}", r.detail)
+                        format!(" \u{b7} {}", r.detail)
                     },
-                    if mark == "*" { "  (current)" } else { "" }
+                    if r.value == current {
+                        "  (current)"
+                    } else {
+                        ""
+                    }
                 ),
             )
         }));
@@ -2781,7 +2779,7 @@ impl Live {
             options.push(("info".into(), "no model matches the filter".into()));
         }
         let header = format!(
-            "filter: {}_   (type to filter \u{b7} * marks the one in use \u{b7} a field the provider did not give is left out)",
+            "filter: {}_   (type to filter \u{b7} a field the provider did not give is left out)",
             pick.filter
         );
         let at = options

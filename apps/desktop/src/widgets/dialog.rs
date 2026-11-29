@@ -125,11 +125,9 @@ pub fn dock(
                     .border_color(hsla(t::BORDER))
                     .bg(hsla(t::BG))
                     .children(lines.into_iter().map(|l| {
-                        div().text_color(text()).child(if l.is_empty() {
-                            " ".to_string()
-                        } else {
-                            l
-                        })
+                        div()
+                            .text_color(text())
+                            .child(super::syntax::code(if l.is_empty() { " " } else { &l }, []))
                     })),
             );
             if scrolls || more_below(body_scroll) {
@@ -191,11 +189,9 @@ pub fn dock(
                     .border_color(hsla(t::BORDER))
                     .bg(hsla(t::BG))
                     .children(lines.into_iter().map(|l| {
-                        div().text_color(text()).child(if l.is_empty() {
-                            " ".to_string()
-                        } else {
-                            l
-                        })
+                        div()
+                            .text_color(text())
+                            .child(super::syntax::code(if l.is_empty() { " " } else { &l }, []))
                     })),
             );
             if scrolls || more_below(body_scroll) {

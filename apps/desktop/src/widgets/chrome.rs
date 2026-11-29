@@ -54,21 +54,24 @@ pub fn dot(c: Hsla, filled: bool) -> Div {
 }
 
 /// Text with letter-spacing (`em` of the size): gpui has none, so one fixed-width cell per character, the
-/// design's monospace advance (0.6em) plus the tracking, also after the last one. Separate boxes cannot use
-/// the text's own width (gpui rounds each box's measured width up to a whole pixel) and lay out in whole
-/// pixels, so the cells are integers chosen so that the sum follows the exact spacing.
+/// glyph's own advance plus the tracking, also after the last one. Separate boxes cannot use the text's own
+/// width (gpui rounds each box's measured width up to a whole pixel) and lay out in whole pixels, so the cells
+/// are integers chosen so that the sum follows the exact spacing.
 pub fn tracked(s: &str, size: f32, em: f32, c: Hsla) -> Div {
+    let mut x = 0.;
     div()
         .flex()
         .flex_none()
         .whitespace_nowrap()
         .text_size(px(size))
         .text_color(c)
-        .children(s.chars().enumerate().map(|(i, ch)| {
-            // whole-pixel cells whose running sum follows i * (advance + tracking)
-            let cell = size * (0.6 + em);
-            let w = ((i + 1) as f32 * cell).round() - (i as f32 * cell).round();
-            div().w(px(w)).flex_none().child(ch.to_string())
+        .children(s.chars().map(move |ch| {
+            let from: f32 = x;
+            x += size * (brand::char_em(ch) + em);
+            div()
+                .w(px(x.round() - from.round()))
+                .flex_none()
+                .child(ch.to_string())
         }))
 }
 
@@ -322,13 +325,13 @@ fn chip(c: &Chip) -> Div {
         .child(div().text_color(c.colour).child(c.value.clone()))
 }
 
-/// Width a chip takes in the monospace face (7.5 px a character at 12.5 px): 14 px padding each side, the
-/// 1 px rule, and 6 px between dot, label and value.
+/// Width a chip takes at 12.5 px: 14 px padding each side, the 1 px rule, and 6 px between dot, label and
+/// value.
 pub fn chip_w(c: &Chip) -> f32 {
     let parts = [
         c.dot.then_some(7.),
-        (!c.label.is_empty()).then(|| c.label.chars().count() as f32 * 7.5),
-        Some(c.value.chars().count() as f32 * 7.5),
+        (!c.label.is_empty()).then(|| brand::text_w(&c.label, 12.5)),
+        Some(brand::text_w(&c.value, 12.5)),
     ];
     let parts: Vec<f32> = parts.into_iter().flatten().collect();
     29. + parts.iter().sum::<f32>() + 6. * (parts.len() - 1) as f32
@@ -441,9 +444,9 @@ pub struct Tab {
     pub badge: Option<String>,
 }
 
-/// Width of `n` tracked characters (see [`tracked`]).
-fn tracked_w(n: usize, size: f32, em: f32) -> f32 {
-    (n as f32 * size * (0.6 + em)).round()
+/// Width of `s` tracked (see [`tracked`]).
+fn tracked_w(s: &str, size: f32, em: f32) -> f32 {
+    (brand::text_w(s, size) + s.chars().count() as f32 * size * em).round()
 }
 
 /// `.bottomtabs`: 32px strip, each tab icon + label (tracked .06em), 12px side padding; the selected one
@@ -465,18 +468,17 @@ pub fn tabs(
             + if framed(it) { 2. } else { 0. }
             + it.badge
                 .as_ref()
-                .map_or(0., |b| 6. + b.chars().count() as f32 * 7.5)
+                .map_or(0., |b| 6. + brand::text_w(b, 12.5))
     };
     let natural: Vec<f32> = items
         .iter()
-        .map(|it| extra(it) + tracked_w(it.label.chars().count(), 12.5, 0.06))
+        .map(|it| extra(it) + tracked_w(it.label, 12.5, 0.06))
         .collect();
     let longest = |it: &Tab| {
         it.label
             .split(' ')
-            .map(|w| w.chars().count())
-            .max()
-            .unwrap_or(0)
+            .map(|w| tracked_w(w, 12.5, 0.06))
+            .fold(0., f32::max)
     };
     let mut width = natural.clone();
     let mut need = natural.iter().sum::<f32>() - avail;
@@ -485,7 +487,7 @@ pub fn tabs(
             break;
         }
         if it.label.contains(' ') {
-            let min = extra(it) + tracked_w(longest(it), 12.5, 0.06);
+            let min = extra(it) + longest(it);
             let cut = need.min(natural[i] - min);
             width[i] = natural[i] - cut;
             need -= cut;
@@ -686,7 +688,8 @@ fn header_fixed(status: &str, tail: &str) -> f32 {
         .into_iter()
         .map(header_min)
         .sum::<f32>()
-        + 7.5 * (status.chars().count() + tail.chars().count()) as f32
+        + brand::text_w(status, 12.5)
+        + brand::text_w(tail, 12.5)
 }
 
 /// `#chead`: icon, "Synthesis", the status word, the latest prompt (clipped), the context bar and `tail`
@@ -701,7 +704,7 @@ pub fn chat_head(
     motion: bool,
 ) -> Div {
     let label = format!("Latest user prompt: {prompt}");
-    let tw = label.chars().count() as f32 * 7.5;
+    let tw = brand::text_w(&label, 12.5);
     // what else the row holds (icon, "Synthesis", status, rule, context bar, tail, gaps) leaves the slot
     let slot_w = (width - header_fixed(status, tail)).max(0.);
     // `prompt-scroll`: only once a prompt was sent. With motion one copy enters at the slot's right edge, runs
@@ -748,7 +751,7 @@ pub fn chat_head(
         .child(icon("sparkles", 14., hsla(t::ACCENT)))
         .child(
             div()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(hsla(t::ACCENT))
                 .child("Synthesis"),
         )

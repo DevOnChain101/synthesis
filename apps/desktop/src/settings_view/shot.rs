@@ -105,7 +105,7 @@ pub fn render(a: Args) -> Result<(), Err> {
     cx.update(|cx| {
         gpui_component::init(cx);
         crate::ui::register_fonts(cx);
-        crate::theme::apply("JetBrains Mono", cx);
+        crate::theme::apply(cx);
     });
     let (tab, opacity) = (a.tab.clone(), a.opacity);
     crate::theme::set_opacity(opacity.unwrap_or(100));

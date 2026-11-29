@@ -536,7 +536,6 @@ impl WorkerFrame {
                     .px(px(t::S4))
                     .children(v.log.iter().map(|l| {
                         kit::text(t::T1, t::W_REGULAR, t::TEXT)
-                            .font_family(crate::brand::MONO_FONT)
                             .whitespace_normal()
                             .child(l.clone())
                     }))

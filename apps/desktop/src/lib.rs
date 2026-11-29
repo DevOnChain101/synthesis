@@ -25,6 +25,8 @@ pub mod session_warn;
 pub mod settings_view;
 pub mod superagent;
 pub mod term;
+#[cfg(test)]
+mod text_test;
 pub mod theme;
 pub mod trace;
 pub mod tui_view;
