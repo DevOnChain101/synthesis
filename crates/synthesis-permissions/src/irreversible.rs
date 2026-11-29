@@ -1357,7 +1357,12 @@ mod file_tests {
             r#"{"scripts":{"test":"git push"}}"#,
         )
         .unwrap();
-        let d = dir.path().display();
+        // forward slashes on Windows: an unquoted backslash is a shell escape, so a native path in a
+        // command would not name the file
+        let mut d = dir.path().display().to_string();
+        if cfg!(windows) {
+            d = d.replace('\\', "/");
+        }
         for cmd in [
             format!("make -C {d}"),
             format!("x'\\make' -f {d}/Makefile"),
