@@ -14,7 +14,7 @@ use gpui_component::{Icon, IconName, Sizable as _};
 use synthesis_app::provider_cfg::{Draft, Entry, Import};
 use synthesis_cli_ui_render::theme as t;
 use synthesis_config::Protocol;
-use synthesis_config::secrets::{SecretText, api_key_name, reference};
+use synthesis_config::secrets::{SecretText, api_key_name, header_name, reference};
 
 use super::model::{Model, Stored};
 use super::{SettingsView, activates, alpha, badge, btn, card, overlay, ring, small};
@@ -34,6 +34,8 @@ const BUILTIN: [(&str, &str, Protocol); 2] = [
 pub(super) enum Slot {
     Custom,
     Builtin(usize),
+    /// The value of a header of the custom form.
+    Header,
 }
 
 impl Slot {
@@ -41,6 +43,7 @@ impl Slot {
         match self {
             Slot::Custom => "custom",
             Slot::Builtin(i) => BUILTIN[i].0,
+            Slot::Header => "header",
         }
     }
 }
@@ -57,6 +60,8 @@ pub(super) struct Save {
     pub slot: Slot,
     pub draft: Draft,
     pub editing: bool,
+    /// The name the value is saved under.
+    pub name: String,
     pub value: SecretText,
     pub after: After,
 }
@@ -77,7 +82,11 @@ struct Field {
 fn field(slot: Slot, window: &mut Window, cx: &mut Context<SettingsView>) -> Field {
     let input = cx.new(|cx| {
         InputState::new(window, cx)
-            .placeholder("Paste an API key")
+            .placeholder(if slot == Slot::Header {
+                "Paste the header value"
+            } else {
+                "Paste an API key"
+            })
             .masked(true)
     });
     let _sub = cx.subscribe_in(&input, window, move |this, _, ev: &InputEvent, _, cx| {
@@ -97,6 +106,9 @@ fn field(slot: Slot, window: &mut Window, cx: &mut Context<SettingsView>) -> Fie
 pub(super) struct Keys {
     custom: Field,
     builtin: [Field; 2],
+    header: Field,
+    /// The headers of the edited provider whose value is saved, by header name.
+    pub saved_headers: Vec<String>,
     /// The custom form shows the `{env:}` / `{file:}` field instead of the key field.
     pub use_ref: bool,
     /// The saved key of the provider being edited, by name.
@@ -124,6 +136,8 @@ impl Keys {
         Keys {
             custom: field(Slot::Custom, window, cx),
             builtin: [0, 1].map(|i| field(Slot::Builtin(i), window, cx)),
+            header: field(Slot::Header, window, cx),
+            saved_headers: vec![],
             use_ref: false,
             saved: None,
             revealed: None,
@@ -150,12 +164,15 @@ impl Keys {
         self.import_ask = None;
         self.custom = field(Slot::Custom, window, cx);
         self.builtin = [0, 1].map(|i| field(Slot::Builtin(i), window, cx));
+        self.header = field(Slot::Header, window, cx);
     }
 
     /// A new input: the old buffer and its undo history are dropped with it.
     pub fn reset_custom(&mut self, window: &mut Window, cx: &mut Context<SettingsView>) {
         self.hide();
         self.custom = field(Slot::Custom, window, cx);
+        self.header = field(Slot::Header, window, cx);
+        self.saved_headers.clear();
         self.saved = None;
         self.use_ref = false;
     }
@@ -170,6 +187,7 @@ impl Keys {
         match slot {
             Slot::Custom => &self.custom.input,
             Slot::Builtin(i) => &self.builtin[i].input,
+            Slot::Header => &self.header.input,
         }
     }
 
@@ -182,7 +200,7 @@ impl Keys {
     /// An error under the form it came from.
     pub fn fail(&mut self, slot: Slot, e: String, custom: &mut Option<String>) {
         match slot {
-            Slot::Custom => *custom = Some(e),
+            Slot::Custom | Slot::Header => *custom = Some(e),
             Slot::Builtin(i) => self.builtin_error = Some((i, e)),
         }
     }
@@ -250,7 +268,7 @@ impl SettingsView {
             return;
         }
         let ready = m
-            .new_key(&save.draft, save.editing, save.value.clone())
+            .new_key(&save.draft, save.editing, &save.name, save.value.clone())
             .and_then(|key| m.key_store().map(|s| (key, s)));
         let (key, store) = match ready {
             Ok(r) => r,
@@ -323,6 +341,7 @@ impl SettingsView {
                 slot: Slot::Builtin(i),
                 draft,
                 editing: true,
+                name: api_key_name(id),
                 value,
                 after: After::default(),
             },
@@ -448,7 +467,7 @@ impl SettingsView {
         )
     }
 
-    fn delete_key(
+    pub(super) fn delete_key(
         &mut self,
         slot: Slot,
         name: String,
@@ -462,6 +481,7 @@ impl SettingsView {
         };
         self.keys.hide();
         let left = self.keys.left;
+        let name_of = name.clone();
         let job = cx
             .background_executor()
             .spawn(async move { store.delete(&name) });
@@ -479,8 +499,12 @@ impl SettingsView {
                         match slot {
                             Slot::Custom => v.keys.saved = None,
                             Slot::Builtin(i) => v.keys.reset_builtin(i, window, cx),
+                            Slot::Header => v
+                                .keys
+                                .saved_headers
+                                .retain(|h| !name_of.ends_with(&format!("/header/{h}"))),
                         }
-                        v.notice = Some("Deleted the saved key.".into());
+                        v.notice = Some("Deleted the saved value.".into());
                     }
                     Err(e) => v.keys.fail(slot, e, &mut v.prov_error),
                 }
@@ -721,6 +745,43 @@ impl SettingsView {
                 )
                 .into_any_element(),
         );
+        out
+    }
+
+    /// The saved header values of the custom form, and the boxes that add one.
+    pub(super) fn header_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut out: Vec<AnyElement> = vec![
+            small(
+                "Header with a secret value (optional): its value is saved like a key, one per Save",
+                t::MUTED,
+            )
+            .mt(px(6.))
+            .into_any_element(),
+        ];
+        let id = self.prov_editing.clone().unwrap_or_default();
+        for h in &self.keys.saved_headers {
+            let (name, tag) = (header_name(&id, h), format!("header-delete-{h}"));
+            out.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(small(h.clone(), t::TEXT_STRONG))
+                    .child(small(DOTS, t::TEXT_STRONG).flex_1().min_w(px(0.)))
+                    .child(
+                        btn(tag.clone(), "Delete value", false)
+                            .debug_selector(move || tag.clone())
+                            .tab_index(0)
+                            .focus_visible(ring)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
+                                this.delete_key(Slot::Header, name.clone(), w, cx)
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        out.push(Input::new(&self.prov_header_name).into_any_element());
+        out.push(self.key_field(Slot::Header, None, cx));
         out
     }
 

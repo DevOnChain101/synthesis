@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use synthesis_app::mcp::{AddArgs, ScopeArg, add_server, plan, remove_server};
+use synthesis_app::model_cfg::{self, Edit as ModelEdit, Models};
 use synthesis_app::provider_cfg::{
     self, Confirm, Ctx, Draft as ProviderDraft, Entry as ProviderEntry, Import, Preflight,
 };
@@ -23,6 +24,7 @@ use synthesis_settings_ui::{Edit, Field, Kind, Origin, Section, SetError, Settin
 
 /// The Super Agent switch (`synthesis-settings-ui` schema). Written only by the person, after the disclosure.
 pub const ORCHESTRATOR: &str = "synt.orchestrator.enabled";
+pub const PRICING: &str = "synt.pricing";
 
 /// Why the switch cannot be used on this platform (`windows`: native Windows, where outcomes are refused).
 fn orchestrator_platform_lock(windows: bool) -> Option<String> {
@@ -317,6 +319,8 @@ pub enum Change {
     /// One item typed into a list editor.
     Add(String),
     Remove(usize),
+    /// A whole value (the price table).
+    Json(Value),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -423,8 +427,20 @@ pub struct McpForm {
 /// Where the doctor thread leaves its rows (or its timeout).
 type DoctorSlot = Arc<Mutex<Option<Result<Vec<synthesis_app::doctor::Row>, String>>>>;
 
+/// The four prices of a row of `synt.pricing`, as typed (the cache ones may be empty).
+pub const PRICE_KEYS: [&str; 4] = [
+    "input_per_mtok",
+    "output_per_mtok",
+    "cache_read_per_mtok",
+    "cache_write_per_mtok",
+];
+
 pub struct Model {
     pub cfg: Cfg,
+    /// The model choices of the user `synt.json`, or why they cannot be edited here.
+    pub models: Result<Models, String>,
+    /// `provider/model` of the configured and discovered models, for the pickers.
+    pub known_models: Vec<String>,
     /// This computer's saved keys (tests put a fake store here).
     secrets: Secrets,
     pub store: SettingsStore,
@@ -550,6 +566,8 @@ impl Model {
             secrets: Secrets::open(&cfg.home),
             cfg,
             store,
+            models: Ok(Models::default()),
+            known_models: vec![],
             filter: String::new(),
             errors: BTreeMap::new(),
             pending: None,
@@ -772,10 +790,28 @@ impl Model {
                 }
             }
         }
+        self.models = if self.prov_sink.is_some() {
+            Err(PROVIDERS_IN_ENGINE.into())
+        } else {
+            model_cfg::read(&c.home)
+        };
+        self.known_models.clear();
         let h = c.homes();
         match load_config(&c.env, &h, Some(&c.cwd), ProjectTrust::Untrusted) {
             Err(e) => self.mcp_error = Some(e),
             Ok(cfg) => {
+                for (id, p) in &cfg.providers {
+                    let mut ids = p.models.clone().unwrap_or_default();
+                    if let Some(cache) = synthesis_app::models::cache_of(&c.home, id, p) {
+                        ids.extend(cache.models.into_keys());
+                    }
+                    ids.sort();
+                    ids.dedup();
+                    self.known_models
+                        .extend(ids.iter().map(|m| {
+                            synthesis_harness::sanitize_for_display(&format!("{id}/{m}"))
+                        }));
+                }
                 let st = load_settings_with_managed(
                     &LoadContext {
                         cwd: &c.cwd,
@@ -893,7 +929,8 @@ impl Model {
                 range: "name".into(),
             },
             Kind::List(_) => Control::List(self.list_items(&f.key)),
-            Kind::ReadOnly => Control::Static(show_value(value)),
+            // the price table is drawn by its own editor
+            Kind::ReadOnly | Kind::Prices => Control::Static(show_value(value)),
         }
     }
 
@@ -990,6 +1027,7 @@ impl Model {
                 .trim()
                 .parse::<u64>()
                 .map_or(Value::String(t), |n| json!(n)),
+            (Change::Json(v), Kind::Prices) => v,
             (Change::Text(t), Kind::Text) => Value::String(t.trim().into()),
             (Change::Text(t), Kind::Float { .. }) => t
                 .trim()
@@ -1255,12 +1293,13 @@ impl Model {
         &self,
         d: &ProviderDraft,
         editing: bool,
+        name: &str,
         value: SecretText,
     ) -> Result<NewKey, String> {
         let id = d.id.trim();
         Ok(NewKey {
             bind: provider_cfg::binding_of(id, d.protocol, &d.base_url)?,
-            name: synthesis_config::secrets::api_key_name(id),
+            name: name.to_string(),
             draft: d.clone(),
             editing,
             value,
@@ -1283,6 +1322,71 @@ impl Model {
         self.secrets
             .entries()
             .is_ok_and(|e| e.keys().any(|n| n.starts_with(&prefix)))
+    }
+
+    /// Writes a model choice to the user `synt.json`; a new session reads it.
+    pub fn edit_models(&mut self, e: &ModelEdit) -> Result<(), String> {
+        self.providers_writable()?;
+        model_cfg::apply(&self.cfg.home, e)?;
+        self.changed.insert("synt.json models".into());
+        self.refresh_info();
+        Ok(())
+    }
+
+    /// Forgets the model chosen with `/model`, so the default of `synt.json` is used.
+    pub fn use_default_model(&mut self) -> Result<(), String> {
+        self.providers_writable()?;
+        synthesis_config::clear_state_model(&self.cfg.home)
+            .map_err(|e| format!("state.json cannot be written: {}", e.kind()))?;
+        self.changed.insert("synt.json models".into());
+        self.refresh_info();
+        Ok(())
+    }
+
+    /// The rows of `synt.pricing` in the user file.
+    pub fn prices(&self) -> serde_json::Map<String, Value> {
+        self.store
+            .entry(PRICING)
+            .and_then(|e| e.value.as_object().cloned())
+            .unwrap_or_default()
+    }
+
+    /// Adds or changes the row of `model` (`None`: removes it); the write asks first. `prices`
+    /// as typed, in the order of [`PRICE_KEYS`].
+    pub fn set_price(&mut self, model: &str, prices: Option<[String; 4]>) -> Outcome {
+        let mut table = self.prices();
+        let model = model.trim();
+        match prices {
+            None => {
+                table.shift_remove(model);
+            }
+            Some(typed) => {
+                // the long-context fields of a row written by hand stay
+                let mut row = table
+                    .get(model)
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                for (key, text) in PRICE_KEYS.iter().zip(typed) {
+                    let text = text.trim();
+                    if text.is_empty() {
+                        row.shift_remove(*key);
+                    } else {
+                        // not a number: the schema's own message names the field
+                        let v = text.parse::<f64>().ok().filter(|n| n.is_finite());
+                        row.insert((*key).into(), v.map_or(json!(text), |n| json!(n)));
+                    }
+                }
+                table.insert(model.into(), Value::Object(row));
+            }
+        }
+        let table = Value::Object(table);
+        // checked before the question: a confirmation is not asked for a row that cannot be saved
+        if let Err(why) = synthesis_settings_ui::validate_kind(Kind::Prices, &table) {
+            self.errors.insert(PRICING.into(), why);
+            return Outcome::Rejected;
+        }
+        self.change(PRICING, Change::Json(table))
     }
 
     /// Reads every file again: they may have been edited outside the app.
@@ -2082,7 +2186,9 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(m.provider_confirmation(&d), Ok(None));
-        let key = m.new_key(&d, true, SecretText::new(KEY)).unwrap();
+        let key = m
+            .new_key(&d, true, "provider/openai/apiKey", SecretText::new(KEY))
+            .unwrap();
         assert_eq!(key.bind.base_url, "https://api.openai.com/v1");
         let keys = m.key_store().unwrap();
         let name = "provider/openai/apiKey";
@@ -2107,7 +2213,9 @@ mod tests {
         m.save_provider(&draft("acme"), false).unwrap();
         let mut again = draft("acme");
         again.api_key = "{secret:provider/acme/apiKey}".into();
-        let new = m.new_key(&again, false, SecretText::new(KEY)).unwrap();
+        let new = m
+            .new_key(&again, false, "provider/acme/apiKey", SecretText::new(KEY))
+            .unwrap();
         let e = keys.set(&new, true).unwrap_err();
         assert!(e.contains("already exists"), "{e}");
     }

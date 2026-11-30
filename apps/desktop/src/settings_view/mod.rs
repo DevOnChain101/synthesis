@@ -7,6 +7,7 @@
 
 mod keys;
 pub mod model;
+mod models_ui;
 mod nav;
 #[cfg(feature = "shot")]
 pub mod shot;
@@ -24,7 +25,7 @@ use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use synthesis_app::provider_cfg::{Confirm, Draft as ProviderDraft, url_warning};
 use synthesis_cli_ui_render::theme as t;
 use synthesis_config::Protocol;
-use synthesis_config::secrets::{api_key_name, reference};
+use synthesis_config::secrets::{api_key_name, header_name, reference};
 use synthesis_settings_ui::{Kind, Origin, Section};
 
 use crate::theme::hsla;
@@ -255,6 +256,12 @@ pub struct SettingsView {
     prov_headers: Entity<TextareaState>,
     prov_models: Entity<TextareaState>,
     prov_protocol: Protocol,
+    /// The name box of a header with a saved value.
+    prov_header_name: Entity<InputState>,
+    /// `auto`, `bearer` or `x-api-key`.
+    prov_auth: &'static str,
+    /// The model choices' inputs and error.
+    models: models_ui::ModelsUi,
     prov_editing: Option<String>,
     prov_error: Option<String>,
     /// The click-through shown for the form (what the provider will be sent, and where), and the token the
@@ -428,6 +435,10 @@ impl SettingsView {
                 this.reload_from_disk(window, cx);
             }
         }));
+        let prov_header_name = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Header name, for example X-Gate-Key")
+        });
+        let models = models_ui::ModelsUi::new(model.as_ref(), window, cx);
         let prov_headers = area(PROV_HEADERS_HINT, window, cx);
         let prov_models = area(PROV_MODELS_HINT, window, cx);
         let mut view = SettingsView {
@@ -442,6 +453,9 @@ impl SettingsView {
             prov_headers,
             prov_models,
             prov_protocol: Protocol::OpenAi,
+            prov_header_name,
+            prov_auth: "auto",
+            models,
             prov_editing: None,
             prov_error: None,
             prov_confirm: None,
@@ -522,6 +536,7 @@ impl SettingsView {
                 input.update(cx, |s, cx| s.set_value(new, window, cx));
             }
         }
+        self.show_models(window, cx);
         if self.tui_now() != tui {
             self.show_persisted(window, cx);
         }
@@ -762,6 +777,9 @@ impl SettingsView {
             m.cancel();
         } else if let Some(key) = key {
             let out = m.confirm();
+            if key == model::PRICING && out == Outcome::Saved {
+                self.price_saved(window, cx);
+            }
             self.after(&key, out, false, window, cx);
             return;
         }
@@ -802,6 +820,9 @@ impl SettingsView {
         self.prov_confirm = None;
         self.prov_accepted = None;
         self.keys.reset_custom(window, cx);
+        self.prov_auth = "auto";
+        self.prov_header_name
+            .update(cx, |s, cx| s.set_value("", window, cx));
         for i in &self.prov_in {
             i.update(cx, |s, cx| s.set_value("", window, cx));
         }
@@ -827,18 +848,61 @@ impl SettingsView {
             headers: self.prov_headers.read(cx).value().to_string(),
             models: self.prov_models.read(cx).value().to_string(),
             confirmed: String::new(),
-            auth_header: String::new(),
+            auth_header: self.prov_auth.into(),
         };
         let typed = self.keys.typed(keys::Slot::Custom, cx);
+        let header = self.prov_header_name.read(cx).value().trim().to_string();
+        let header_value = self.keys.typed(keys::Slot::Header, cx);
         let mut draft = draft;
+        let id = draft.id.trim().to_string();
         if typed.is_some() {
-            draft.api_key = reference(&api_key_name(draft.id.trim()));
+            draft.api_key = reference(&api_key_name(&id));
         } else if draft.api_key.trim().is_empty()
             && let Some(saved) = &self.keys.saved
         {
             // kept as it is: refused by the engine when the address or protocol changed
             draft.api_key = reference(saved);
         }
+        let refused = match (&typed, &header_value, header.is_empty()) {
+            (Some(_), Some(_), _) => Some(
+                "Save one pasted secret at a time: save the key first, then edit the provider to add the header.",
+            ),
+            (_, Some(_), true) => Some("header: name the header of the pasted value."),
+            (_, None, false) => Some("header: paste the value of the header, or empty its name."),
+            _ => None,
+        };
+        if let Some(why) = refused {
+            self.prov_error = Some(why.into());
+            cx.notify();
+            return;
+        }
+        // the saved header values are kept; a pasted one replaces the line of its name
+        let mut headers = self.keys.saved_headers.clone();
+        if header_value.is_some() {
+            headers.retain(|h| !h.eq_ignore_ascii_case(&header));
+            draft.headers = draft
+                .headers
+                .lines()
+                .filter(|l| {
+                    !l.split_once(':')
+                        .is_some_and(|(h, _)| h.trim().eq_ignore_ascii_case(&header))
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            headers.push(header.clone());
+        }
+        for h in headers {
+            draft.headers = format!(
+                "{}\n{h}: {}",
+                draft.headers,
+                reference(&header_name(&id, &h))
+            );
+        }
+        let pasted = match (typed, header_value) {
+            (Some(value), _) => Some((keys::Slot::Custom, api_key_name(&id), value)),
+            (None, Some(value)) => Some((keys::Slot::Header, header_name(&id, &header), value)),
+            (None, None) => None,
+        };
         let Some(m) = &mut self.model else { return };
         // a reference that is not a SYNT_* variable (or any file) is sent to the host: ask first, again
         // whenever the reference or the host differs from what was accepted
@@ -860,12 +924,13 @@ impl SettingsView {
             Ok(None) => {}
         }
         let editing = editing.is_some();
-        match typed {
-            Some(value) => self.store_key(
+        match pasted {
+            Some((slot, name, value)) => self.store_key(
                 keys::Save {
-                    slot: keys::Slot::Custom,
+                    slot,
                     draft,
                     editing,
+                    name,
                     value,
                     after,
                 },
@@ -895,7 +960,7 @@ impl SettingsView {
                     "Saved provider {id}. Its models are in the model picker of new sessions (TUI and Agent tabs); a session that is open keeps what it loaded."
                 ));
                 match slot {
-                    keys::Slot::Custom => self.prov_clear(window, cx),
+                    keys::Slot::Custom | keys::Slot::Header => self.prov_clear(window, cx),
                     keys::Slot::Builtin(i) => self.keys.reset_builtin(i, window, cx),
                 }
                 if after.test {
@@ -933,6 +998,28 @@ impl SettingsView {
                 };
                 self.keys.use_ref = !reference_text.is_empty();
                 self.keys.saved = saved;
+                self.prov_auth = match d.auth_header.as_str() {
+                    "bearer" => "bearer",
+                    "x-api-key" => "x-api-key",
+                    _ => "auto",
+                };
+                // header lines that hold a saved value are rows, not text
+                let mut saved_headers = vec![];
+                let headers: Vec<&str> = d
+                    .headers
+                    .lines()
+                    .filter(|l| match l.split_once(':') {
+                        Some((h, v)) if v.trim() == reference(&header_name(id, h.trim())) => {
+                            saved_headers.push(h.trim().to_string());
+                            false
+                        }
+                        _ => true,
+                    })
+                    .collect();
+                self.keys.saved_headers = saved_headers;
+                self.prov_header_name
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                let headers = headers.join("\n");
                 for (i, text) in [d.id.as_str(), &d.base_url, reference_text]
                     .into_iter()
                     .enumerate()
@@ -940,7 +1027,7 @@ impl SettingsView {
                     self.prov_in[i].update(cx, |s, cx| s.set_value(text, window, cx));
                 }
                 self.prov_headers
-                    .update(cx, |s, cx| s.set_value(d.headers.as_str(), window, cx));
+                    .update(cx, |s, cx| s.set_value(headers, window, cx));
                 self.prov_models
                     .update(cx, |s, cx| s.set_value(d.models.as_str(), window, cx));
             }
@@ -1469,7 +1556,11 @@ impl SettingsView {
                 .map(|n| small(n, t::MUTED).my(px(4.)).into_any_element())
         };
         match n {
-            Nav::Models => vec![("Providers", self.providers_block(m, cx))],
+            Nav::Models => {
+                let mut blocks = vec![("Providers", self.providers_block(m, cx))];
+                blocks.extend(self.models_blocks(m, cx));
+                blocks
+            }
             Nav::Mcp => vec![("Servers", self.mcp_block(m, cx))],
             Nav::Permissions => note(Section::Guards)
                 .map(|n| ("Sandbox and network", vec![n]))
@@ -2104,10 +2195,59 @@ impl SettingsView {
             .into_any_element(),
         );
         out.extend(self.custom_key_rows(m, cx));
+        out.push(
+            small("How the key is sent (authHeader)", t::MUTED)
+                .mt(px(6.))
+                .into_any_element(),
+        );
+        let mut auth = div()
+            .flex()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(px(9.))
+            .bg(alpha(t::TEXT, 0.07))
+            .w_full();
+        for (value, label) in [
+            ("auto", "Automatic"),
+            ("bearer", "Authorization: Bearer"),
+            ("x-api-key", "x-api-key"),
+        ] {
+            let on = self.prov_auth == value;
+            auth = auth.child(
+                div()
+                    .id(SharedString::from(format!("prov-auth-{value}")))
+                    .debug_selector(move || format!("prov-auth-{value}"))
+                    .tab_index(0)
+                    .focus_visible(ring)
+                    .flex_1()
+                    .flex()
+                    .justify_center()
+                    .py(px(4.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .text_color(hsla(if on { t::TEXT_STRONG } else { t::MUTED }))
+                    .when(on, |d| d.bg(alpha(t::ACCENT, 0.24)))
+                    .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, _, cx| {
+                        if activates(ev) {
+                            this.prov_auth = value;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.prov_auth = value;
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+        out.push(auth.into_any_element());
         out.push(field(
             "Extra headers (optional), one per line: Name: variable name or file path",
             Textarea::new(&self.prov_headers).into_any_element(),
         ));
+        out.extend(self.header_rows(cx));
         out.push(field(
             "Models, one per line: id | display name | context window | max output | effort levels (all but the id optional)",
             Textarea::new(&self.prov_models).into_any_element(),
@@ -2508,7 +2648,8 @@ impl SettingsView {
             let rows = groups
                 .iter()
                 .flat_map(|g| g.rows.iter().map(move |r| (g.section, r)))
-                .filter(|(s, r)| Nav::of(&r.key, *s) == n);
+                // the price table has its own editor below
+                .filter(|(s, r)| Nav::of(&r.key, *s) == n && r.key != model::PRICING);
             for (_, r) in rows {
                 match cards.iter_mut().find(|(g, _)| *g == r.group) {
                     Some((_, v)) => v.push(r),
@@ -2559,9 +2700,11 @@ impl SettingsView {
                 if info.is_empty() {
                     continue;
                 }
-                body = body
-                    .child(self.heading(&titled(title), first))
-                    .child(card().p(px(14.)).children(info));
+                let mut card = card().p(px(14.)).gap(px(4.)).children(info);
+                if title == "Model prices" {
+                    card = card.debug_selector(|| format!("row-{}", model::PRICING));
+                }
+                body = body.child(self.heading(&titled(title), first)).child(card);
                 first = false;
             }
             if first && !searching {
@@ -3664,5 +3807,215 @@ mod tests {
                 );
             })
         });
+    }
+
+    #[gpui::test]
+    fn model_choices_are_written_picked_and_errors_name_the_field(cx: &mut TestAppContext) {
+        use super::models_ui::Field;
+        use synthesis_app::model_cfg::Edit as ModelEdit;
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::apply(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let c = cfg(dir.path());
+        let home = c.home.clone();
+        std::fs::write(
+            home.join("synt.json"),
+            serde_json::json!({"$schema": synthesis_config::SCHEMA_V1, "providers": {"acme": {
+                "type": "openai", "baseURL": "https://llm.example.com/v1",
+                "apiKey": "{env:SYNT_ACME}", "models": ["big", "small"]}}})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("state.json"),
+            r#"{"model":"acme/old","effort":"low"}"#,
+        )
+        .unwrap();
+        let (ent, v) = cx.add_window_view(|window, cx| SettingsView::new(window, cx, Ok(c), 0.));
+        v.simulate_resize(size(px(1000.), px(900.)));
+        v.run_until_parked();
+        let act =
+            |v: &mut VisualTestContext,
+             f: &dyn Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>)| {
+                v.update(|w, cx| ent.update(cx, |s, cx| f(s, w, cx)));
+                v.run_until_parked();
+            };
+        // the editors sit under the providers: scroll to an element before clicking it
+        let reach = |v: &mut VisualTestContext, sel: &'static str| {
+            let (at, area) = (b(v, sel), b(v, "settings-scroll"));
+            let off = area.center().y - at.center().y;
+            v.update(|_, cx| {
+                ent.update(cx, |s, cx| {
+                    let now = s.scroll.offset();
+                    s.scroll.set_offset(gpui::point(now.x, now.y + off));
+                    cx.notify();
+                })
+            });
+            v.run_until_parked();
+            click(v, sel);
+            v.run_until_parked();
+        };
+        let json = || -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(home.join("synt.json")).unwrap()).unwrap()
+        };
+        reach(v, "pick-Default");
+        reach(v, "opt-Default-0");
+        assert_eq!(json()["model"], "acme/big");
+        // the model of /model still wins until the person says otherwise
+        reach(v, "use-default-model");
+        let state = std::fs::read_to_string(home.join("state.json")).unwrap();
+        assert!(!state.contains("acme/old") && state.contains("low"));
+        // a refused value stays in the box, names the field and is not written
+        act(v, &|s, w, cx| {
+            s.set_text_for_test(Field::MaxTokens, "lots", w, cx);
+            s.commit_model(Field::MaxTokens, w, cx);
+        });
+        assert!(v.debug_bounds("models-error").is_some());
+        ent.read_with(v, |s, cx| {
+            assert!(
+                s.models
+                    .error
+                    .as_ref()
+                    .unwrap()
+                    .starts_with("max output tokens")
+            );
+            assert_eq!(
+                s.models.input(Field::MaxTokens).read(cx).value().as_ref(),
+                "lots"
+            );
+        });
+        assert!(json().get("maxTokens").is_none());
+        for (field, model) in [
+            (Field::Fallback, "acme/small"),
+            (Field::Fallback, "acme/big"),
+        ] {
+            act(v, &|s, w, cx| s.set_text_for_test(field, model, w, cx));
+            reach(v, "fallback-add");
+        }
+        reach(v, "fallback-up-1");
+        assert_eq!(
+            json()["fallback"],
+            serde_json::json!(["acme/big", "acme/small"])
+        );
+        act(v, &|s, _, cx| {
+            assert!(s.edit_models(ModelEdit::Alias("opus".into(), "acme/big".into()), cx));
+        });
+        assert_eq!(json()["aliases"]["opus"], "acme/big");
+        ent.read_with(v, |s, _| {
+            assert!(s.model.as_ref().unwrap().restart_pending() > 0)
+        });
+        // a price asks first; cancelled it writes nothing, confirmed it writes the row
+        act(v, &|s, w, cx| {
+            for (f, t) in [
+                (Field::PriceModel, "acme/big"),
+                (Field::PriceIn, "1.5"),
+                (Field::PriceOut, "6"),
+            ] {
+                s.set_text_for_test(f, t, w, cx);
+            }
+        });
+        reach(v, "price-add");
+        assert!(v.debug_bounds("confirm").is_some());
+        assert!(!home.join("settings.json").exists());
+        act(v, &|s, w, cx| s.confirm(true, w, cx));
+        let settings = std::fs::read_to_string(home.join("settings.json")).unwrap();
+        assert!(
+            settings.contains("acme/big") && settings.contains("1.5"),
+            "{settings}"
+        );
+        // without an output price the field is named and nothing changes
+        act(v, &|s, w, cx| {
+            s.set_text_for_test(Field::PriceModel, "acme/small", w, cx);
+            s.set_text_for_test(Field::PriceIn, "1", w, cx);
+        });
+        reach(v, "price-add");
+        ent.read_with(v, |s, _| {
+            assert!(s.models.error.as_ref().unwrap().contains("output_per_mtok"));
+            assert!(s.model.as_ref().unwrap().pending.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn a_header_value_is_pasted_saved_and_the_auth_header_chosen(cx: &mut TestAppContext) {
+        use super::keys::Slot;
+        use synthesis_config::secrets::Secrets;
+        const VALUE: &str = "fake-gate-value-0123456789abcdef";
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::apply(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let c = cfg(dir.path());
+        let home = c.home.clone();
+        let (ent, v) = cx.add_window_view(|window, cx| SettingsView::new(window, cx, Ok(c), 0.));
+        v.simulate_resize(size(px(1000.), px(900.)));
+        let secrets = Secrets::with_store(&home, Ok(keyring_core::mock::Store::new().unwrap()));
+        let act =
+            |v: &mut VisualTestContext,
+             f: &dyn Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>)| {
+                v.update(|w, cx| ent.update(cx, |s, cx| f(s, w, cx)));
+                v.run_until_parked();
+            };
+        act(v, &|s, _, _| {
+            s.model.as_mut().unwrap().use_secrets(secrets.clone())
+        });
+        act(v, &|s, w, cx| {
+            for (i, text) in ["gate", "https://gw.example.com/v1"].iter().enumerate() {
+                s.prov_in[i].update(cx, |st, cx| st.set_value(*text, w, cx));
+            }
+            s.prov_auth = "x-api-key";
+            s.prov_header_name
+                .update(cx, |st, cx| st.set_value("X-Gate", w, cx));
+            s.keys
+                .input(Slot::Header)
+                .update(cx, |st, cx| st.set_value(VALUE, w, cx));
+            s.prov_save(w, cx);
+        });
+        assert_eq!(ent.read_with(v, |s, _| s.prov_error.clone()), None);
+        let file = || std::fs::read_to_string(home.join("synt.json")).unwrap();
+        assert!(file().contains("{secret:provider/gate/header/X-Gate}"));
+        assert!(file().contains("x-api-key") && !file().contains(VALUE));
+        assert_eq!(
+            secrets
+                .reveal("provider/gate/header/X-Gate")
+                .unwrap()
+                .expose(),
+            VALUE
+        );
+        // editing: the saved header is a row, not text; saving again keeps it
+        act(v, &|s, w, cx| s.prov_edit("gate", w, cx));
+        ent.read_with(v, |s, cx| {
+            assert_eq!(s.keys.saved_headers, ["X-Gate"]);
+            assert_eq!(s.prov_headers.read(cx).value().as_ref(), "");
+            assert_eq!(s.prov_auth, "x-api-key");
+            assert!(s.keys.typed(Slot::Header, cx).is_none());
+        });
+        act(v, &|s, w, cx| s.prov_save(w, cx));
+        assert_eq!(ent.read_with(v, |s, _| s.prov_error.clone()), None);
+        assert!(file().contains("{secret:provider/gate/header/X-Gate}"));
+        // a value without a name, or two pasted secrets at once, are not saved
+        act(v, &|s, w, cx| {
+            s.prov_edit("gate", w, cx);
+            s.keys
+                .input(Slot::Header)
+                .update(cx, |st, cx| st.set_value("another-fake-value-000", w, cx));
+            s.prov_save(w, cx);
+        });
+        assert!(ent.read_with(v, |s, _| s.prov_error.clone()).is_some());
+        assert_eq!(secrets.entries().unwrap().len(), 1);
+        // deleting the value takes its reference away
+        act(v, &|s, w, cx| {
+            s.prov_edit("gate", w, cx);
+        });
+        v.update(|w, cx| {
+            ent.update(cx, |s, cx| {
+                s.delete_key(Slot::Header, "provider/gate/header/X-Gate".into(), w, cx)
+            })
+        });
+        v.run_until_parked();
+        assert!(secrets.entries().unwrap().is_empty() && !file().contains("X-Gate"));
+        ent.read_with(v, |s, _| assert!(s.keys.saved_headers.is_empty()));
     }
 }

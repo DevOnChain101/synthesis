@@ -156,4 +156,36 @@ mod tests {
         let seen = sink.redact(&format!("{ONE} {TWO}"));
         assert_eq!(seen, "[REDACTED:secret] [REDACTED:secret]");
     }
+
+    #[test]
+    fn a_saved_header_value_is_masked_and_a_missing_one_is_named() {
+        use synthesis_config::secrets::{header_name, reference};
+        const VALUE: &str = "fake-saved-header-value-0000";
+        let d = tempfile::tempdir().unwrap();
+        let secrets = Secrets::with_store(d.path(), Err("test".into()));
+        let name = header_name("gw", "X-Gate");
+        let bind = Binding::provider("gw", "https://x.example/", "openai");
+        secrets
+            .set(&name, &SecretText::new(VALUE), &bind, true)
+            .unwrap();
+        std::fs::write(
+            d.path().join("synt.json"),
+            serde_json::json!({"$schema": "config.json/v1", "providers": {"gw": {"headers": {
+                "X-Gate": reference(&name), "X-Gone": reference(&header_name("gw", "X-Gone"))}}}})
+            .to_string(),
+        )
+        .unwrap();
+        let env = synthesis_config::Env::default();
+        let user = synthesis_config::load_config(&synthesis_config::LoadContext {
+            cwd: &d.path().join("ws"),
+            synthesis_home: d.path(),
+            user_home: d.path(),
+            env: &env,
+        })
+        .unwrap();
+        let (_, found) = Watch::open(secrets, &user);
+        assert_eq!(found.values, [VALUE]);
+        assert_eq!(found.unmasked.len(), 1);
+        assert!(found.unmasked[0].contains("X-Gone"));
+    }
 }

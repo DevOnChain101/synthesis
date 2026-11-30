@@ -1,7 +1,9 @@
 //! "Save into secure storage" (docs/specs/settings-ui.md 3.8): a key the person already has in an
 //! environment variable, a file or the legacy `auth.json` is copied into the saved keys, bound to
-//! the provider's current address, and `synt.json` then refers to it. The source is read only on
-//! that click, and is never changed or removed. Not reachable over any protocol.
+//! the provider's current address, and `synt.json` then refers to it. A variable's or a file's
+//! content is read only on that click (the plan before it checks that it is there; `auth.json` is
+//! parsed to find the provider's entry). The source is never changed or removed. Not reachable
+//! over any protocol.
 
 use std::path::PathBuf;
 

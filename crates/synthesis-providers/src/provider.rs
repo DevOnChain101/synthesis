@@ -297,7 +297,8 @@ impl ProviderSpec {
         }
         // User headers last: they may override anthropic-version or add anthropic-beta.
         for (k, v) in &self.headers {
-            put(header(k, v, false)?);
+            // a user header may hold a secret: kept out of `Debug` output and header tables
+            put(header(k, v, true)?);
         }
         let ep = Endpoint {
             client: build_client(env, net)?,
@@ -582,5 +583,29 @@ mod tests {
             ProviderSpec::from_config("gw", &saved, Some(&cred(CredentialKind::Api, "sk-ant-9")))
                 .unwrap();
         assert_eq!(s.protocol, Protocol::OpenAi);
+    }
+
+    #[test]
+    fn a_saved_header_that_was_not_read_stops_the_client() {
+        let mut p = Provider {
+            no_auth: Some(true),
+            ..Provider::default()
+        };
+        p.saved_headers = Some(
+            [(
+                "X-Gate".to_string(),
+                "provider/gw/header/X-Gate".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let e = ProviderSpec::from_config("gw", &p, None).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Auth);
+        p.headers = Some(
+            [("x-gate".to_string(), "value".to_string())]
+                .into_iter()
+                .collect(),
+        );
+        assert!(ProviderSpec::from_config("gw", &p, None).is_ok());
     }
 }

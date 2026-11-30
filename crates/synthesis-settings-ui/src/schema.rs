@@ -106,6 +106,8 @@ pub enum Kind {
     Text,
     /// An object or list the UI shows but never writes.
     ReadOnly,
+    /// `synt.pricing`: `{"<provider/model>" or "<model>": {input_per_mtok, output_per_mtok, ...}}`.
+    Prices,
 }
 
 /// Which files the loader reads the key from.
@@ -296,8 +298,9 @@ impl SettingsSchema {
                 .shown("decides which domains a login may browse; edit settings.json by hand"),
             Field::new("synt.browser.approved", Execution, "Browser pre-approvals", ReadOnly)
                 .shown("pre-approves logins for unattended runs; edit settings.json by hand"),
-            Field::new("synt.pricing", Execution, "Model prices", ReadOnly)
-                .shown("a table keyed by provider/model; edit settings.json by hand"),
+            Field::new("synt.pricing", Execution, "Model prices", Prices)
+                .help("USD per million tokens, keyed by provider/model (or model). A model with no row uses the built-in price, if there is one.")
+                .edit(Edit::Confirm("prices decide what the spend limits count")),
             Field::new("env", Execution, "Command environment", ReadOnly).scope(Scope::Layered)
                 .shown("variables for Bash, hooks and verification; secret-shaped names are refused by the loader, edit settings.json by hand"),
             // ---- GUARDS
@@ -629,5 +632,43 @@ pub fn validate_kind(kind: Kind, v: &Value) -> Result<(), String> {
             _ => Err("must be a name of up to 255 characters, not starting with `-`".into()),
         },
         Kind::ReadOnly => Err("is read-only".into()),
+        Kind::Prices => validate_prices(v),
     }
+}
+
+/// The rows the engine can use: it ignores a row with a wrong number, so none is written.
+fn validate_prices(v: &Value) -> Result<(), String> {
+    let rows = v.as_object().ok_or("must be a table of prices by model")?;
+    for (model, row) in rows {
+        let named = !model.is_empty() && model.len() <= 200 && !model.chars().any(char::is_control);
+        let row = row
+            .as_object()
+            .filter(|_| named)
+            .ok_or("every row needs a model name and its prices")?;
+        let number = |k: &str, min: f64| match row.get(k) {
+            None => Ok(false),
+            Some(x) => match x.as_f64().filter(|n| n.is_finite() && *n >= min) {
+                Some(_) => Ok(true),
+                None => Err(format!("{model}: {k} must be a number of at least {min}")),
+            },
+        };
+        for k in ["input_per_mtok", "output_per_mtok"] {
+            if !number(k, 0.0)? {
+                return Err(format!("{model}: {k} is required"));
+            }
+        }
+        for k in ["cache_read_per_mtok", "cache_write_per_mtok"] {
+            number(k, 0.0)?;
+        }
+        for k in ["long_input_mult", "long_output_mult"] {
+            number(k, 1.0)?;
+        }
+        if row
+            .get("long_above_tokens")
+            .is_some_and(|t| t.as_u64().is_none())
+        {
+            return Err(format!("{model}: long_above_tokens must be a whole number"));
+        }
+    }
+    Ok(())
 }

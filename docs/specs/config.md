@@ -145,7 +145,14 @@ Implementation notes (slice 1, where the code is narrower or differs from the te
 - Every saved key (index entries and the user config's references) is read at session start, and again when the index changes,
   and registered with the session redactor; those values are never used for a request. A key that cannot be read is named in a
   warning and only the built-in patterns apply to it.
-- `{secret:}` resolves for `apiKey` and `authToken` only (header values: slice 3). A name is `provider/<id>/apiKey` (`A-Za-z0-9._/-`).
+- `{secret:}` resolves for `apiKey`, `authToken` and header values (`headers.<Name>`). A name is `provider/<id>/apiKey` or
+  `provider/<id>/header/<Name>` (`A-Za-z0-9._/-`). Loading reads no value: a header value is read, with the same binding check,
+  where a provider client is built (`with_saved_headers`); one that cannot be used is an error, and a client built without it
+  is refused. A layer that sets `headers` replaces the saved ones too; a `SYNT_CUSTOM_HEADERS` value of the same name wins.
+- Import (desktop only, no protocol method): an `{env:}` / `{file:}` key or an `auth.json` entry is copied into the saved keys,
+  bound to the provider's address, after a dialog that names the source and the host; the source is not changed. An `auth.json`
+  token keeps being sent as Bearer (`authHeader: "bearer"`).
+- `fallbackReprobeMinutes` of the user file is now read (it was dropped by the loader before).
 - The binding is checked when the credential is used (`synthesis_config::try_credential`), against the provider as every layer and
   `SYNT_BASE_URL` leave it. A saved key that cannot be used is an error: `auth.json` is not sent in its place. A saved key never
   changes the protocol (an `sk-ant-` prefix does not).
