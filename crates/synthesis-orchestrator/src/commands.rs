@@ -5,8 +5,9 @@
 //! that races either one finds the decision already `expired` or `invalidated` and is `stale`:
 //! an expired decision is never approved. A person's answer may ask to be held for a few seconds
 //! (`hold_ms`): it stays `queued` until then, and `command.revert` (Undo) cancels it. Reverts are
-//! applied first in every cycle, and nothing already applied is ever reverted. [`apply_lifecycle`] applies `outcome.start|pause|resume|
-//! cancel|ack` the same way; a kind nobody here knows stays `queued`.
+//! applied first in every cycle, and nothing already applied is ever reverted. [`apply_lifecycle`]
+//! applies `outcome.start|pause|resume|cancel|ack` the same way; a kind nobody here knows stays
+//! `queued`.
 //!
 //! `outcome.contract.revise` (an `edit_scope` answer, B4) stores a revised contract as the next
 //! version, unapproved. Approving it (`outcome.contract.approve`, bound to its hash) is what moves

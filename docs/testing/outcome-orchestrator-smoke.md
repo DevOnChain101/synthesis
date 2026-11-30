@@ -95,6 +95,16 @@ synt outcome inspect ID --tab evidence; synt outcome events ID
 
 Expect: `create` prints the id and the approve command; `approve` ends `done`; `status --json` is one object with `"schema": 1`; `resolve` without `--choice` prints the card and exits 2 without sending anything; with a stale revision or hash it exits 2 and sends nothing; a second answer to the same decision exits 1. With outcomes off every command exits 2 saying so and starts no process. `enable --yes` prints the integrity disclosure after the schema line, and `--json` carries `disclosure: {id, text}`. For `--watch`, answer a decision from a second terminal: the first shows the card again as approved (on the push hint; at the latest after 60 s). A worker only does real work with a provider configured; without one the attempt fails and the outcome blocks, which is expected here.
 
+### Held answers and Undo (approvals P3)
+
+| Symptom | What to do |
+|---|---|
+| Undo says "too late" | `synt outcome queue --history ID` shows the applied record; pause or cancel the outcome (an applied answer is never reverted) |
+| An answer did not apply | `synt outcome events ID`: the command's `command.finished` state (`stale`: it expired, moved or the outcome ended while held; `denied` with `reverted`: Undo). While held it is `queued` with `held_until` |
+| An answer applied right after a restart | The hold counts from when the answer was stored, so one that ran out while no orchestrator was running applies on the first cycle |
+| Answers stay `queued` long past the hold | The host clock was set back, or no orchestrator is running |
+| Turn the window off or change it | `synt.approvals.undo_seconds` (0 to 30) in the user or managed settings; `synt doctor` prints the value in force |
+
 ## What is covered by automated tests instead
 
 ```sh
