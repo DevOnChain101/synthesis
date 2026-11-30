@@ -52,13 +52,13 @@ of the TUI design, in this repo, running the Rust engine in process.
   the bounded process runner `imgclip::RealExec` that `project` runs git with) and on
   `synthesis-harness` (only `sanitize_for_display`); moving both into a small base crate is follow-up.
 - `theme.rs` reads the CLI's own tokens (`synthesis-cli-ui-render::theme`), so palette changes land in
-  both UIs at once. Fonts: Inter for the whole app (see "Typography" below) and Fira Code Regular as its fallback, SIL OFL, licences in
+  both UIs at once. Fonts: Google Sans and Fira Code, bundled (see "Typography" below), SIL OFL, licences in
   `apps/desktop/assets/fonts/*-OFL.txt`; icons: Lucide through `gpui-kit-assets`.
 - Pins (exact): `gpui-pre =0.3.10` (the maintainers' snapshot of Zed's gpui), `gpui-component =0.8.1`,
   `gpui-pre-platform =0.3.10` with `font-kit`, `gpui-kit-assets =0.8.1`; macOS adds `gpui-pre-apple`
   with `runtime_shaders` (Command Line Tools only, no Xcode). Never mix with a git `gpui`.
 - `gpui-base =0.8.1` is vendored in `crates/gpui-base` (`[patch.crates-io]`) with small hooks: the colour and weight
-  of `**bold**`, a centred table head, and the font of preformatted ranges in markdown code blocks. On the next
+  of `**bold**` and a centred table head. On the next
   gpui-component / gpui-base bump re-apply them: `crates/gpui-base/VENDORED.md`.
 - Emphasis in chat (owner decision 2026-11-29; replaces the light-accent bold of 2026-11-24): `assistant_style` shows
   `**bold**` Medium in the strong text colour, headings SemiBold in that colour, table headers Medium. Speaker names,
@@ -146,26 +146,34 @@ Running lists; without an argument it shows the current title and the usage. `/f
 assistant, result and notices stay). `/permissions allow|remove RULE` edits the rules of this session only
 (`is_well_formed_rule`, nothing is written to settings, as in the CLI; `remove` also drops deny/ask entries).
 
-Typography (owner decision 2026-11-29; it overrides the "pixel-matched to `cli.html`" rule for typography only, the
-CLI app keeps the terminal's own font): the whole desktop app is set in Inter: TUI view, Super Agent, Settings, chat,
-code blocks, diff, file viewer, explorer, popups and the terminal pane. `brand::ui_font()` switches `tnum` on
-(digits of one width) and `calt` off (code is drawn as written).
-- Fira Code Regular stays for what Inter cannot do (`brand::mono_ranges`): the leading spaces of a preformatted line
-  (0.6 em each, so indentation reads as in a monospace; the text and what is copied are unchanged) and, whole, a line
-  that is part of a drawing (box or block characters, a `|...|` or `+-...+` row), so those columns line up.
-- Columns made only of spaces inside a line (`ls -l`, aligned comments, a space-padded table without rules) do not
-  line up: text is proportional. App lists that padded with spaces use ` \u{b7} ` separators instead.
-- Fitting without a window uses Inter's own advances (`brand::text_w`); the file viewer hit-tests the shaped line
-  (`filesel::shape`).
-- Terminal pane: cells 9 x 17 px, Inter 12 px, each glyph centred in its cell (two for a wide character), drawn
-  smaller when its ink is wider (`W`, `@` and a few more); box and block characters are Fira Code at the size whose advance is the cell.
-- Weights: Regular, Medium and SemiBold are bundled; Bold resolves to SemiBold. No italic is bundled: italic text
-  draws upright.
+Typography (owner decision 2026-11-30; replaces "Inter for the whole app" of 2026-11-29, which spaced the terminal's
+letters oddly; it overrides the "pixel-matched to `cli.html`" rule for typography only, the CLI app keeps the
+terminal's own font). Three roles:
+- Chat prose and all interface text: Google Sans (`brand::UI_FONT`), bundled as the variable font and its italic
+  (axes `wght` 400-700, `opsz`, `GRAD`). `brand::ui_font()` switches `tnum` on (digits of one width) and `calt` off.
+  macOS loads only the default instance of a bundled variable font, so there the weights 500 and 600 draw as 400
+  (italic is real); see "Known limit" below.
+- Code and commands everywhere (chat code blocks and inline code, command boxes and cards, ask-card command lines,
+  diffs, the file viewer, tool and check output, quoted lines; TUI view and Super Agent): Fira Code
+  (`brand::CODE_FONT`, Regular, Medium and Bold), without ligatures (it inherits `calt` off, so a command to approve
+  reads character by character). `syntax::code`, `SelText::code` or `font_family(CODE_FONT)`; markdown reads the
+  theme's mono family. A chat notice is set as code when it was laid out for a monospace (an indented line or a box
+  drawing, `chat::preformatted`).
+- Terminal pane: the system's monospace (`term_pane::term_font`): macOS Menlo; Windows Cascadia Mono, else
+  Consolas; Linux the first installed of DejaVu Sans Mono, Liberation Mono, Noto Sans Mono; Fira Code when none is.
+  The cell is that face's advance by its line height (ascent + descent, rounded down) at 13 px; a wide character
+  takes two cells; block elements (U+2580-259F) are drawn as quads so they fill the cell; installed Nerd Fonts are
+  the fallback for icon glyphs.
+- Fitting without a window uses Google Sans's own advances (`brand::text_w`, `brand::char_em`) for interface text and
+  `brand::CODE_EM` (0.6) for code; the file viewer hit-tests the shaped line (`filesel::shape`).
+- Known limit (macOS): Core Text through GPUI's `add_fonts` registers one face per bundled file, the default
+  instance. Weights need either static Medium/SemiBold files (a download the owner has to approve) or instancing
+  them from the variable font.
 - `design_tests` keeps `cli.html`'s panel rectangles (their text is laid out by gpui's test shaper); the terminal grid
-  test now expects 9 px cells. The real shaper is tested through `text_test`.
+  test checks whole cells of the system face. The real shaper is tested through `text_test`.
 
 TUI view (`src/tui_view/`), rebuilt 1:1 on the owner's design `~/Vibe/synthesis-cli-ui/cli.html` (owner decision
-2026-11-07, "dung lai dung cli.html"): geometry is the design's, and so are the type sizes (12.5px / 1.55; the face is Inter, see
+2026-11-07, "dung lai dung cli.html"): geometry is the design's, and so are the type sizes (12.5px / 1.55; the faces are in
 "Typography"; panels radius 8, the height tiers (column breakpoints: see the column rule below) 750/610/860, the `fitRight` rules, the
 topology modes A, B and T), only the colours are the platinum tokens. Panels: top bar; left Workspace, Running,
 Session, Tools & Skills, Recent Activity, User Prompt; centre header (status, latest prompt, context bar, folder,
