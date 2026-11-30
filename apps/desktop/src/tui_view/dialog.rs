@@ -55,10 +55,7 @@ impl TuiView {
         let border = self.attention_colour().unwrap_or_else(|| hsla(t::ACCENT));
         // Enter is armed: nothing in the prompt, the first frame drawn (`refresh`) and the arming delay over
         let enter_ready = lu.live.dialogs.first().is_some_and(|d| {
-            !self.auto_ready.is_empty()
-                && self.auto_ready == d.ready_id()
-                && now_ms() >= d.armed_until
-                && lu.prompt.read(cx).value().is_empty()
+            self.asks.ready(d) && now_ms() >= d.armed_until && lu.prompt.read(cx).value().is_empty()
         });
         crate::widgets::dialog::dock(
             &lu.live,
@@ -69,15 +66,7 @@ impl TuiView {
             ((self.win_h * 0.4).clamp(150., 420.), self.win_h),
             // a press on the panel engages it: Enter and digits answer from then on
             (
-                Box::new(cx.listener(|this, _, _, cx| {
-                    if let Some(lu) = &mut this.live
-                        && let Some(d) = lu.live.dialogs.first_mut()
-                    {
-                        d.engaged = true;
-                        lu.dirty = true;
-                    }
-                    cx.notify();
-                })),
+                Box::new(cx.listener(|this, _, _, cx| this.embed_engage(cx))),
                 enter_ready,
             ),
         )
@@ -122,7 +111,7 @@ impl TuiView {
     pub(super) fn click_option(&mut self, i: usize, cx: &mut Context<Self>) {
         let Some(lu) = &mut self.live else { return };
         let now = now_ms();
-        let action = lu.live.pick(i, now).and_then(|k| lu.live.answer(&k, now));
+        let action = crate::session::asks::click(&mut lu.live, i, now);
         lu.dirty = true;
         cx.notify();
         if let Some(a) = action {

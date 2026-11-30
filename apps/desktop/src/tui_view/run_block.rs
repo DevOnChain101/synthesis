@@ -1,59 +1,18 @@
-//! The fenced blocks of an assistant message in the chat: the TUI view's side of `widgets::codeblock`. Copy is
-//! the widget's own; Run in terminal is decided here: a real click through `codeblock::Gate` (armed after the
-//! block is drawn whole, a second click for a multi-line or risky command), and only then the command goes to
-//! the person's shell. The terminal's output never goes back to the engine.
+//! The fenced blocks of an assistant message in the chat: the surface side of `session::run`, which decides what
+//! Run says and whether a click counts. Copy is the widget's own; here an approved command goes to the person's
+//! shell. The terminal's output never goes back to the engine.
 
-use std::hash::{Hash as _, Hasher as _};
-
-use gpui::{AnyElement, ClickEvent, Context, IntoElement as _};
-use synthesis_view::codeblock::{self as cb, Need, Press};
-use synthesis_view::convo::Item;
+use gpui::{AnyElement, ClickEvent, Context, IntoElement as _, WeakEntity};
+use synthesis_view::codeblock::{self as cb, Press};
 
 use super::{ChatTab, TuiView, WantTerminal, chat};
+use crate::session::run::{self, Button};
 use crate::widgets::codeblock::{self as ui, RunUi};
 
 impl TuiView {
-    fn gate_ms(&self) -> u64 {
-        self.epoch.elapsed().as_millis() as u64
-    }
-
-    /// Why Run cannot open a shell here (`None`: it can).
-    fn run_blocked(&self) -> Option<&'static str> {
-        let Some(e) = self.live.as_ref().and_then(|l| l.live.engine.as_ref()) else {
-            return Some("session starting");
-        };
-        (e.is_remote() && !(e.remote_distro.is_some() && e.remote_cwd.is_some()))
-            .then_some("no shell for this engine")
-    }
-
-    /// Nothing streams anywhere in the chat and no turn runs.
-    fn chat_quiet(&self) -> bool {
-        self.live.as_ref().is_some_and(|l| {
-            let c = &l.live.view.convo;
-            !c.running
-                && !c.items.iter().any(|i| {
-                    matches!(
-                        i,
-                        Item::Assistant {
-                            streaming: true,
-                            ..
-                        }
-                    )
-                })
-        })
-    }
-
-    /// The transcript was drawn with this scroll offset, height, row count and width (see `Gate::layout`).
+    /// The transcript was drawn with this scroll offset, height and row count.
     pub(super) fn note_chat_shape(&self, at: f32, max: f32, rows: usize) {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (
-            at.round() as i64,
-            max.round() as i64,
-            rows,
-            self.centre_w.round() as i64,
-        )
-            .hash(&mut h);
-        self.gate.borrow_mut().layout(h.finish(), self.gate_ms());
+        self.run.layout(at, max, rows, self.centre_w);
     }
 
     /// An assistant message: its prose as markdown and each fenced block as its own section. `None` when the text
@@ -71,50 +30,11 @@ impl TuiView {
         if !ui::has_blocks(&segs) {
             return None;
         }
-        let now = self.gate_ms();
-        let blocked = self.run_blocked();
-        let bracketed = self.term.as_ref().and_then(|p| p.read(cx).bracketed());
         let mut prose = |i: usize, s: String| {
             chat::AssistantMd::new(gpui::SharedString::from(format!("assistant-{idx}-{i}")), s)
                 .into_any_element()
         };
-        let mut run = |_: usize, b: &cb::Block, cmd: &str| {
-            let k = cb::key(cmd);
-            self.gate.borrow_mut().drawn(k, now, b.closed && !streaming);
-            let off = |why: &str| RunUi {
-                label: format!("Run unavailable: {why}").into(),
-                warn: false,
-                on_click: Box::new(|_, _, _| {}),
-                on_hover: None,
-            };
-            if let Some(why) = blocked {
-                return Some(off(why));
-            }
-            // a many-line command goes as one bracketed paste; a shell that does not take it gets Copy only
-            if cmd.contains('\n') && bracketed == Some(false) {
-                return Some(off("this shell has no bracketed paste"));
-            }
-            let need = self
-                .gate
-                .borrow()
-                .confirming(k, now)
-                .then_some(Need::of(cmd, tainted));
-            let (cmd, block) = (cmd.to_string(), b.clone());
-            let this = cx.entity();
-            Some(RunUi {
-                label: need.map_or("Run in terminal".into(), |n| n.label().into()),
-                warn: need.is_some_and(Need::warn),
-                on_click: Box::new(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                    this.run_command(&block, &cmd, (streaming, tainted, true), ev, cx)
-                })),
-                on_hover: Some(Box::new(move |on, _, cx| {
-                    this.update(cx, |t, _| {
-                        let now = t.gate_ms();
-                        t.gate.borrow_mut().hovered(k, *on, now)
-                    })
-                })),
-            })
-        };
+        let mut run = self.runner(cx.weak_entity(), (streaming, tainted, true), cx);
         Some(
             ui::message(
                 &format!("assistant-{idx}"),
@@ -127,28 +47,62 @@ impl TuiView {
         )
     }
 
-    /// A click on Run of a command block (the gate decides; see `codeblock::Gate`).
+    /// The Run button of each command block, with the click handlers bound to the view `this` (which owns the shell
+    /// and the gate).
+    fn runner<'a>(
+        &'a self,
+        this: WeakEntity<Self>,
+        flags: (bool, bool, bool),
+        cx: &gpui::App,
+    ) -> impl FnMut(usize, &cb::Block, &str) -> Option<RunUi> + use<'a> {
+        let (streaming, tainted, _) = flags;
+        let now = self.run.now();
+        let blocked = run::blocked(self.live.as_ref().map(|l| &l.live));
+        let bracketed = self.term.as_ref().and_then(|p| p.read(cx).bracketed());
+        move |_: usize, b: &cb::Block, cmd: &str| {
+            let k = cb::key(cmd);
+            let button = self
+                .run
+                .button(b, cmd, (streaming, tainted), blocked, bracketed, now);
+            let (label, warn) = match button {
+                Button::Off(label) => {
+                    return Some(RunUi {
+                        label: label.into(),
+                        warn: false,
+                        on_click: Box::new(|_, _, _| {}),
+                        on_hover: None,
+                    });
+                }
+                Button::On { label, warn } => (label, warn),
+            };
+            let (cmd, block) = (cmd.to_string(), b.clone());
+            let (click, hover) = (this.clone(), this.clone());
+            Some(RunUi {
+                label: label.into(),
+                warn,
+                on_click: Box::new(move |ev, _, cx| {
+                    click
+                        .update(cx, |t, cx| t.run_command(&block, &cmd, flags, ev, cx))
+                        .ok();
+                }),
+                on_hover: Some(Box::new(move |on, _, cx| {
+                    hover.update(cx, |t, _| t.run.hovered(k, *on)).ok();
+                })),
+            })
+        }
+    }
+
+    /// A click on Run of a command block (the gate decides; see `session::run`).
     fn run_command(
         &mut self,
         block: &cb::Block,
         cmd: &str,
-        (streaming, tainted, owner_quiet): (bool, bool, bool),
+        flags: (bool, bool, bool),
         ev: &ClickEvent,
         cx: &mut Context<Self>,
     ) {
-        let ctx = cb::Ctx {
-            // a key press on a focused button, a double click and a touch long press are not a decision
-            mouse: matches!(ev, ClickEvent::Mouse(_))
-                && ev.standard_click()
-                && ev.click_count() == 1,
-            streaming,
-            quiet: owner_quiet && self.chat_quiet(),
-            tainted,
-            runnable: self.run_blocked().is_none(),
-        };
-        let now = self.gate_ms();
-        let press = self.gate.borrow_mut().press(block, cmd, ctx, now);
-        match press {
+        let live = self.live.as_ref().map(|l| &l.live);
+        match self.run.press(live, block, cmd, flags, ev) {
             Press::Run => self.send_to_terminal(cmd.to_string(), cx),
             Press::Confirm(_) => cx.notify(),
             Press::Ignored => {}
@@ -172,75 +126,18 @@ impl TuiView {
 
     /// The host's transcript was drawn with this scroll offset, height, row count and width (see `Gate::layout`).
     pub(crate) fn embed_note_shape(&self, at: f32, max: f32, rows: usize, width: f32) {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (
-            at.round() as i64,
-            max.round() as i64,
-            rows,
-            width.round() as i64,
-        )
-            .hash(&mut h);
-        self.gate.borrow_mut().layout(h.finish(), self.gate_ms());
+        self.run.layout(at, max, rows, width);
     }
-}
 
-impl TuiView {
     /// The Run button of each command block for a drawer outside this view (the Super Agent chats): the same gate
-    /// as [`TuiView::assistant_blocks`], with the click handlers bound to the view `this` (which owns the shell and
-    /// the gate). `quiet` false (the owner's turn runs, its reply streams) keeps every click from counting,
-    /// whatever the session's chat does.
+    /// and builder as [`TuiView::assistant_blocks`]. `quiet` false (the owner's turn runs, its reply streams) keeps
+    /// every click from counting, whatever the session's chat does.
     pub(crate) fn embed_runner<'a>(
         this: &'a gpui::Entity<TuiView>,
-        (streaming, tainted, quiet): (bool, bool, bool),
+        flags: (bool, bool, bool),
         cx: &'a gpui::App,
     ) -> impl FnMut(usize, &cb::Block, &str) -> Option<RunUi> + 'a {
-        let (now, blocked, bracketed) = {
-            let t = this.read(cx);
-            (
-                t.gate_ms(),
-                t.run_blocked(),
-                t.term.as_ref().and_then(|p| p.read(cx).bracketed()),
-            )
-        };
-        move |_: usize, b: &cb::Block, cmd: &str| {
-            let k = cb::key(cmd);
-            let t = this.read(cx);
-            t.gate.borrow_mut().drawn(k, now, b.closed && !streaming);
-            let off = |why: &str| RunUi {
-                label: format!("Run unavailable: {why}").into(),
-                warn: false,
-                on_click: Box::new(|_, _, _| {}),
-                on_hover: None,
-            };
-            if let Some(why) = blocked {
-                return Some(off(why));
-            }
-            if cmd.contains('\n') && bracketed == Some(false) {
-                return Some(off("this shell has no bracketed paste"));
-            }
-            let need = t
-                .gate
-                .borrow()
-                .confirming(k, now)
-                .then_some(Need::of(cmd, tainted));
-            let (cmd, block) = (cmd.to_string(), b.clone());
-            let (click, hover) = (this.clone(), this.clone());
-            Some(RunUi {
-                label: need.map_or("Run in terminal".into(), |n| n.label().into()),
-                warn: need.is_some_and(Need::warn),
-                on_click: Box::new(move |ev, _, cx| {
-                    click.update(cx, |t, cx| {
-                        t.run_command(&block, &cmd, (streaming, tainted, quiet), ev, cx)
-                    })
-                }),
-                on_hover: Some(Box::new(move |on, _, cx| {
-                    hover.update(cx, |t, _| {
-                        let now = t.gate_ms();
-                        t.gate.borrow_mut().hovered(k, *on, now)
-                    })
-                })),
-            })
-        }
+        this.read(cx).runner(this.downgrade(), flags, cx)
     }
 }
 
@@ -254,7 +151,10 @@ mod tests {
         let code = &me[..me.find("#[cfg(test)]").unwrap()];
         assert_eq!(code.matches("self.send_to_terminal(").count(), 1);
         assert_eq!(code.matches("p.run(cmd, cx)").count(), 1);
-        assert!(code.contains("gate.borrow_mut().press("));
+        assert_eq!(code.matches("self.run.press(").count(), 1);
+        let rules = include_str!("../session/run.rs");
+        let rules = &rules[..rules.find("#[cfg(test)]").unwrap()];
+        assert_eq!(rules.matches("gate.borrow_mut().press(").count(), 1);
         for banned in [
             "UiMsg",
             "submit",
@@ -263,6 +163,7 @@ mod tests {
             "engine.send",
         ] {
             assert!(!code.contains(banned), "{banned}");
+            assert!(!rules.contains(banned), "session/run.rs: {banned}");
         }
         for (name, src) in [
             ("chat.rs", include_str!("chat.rs")),

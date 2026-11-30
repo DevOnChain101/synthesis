@@ -22,6 +22,7 @@ pub mod remote;
 pub mod reveal;
 pub mod rewind;
 pub mod send_pick;
+mod session;
 pub mod session_warn;
 pub mod settings_view;
 pub mod superagent;
