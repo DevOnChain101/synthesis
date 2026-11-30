@@ -81,7 +81,13 @@ impl Provider {
         );
         put(
             "savedHeaders",
-            self.saved_headers.as_ref().map(|h| json!(h)),
+            self.saved_headers.as_ref().map(|h| {
+                Value::Object(
+                    h.iter()
+                        .map(|(k, v)| (k.clone(), Value::from(v.clone())))
+                        .collect(),
+                )
+            }),
         );
         put("models", self.models.as_ref().map(|m| json!(m)));
         put(
