@@ -491,9 +491,16 @@ Super Agent draws with its own renderers; the TUI view's look is unchanged.
 | Markdown (`md.rs`): Medium bold and headings, SA tokens, no amber | `widgets::mdsafe`: links never open, no image loads (hidden characters are escaped in `md.rs`) |
 | Code block with Copy and two-click Run (`code.rs`) | `widgets::codeplan`: which block gets Run or Copy, what they take, the Copy state; `TuiView::embed_runner` and `synthesis_view::codeblock::Gate` decide a Run click |
 | Permission, plan, question and picker cards: the skin `dialog.rs` | `widgets::dialog` (what a card says and the option clicks; both views pass a `Skin`); keys, arming delay, engagement and the popover/dialog rules in `Live` and `TuiView` |
-| Tool and diff colours (`tokens::tone_fg`, `tone_bg`): no green or red, the `+`/`-` signs and glyphs carry the state, soft beige marks removal, failure and warning | `synthesis_view::toolview` |
+| Tool, diff and code colours (`tokens::tone_fg`, `tone_bg`, `syntax`; owner request 2026-11-30, which replaces the earlier no-green-no-red rule): green added or done, red removed or failed, amber warning; diff rows keep the `+`/`-` sign and get a faint row ground | `synthesis_view::toolview`; the scanners of `widgets::syntax`, each view passing its `Palette` |
 | The enable dialog (`outcomes/guide_view.rs`), in SA tokens | |
 | Token counts | `fmt::tok` |
+
+Colour in the chat (2026-11-30). The tokens are `ADD`, `ERROR`, `WARN` and `SYN_*`, AA on `BG` and `SURFACE` (tested); a code block sits on solid `BG`, so it stays readable at any window opacity.
+
+- Highlighted: fenced code and one-line command boxes, a command card's `$` head, unchanged source lines of tool cards, and the command of a permission ask. Changed lines stay plain green or red.
+- Permission asks for `Edit` and `Write` sign and colour the `old_string` (`-`) and `new_string` or `content` (`+`) lines. A plan card draws its fenced blocks like the chat (no Run); if any block is longer than a block shows, the whole plan stays plain markdown so nothing is cut from an ask; if a fence line carries more than one word of info (or any info when indented 4 or more), the plan is shown as escaped plain text so nothing is dropped. A Bash ask also names `run_in_background` and `timeout`, an `Edit` ask `replace_all`, and nothing in an asked command is greyed.
+- Ask cards: warnings are amber with a triangle, errors red with a cross, the selected row has an accent fill and rim. The context ring is amber from 80 % and red from 95 %.
+- Not covered: the scanner is line by line (no multi-line strings or comments, no `#` comments outside shell, a Rust lifetime reads as a string start); conductor proposal cards are unchanged.
 
 The plan text of a plan card is model text and is drawn inert in Super Agent. A test (`the_super_agent_imports_no_rendering_module_of_the_tui_view`) fails if a TUI rendering import or the TUI palette returns.
 

@@ -4,6 +4,14 @@ use synthesis_core::ToolContext;
 use crate::ToolOutput;
 use crate::util::*;
 
+/// Whether the call replaces every occurrence (JS truthiness of the flag). Public so an approval can say so.
+pub fn replaces_all(input: &Value) -> bool {
+    input.get("replace_all").is_some_and(|v| {
+        v.as_bool()
+            .unwrap_or_else(|| !v.is_null() && v.as_f64() != Some(0.0))
+    })
+}
+
 pub(crate) fn run(input: &Value, ctx: &ToolContext) -> ToolOutput {
     let Some(file_path) = str_field(input, "file_path") else {
         return ToolOutput::error("Edit: \"file_path\" is required.");
@@ -19,11 +27,7 @@ pub(crate) fn run(input: &Value, ctx: &ToolContext) -> ToolOutput {
             "Edit: \"old_string\" and \"new_string\" must be different.",
         );
     }
-    let replace_all = input.get("replace_all").is_some_and(|v| {
-        // JS truthiness of the flag.
-        v.as_bool()
-            .unwrap_or_else(|| !v.is_null() && v.as_f64() != Some(0.0))
-    });
+    let replace_all = replaces_all(input);
 
     let abs = match resolve(ctx, "Edit", file_path) {
         Ok(p) => p,

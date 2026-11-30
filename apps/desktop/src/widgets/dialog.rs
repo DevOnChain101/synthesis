@@ -8,8 +8,10 @@ use gpui::{
     ScrollHandle, StatefulInteractiveElement as _, Styled as _, div, prelude::*, px,
 };
 
+use synthesis_view::toolview::Tone;
+
 use super::chrome::OnClick;
-use crate::live::{DialogKind, Live, PickerKind, input_lines};
+use crate::live::{DialogKind, Live, PickerKind, toned_input_lines};
 use crate::rewind::GROUP_LINES;
 
 /// Lines of the tool input a permission dialog lists before the count of the rest (shown prominently).
@@ -34,6 +36,11 @@ pub struct Skin {
     pub dim: Hsla,
     pub warn: Hsla,
     pub error: Hsla,
+    /// Put before a warning or an error line that has no glyph of its own (may be empty).
+    pub warn_mark: &'static str,
+    pub error_mark: &'static str,
+    /// One line of a tool input: its part in a change, whether it is a shell command, the text, the text colour.
+    pub input_line: fn(Tone, bool, &str, Hsla) -> AnyElement,
     pub ok: Hsla,
     /// Links, the Trust text, the typing field and the word field.
     pub accent: Hsla,
@@ -123,7 +130,8 @@ pub fn dock(
     match &d.kind {
         DialogKind::Approval(a) => {
             if !a.reason.is_empty() {
-                card = card.child(div().text_color(k.warn).child(a.reason.clone()));
+                let reason = format!("{}{}", k.warn_mark, a.reason);
+                card = card.child(div().text_color(k.warn).child(reason));
             }
             if let Some(id) = &a.agent_id {
                 card = card.child(
@@ -132,12 +140,12 @@ pub fn dock(
                         .child(format!("asked by agent {id}")),
                 );
             }
-            let all = input_lines(&a.tool, &a.input, usize::MAX);
+            let all = toned_input_lines(&a.tool, &a.input, usize::MAX);
             let hidden = all.len().saturating_sub(INPUT_LINES);
-            let lines: Vec<String> = all.into_iter().take(INPUT_LINES).collect();
+            let lines: Vec<_> = all.into_iter().take(INPUT_LINES).collect();
             // what the box can show at once: when the input is longer (or wraps), say so
             let scrolls = lines.len() as f32 * 19. > max_input_h
-                || lines.iter().any(|l| l.chars().count() > 100);
+                || lines.iter().any(|(_, l)| l.chars().count() > 100);
             card = card.child(
                 div()
                     .id("dialog-input")
@@ -149,10 +157,9 @@ pub fn dock(
                     .border_1()
                     .border_color(k.box_border)
                     .bg(k.box_bg)
-                    .children(lines.into_iter().map(|l| {
-                        div()
-                            .text_color(k.text)
-                            .child(super::syntax::code(if l.is_empty() { " " } else { &l }, []))
+                    .children(lines.into_iter().map(|(tone, l)| {
+                        let l = if l.is_empty() { " " } else { &l };
+                        (k.input_line)(tone, a.tool == "Bash", l, k.text)
                     })),
             );
             if scrolls || more_below(body_scroll) {
@@ -162,7 +169,8 @@ pub fn dock(
             }
             if hidden > 0 {
                 card = card.child(div().text_color(k.error).child(format!(
-                    "\u{2026} {hidden} more line{} NOT shown here: this is not the whole input",
+                    "{}\u{2026} {hidden} more line{} NOT shown here: this is not the whole input",
+                    k.error_mark,
                     if hidden == 1 { "" } else { "s" }
                 )));
             }
@@ -229,7 +237,8 @@ pub fn dock(
         }
         DialogKind::Picker { .. } => {}
         DialogKind::Rewind(r) => {
-            card = card.child(div().text_color(k.warn).child(r.preview.warning()));
+            let warning = format!("{}{}", k.warn_mark, r.preview.warning());
+            card = card.child(div().text_color(k.warn).child(warning));
             let groups = r.preview.groups();
             card = card.child(
                 div()
@@ -249,17 +258,17 @@ pub fn dock(
                         let open = r.expanded.contains(&g);
                         let total = grp.rows.len();
                         let cut = !open && total > GROUP_LINES;
-                        let col = if grp.title.starts_with("Will be deleted") {
-                            k.error
+                        let (col, mark) = if grp.title.starts_with("Will be deleted") {
+                            (k.error, k.error_mark)
                         } else if grp.title.starts_with("Left alone") {
-                            k.dim
+                            (k.dim, "")
                         } else {
-                            k.warn
+                            (k.warn, k.warn_mark)
                         };
                         div()
                             .flex()
                             .flex_col()
-                            .child(div().text_color(col).child(grp.title))
+                            .child(div().text_color(col).child(format!("{mark}{}", grp.title)))
                             .children(
                                 grp.rows
                                     .into_iter()
@@ -301,12 +310,12 @@ pub fn dock(
                     .flex_col()
                     .gap(px(6.))
                     .children(lines.into_iter().enumerate().map(|(i, l)| {
-                        let col = match i {
-                            1 => k.error,
-                            3 => k.dim,
-                            _ => k.text,
+                        let (col, mark) = match i {
+                            1 => (k.error, k.error_mark),
+                            3 => (k.dim, ""),
+                            _ => (k.text, ""),
                         };
-                        div().text_color(col).child(l)
+                        div().text_color(col).child(format!("{mark}{l}"))
                     })),
             );
             card = card.children(scroll_cue(body_scroll, "lines", k.warn));

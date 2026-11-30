@@ -36,6 +36,7 @@ use super::tokens::{self as t, hsla, tone_bg, tone_fg};
 use crate::live::Live;
 use crate::tui_view::TuiView;
 use crate::widgets::codeplan::has_blocks;
+use crate::widgets::syntax;
 
 use model::{Block, Turn};
 
@@ -272,7 +273,7 @@ impl ChatHost {
                     .child(
                         text(t::T2, t::W_REGULAR, t::TEXT)
                             .truncate()
-                            .child(card.head.clone()),
+                            .child(head_text(&card)),
                     )
                     .when(!card.sub.is_empty(), |d| {
                         d.child(
@@ -346,15 +347,19 @@ impl ChatHost {
                             .child(no),
                     )
                 })
-                .child(
+                .child({
+                    let line = if r.text.is_empty() { " " } else { &r.text };
+                    // changed lines stay plain green or red; unchanged source lines are coloured
+                    let colours = if r.code && r.tone == Tone::Text {
+                        syntax::block_highlights_with(&t::syntax(), false, "", line)
+                    } else {
+                        vec![]
+                    };
                     div()
                         .min_w(px(0.))
                         .whitespace_normal()
-                        .child(crate::widgets::syntax::code(
-                            if r.text.is_empty() { " " } else { &r.text },
-                            [],
-                        )),
-                )
+                        .child(syntax::code(line, colours))
+                })
             }))
             .children((card.hidden > 0 || card.rows.len() > BODY_ROWS).then(|| {
                 text(t::T1, t::W_REGULAR, t::TEXT)
@@ -988,9 +993,23 @@ impl Render for ChatHost {
     }
 }
 
+/// A tool card's head; a command (`$ ...`) is coloured as shell.
+fn head_text(card: &Card) -> gpui::StyledText {
+    let cmd = (card.kind == toolview::Kind::Command)
+        .then(|| card.head.strip_prefix("$ "))
+        .flatten();
+    let colours = cmd.map_or_else(Vec::new, |c| {
+        syntax::block_highlights_with(&t::syntax(), true, "sh", c)
+            .into_iter()
+            .map(|(r, s)| (r.start + 2..r.end + 2, s))
+            .collect()
+    });
+    syntax::code(&card.head, colours)
+}
+
 fn glyph_look(g: Glyph) -> (&'static str, gpui::Hsla) {
     match g {
-        Glyph::Running => (g.mark(), tone_fg(Tone::Warn)),
+        Glyph::Running => (g.mark(), hsla(t::SOFT_BEIGE)),
         Glyph::Ok => (g.mark(), tone_fg(Tone::Ok)),
         Glyph::Error => (g.mark(), tone_fg(Tone::Err)),
         Glyph::Denied | Glyph::Interrupted => (g.mark(), hsla(t::TEXT)),

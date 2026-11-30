@@ -64,11 +64,12 @@ pub enum Scene {
     Idle,
     Markdown,
     Permission,
+    Edit,
     Question,
     Plan,
 }
 
-const MARKDOWN: &str = "## What changed\n\nThe command now takes **`--json`**; the text output is **unchanged**. See [the notes](https://example.com).\n\n| Flag | Output | Exit |\n|---|---|---|\n| none | text | 0 |\n| `--json` | one object | 0 |\n\n### Next\n\n- run the tests\n- update the docs\n\n```rust\nfn report(json: bool) -> String {\n    if json { to_json() } else { to_text() }\n}\n```\n\n```diff\n@@ -1,1 +1,2 @@\n-print(report)\n+if json { print_json(report) }\n+else { print(report) }\n```\n";
+const MARKDOWN: &str = "## What changed\n\nThe command now takes **`--json`**; the text output is **unchanged**. See [the notes](https://example.com).\n\n| Flag | Output | Exit |\n|---|---|---|\n| none | text | 0 |\n| `--json` | one object | 0 |\n\n### Next\n\n- run the tests\n- update the docs\n\n```rust\nfn report(json: bool) -> String {\n    if json { to_json() } else { to_text() }\n}\n```\n\n```bash\n# run the checks\ncargo test -p cli --features json | grep -q \"ok\" && echo $HOME\n```\n\n```diff\n@@ -1,1 +1,2 @@\n-print(report)\n+if json { print_json(report) }\n+else { print(report) }\n```\n";
 
 fn sample(scene: Scene) -> Live {
     let mut l = Live::new();
@@ -80,11 +81,13 @@ fn sample(scene: Scene) -> Live {
     l.cwd = crate::superagent::composer::shot_repo()
         .display()
         .to_string();
-    // 42 % of the window when idle, 90 % (the amber ring) while a turn runs
-    l.view
-        .status
-        .context
-        .on_usage(if idle { 84_000 } else { 180_000 }, 200_000, None, false);
+    // the ring: 42 % idle, 90 % (amber) while a turn runs, 97 % (red) beside the question
+    let used = match scene {
+        Scene::Idle | Scene::Markdown => 84_000,
+        Scene::Question => 194_000,
+        _ => 180_000,
+    };
+    l.view.status.context.on_usage(used, 200_000, None, false);
     let diff = json!({"path": "crates/cli/src/status.rs", "added": 3, "removed": 1, "hunks": [{"lines": [
         {"tag": "-", "text": "    println!(\"{}\", report);"},
         {"tag": "+", "text": "    if args.json {"},
@@ -150,6 +153,20 @@ fn sample(scene: Scene) -> Live {
                 ("no", "No"),
             ],
         ),
+        Scene::Edit => (
+            DialogKind::Approval(AskApproval {
+                id: "a2".into(),
+                agent_id: None,
+                tool: "Edit".into(),
+                input: json!({"file_path": "src/status.rs", "old_string": "print(report)", "new_string": "if json {\n    print_json(report)\n}"}),
+                dialog: "permission",
+                prompt: String::new(),
+                reason: "This edits a file.".into(),
+                origin: None,
+                suggestions: vec![],
+            }),
+            vec![("yes", "Yes"), ("no", "No")],
+        ),
         Scene::Question => {
             let q: Vec<synthesis_tools::Question> = serde_json::from_value(json!([{
                 "question": "Which output should --json print?",
@@ -176,7 +193,7 @@ fn sample(scene: Scene) -> Live {
         Scene::Plan => (
             DialogKind::Plan {
                 id: "p1".into(),
-                plan: "1. Run the **status** tests\n2. Report the result".into(),
+                plan: "1. Change the **status** command\n\n```diff\n-print(report)\n+print_json(report)\n```\n\n2. Report the result".into(),
             },
             vec![("yes", "Yes, go ahead"), ("no", "No, keep planning")],
         ),
