@@ -10,8 +10,8 @@ use gpui::{
 use synthesis_view::toolview::Tone;
 
 use super::{hsla, t};
-use crate::tui_view::chat::tone_fg;
-use crate::tui_view::snapshot::tok;
+use crate::fmt::tok;
+use crate::superagent::tokens::tone_fg;
 
 const SIZE: f32 = 18.;
 const STROKE: f32 = 2.;

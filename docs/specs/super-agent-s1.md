@@ -482,6 +482,23 @@ New session opens its chat **inside Super Agent**, in a session frame (a tab of 
 - **True `NSGlassEffectView` through `objc2` is not used.** It needs a new dependency (ADR-010 vetting) and the owner's approval first.
 - The glass path is **unverifiable on the current dev host** (macOS 15); it ships as untested until a macOS 27 machine runs it. The opaque path is what CI and the shots cover.
 
+### 5.8 Own display (owner request 2026-11-29; step 1 of 2)
+
+Super Agent draws with its own renderers; the TUI view's look is unchanged.
+
+| Drawn by Super Agent (`superagent/`) | Shared, one implementation, no colours |
+|---|---|
+| Markdown (`md.rs`): Medium bold and headings, SA tokens, no amber | `widgets::mdsafe`: links never open, no image loads (hidden characters are escaped in `md.rs`) |
+| Code block with Copy and two-click Run (`code.rs`) | `widgets::codeplan`: which block gets Run or Copy, what they take, the Copy state; `TuiView::embed_runner` and `synthesis_view::codeblock::Gate` decide a Run click |
+| Permission, plan, question and picker cards: the skin `dialog.rs` | `widgets::dialog` (what a card says and the option clicks; both views pass a `Skin`); keys, arming delay, engagement and the popover/dialog rules in `Live` and `TuiView` |
+| Tool and diff colours (`tokens::tone_fg`, `tone_bg`): no green or red, the `+`/`-` signs and glyphs carry the state, soft beige marks removal, failure and warning | `synthesis_view::toolview` |
+| The enable dialog (`outcomes/guide_view.rs`), in SA tokens | |
+| Token counts | `fmt::tok` |
+
+The plan text of a plan card is model text and is drawn inert in Super Agent. A test (`the_super_agent_imports_no_rendering_module_of_the_tui_view`) fails if a TUI rendering import or the TUI palette returns.
+
+Still borrowed (step 2): each session frame runs in a hidden headless `TuiView` (engine state `Live`, prompt box, keys, Run gate), and the sidebar's Terminal, Browser, Files and Diff panes are that view's own drawing (`TuiView::embed_pane`). The gpui-component theme (text box caret and selection) is the app's.
+
 ## 5a. Limit by turns, not by money (owner decision 2026-11-25)
 
 Custom providers use API keys, so price and context data are unreliable, and an unpriced model could not run an attempt today (`max_cost_usd` is required and `--max-cost-usd` needs `synt.pricing`). Super Agent therefore limits an attempt by **turns**, set in Settings. A turn is one call to the model provider; the unit is per attempt.

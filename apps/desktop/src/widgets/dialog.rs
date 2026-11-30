@@ -1,19 +1,16 @@
 //! The modal dialogs shared by the TUI view and the Super Agent view: permission asks (`permission` and
 //! `outside_read`), the plan, the questions (with the free-text "Other" answer) and the pickers. The text
 //! is what the harness sent, shown the way the CLI shows it: the reason first, then every line of the
-//! tool input.
+//! tool input. What a card says and what a click does is decided here; how it looks is the caller's [`Skin`].
 
 use gpui::{
-    AnyElement, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, ScrollHandle,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::*, px,
+    AnyElement, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    ScrollHandle, StatefulInteractiveElement as _, Styled as _, div, prelude::*, px,
 };
-use gpui_component::text::TextView;
-use synthesis_cli_ui_render::theme as t;
 
+use super::chrome::OnClick;
 use crate::live::{DialogKind, Live, PickerKind, input_lines};
 use crate::rewind::GROUP_LINES;
-use crate::theme::hsla;
-use crate::tui_view::panels::{OnClick, dim, strong, text};
 
 /// Lines of the tool input a permission dialog lists before the count of the rest (shown prominently).
 const INPUT_LINES: usize = 200;
@@ -22,23 +19,51 @@ const INPUT_LINES: usize = 200;
 pub type OnMouseDown =
     Box<dyn Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static>;
 
+/// The look of a card: colours, sizes and the markdown of a plan.
+pub struct Skin {
+    pub card: Hsla,
+    pub border: Hsla,
+    pub radius: f32,
+    pub pad: f32,
+    pub gap: f32,
+    pub margin: (f32, f32),
+    pub title_size: f32,
+    pub title_weight: FontWeight,
+    pub text: Hsla,
+    pub strong: Hsla,
+    pub dim: Hsla,
+    pub warn: Hsla,
+    pub error: Hsla,
+    pub ok: Hsla,
+    /// Links, the Trust text, the typing field and the word field.
+    pub accent: Hsla,
+    /// The text boxes inside the card.
+    pub box_bg: Hsla,
+    pub box_border: Hsla,
+    pub box_radius: f32,
+    /// The highlighted (and hovered) option.
+    pub sel_bg: Hsla,
+    pub sel_border: Hsla,
+    pub row_radius: f32,
+    /// One text line: the Trust text box is cut at a multiple of it, never inside a line.
+    pub line: f32,
+    pub plan: fn(String) -> AnyElement,
+}
+
 /// Whether a scroll box (as last drawn) has more below its visible part.
 fn more_below(h: &ScrollHandle) -> bool {
     f32::from(h.max_offset().y) + f32::from(h.offset().y) > 1.
 }
 
 /// The line under a scroll box that has more below, so a cut text is never taken for the whole of it.
-fn scroll_cue(h: &ScrollHandle, what: &str) -> Option<AnyElement> {
+fn scroll_cue(h: &ScrollHandle, what: &str, warn: Hsla) -> Option<AnyElement> {
     more_below(h).then(|| {
         div()
-            .text_color(hsla(t::WARN))
+            .text_color(warn)
             .child(format!("\u{2193} more {what}: scroll"))
             .into_any_element()
     })
 }
-
-/// One text line of the TUI view: the Trust text box is cut at a multiple of it, never inside a line.
-const LH: f32 = crate::tui_view::layout::LINE;
 
 /// Height of the front part of a scroll box's children (rows) that fits `budget` whole: the lowest row edge not
 /// below it, at least the first row. `budget` itself while the rows are not measured yet (the first frame).
@@ -58,14 +83,14 @@ fn whole_rows(h: &ScrollHandle, budget: f32) -> f32 {
 /// The front dialog as a panel for the chat column, docked above the prompt, or `None`. `click(i)` is the
 /// handler of option `i`; the scroll handles are (`scroll`, `body_scroll`): `scroll` keeps the option list's position (the pickers scroll to the selected row);
 /// `body_scroll` is the one text box above the options (input, plan, memory, trust, rewind, clean);
-/// `border` is the panel's border (the red of the approval signal, or the accent). `win_h` sizes the Trust
+/// `win_h` sizes the Trust
 /// dialog's two boxes, which are cut between lines and rows, never inside one.
 pub fn dock(
     live: &Live,
     (scroll, body_scroll): (&ScrollHandle, &ScrollHandle),
     click: &dyn Fn(usize) -> OnClick,
     toggle: &dyn Fn(usize) -> OnClick,
-    border: gpui::Hsla,
+    k: &Skin,
     (max_input_h, win_h): (f32, f32),
     (engage, enter_ready): (OnMouseDown, bool),
 ) -> Option<AnyElement> {
@@ -78,32 +103,32 @@ pub fn dock(
         // last resort, so the prompt below stays on screen (a card that cannot shrink pushed it out)
         .min_h(px(0.))
         .overflow_y_scroll()
-        .mx(px(12.))
-        .mb(px(8.))
+        .mx(px(k.margin.0))
+        .mb(px(k.margin.1))
         .flex()
         .flex_col()
-        .gap(px(10.))
-        .p(px(12.))
-        .bg(crate::theme::solid(t::SURFACE))
+        .gap(px(k.gap))
+        .p(px(k.pad))
+        .bg(k.card)
         .border_1()
-        .border_color(border)
-        .rounded(px(10.))
+        .border_color(k.border)
+        .rounded(px(k.radius))
         .child(
             div()
-                .text_size(px(15.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(strong())
+                .text_size(px(k.title_size))
+                .font_weight(k.title_weight)
+                .text_color(k.strong)
                 .child(d.title()),
         );
     match &d.kind {
         DialogKind::Approval(a) => {
             if !a.reason.is_empty() {
-                card = card.child(div().text_color(hsla(t::WARN)).child(a.reason.clone()));
+                card = card.child(div().text_color(k.warn).child(a.reason.clone()));
             }
             if let Some(id) = &a.agent_id {
                 card = card.child(
                     div()
-                        .text_color(dim())
+                        .text_color(k.dim)
                         .child(format!("asked by agent {id}")),
                 );
             }
@@ -120,23 +145,23 @@ pub fn dock(
                     .overflow_y_scroll()
                     .track_scroll(body_scroll)
                     .p(px(8.))
-                    .rounded(px(6.))
+                    .rounded(px(k.box_radius))
                     .border_1()
-                    .border_color(hsla(t::BORDER))
-                    .bg(hsla(t::BG))
+                    .border_color(k.box_border)
+                    .bg(k.box_bg)
                     .children(lines.into_iter().map(|l| {
                         div()
-                            .text_color(text())
+                            .text_color(k.text)
                             .child(super::syntax::code(if l.is_empty() { " " } else { &l }, []))
                     })),
             );
             if scrolls || more_below(body_scroll) {
-                card = card.child(div().text_color(hsla(t::WARN)).child(
+                card = card.child(div().text_color(k.warn).child(
                     "\u{2195} more than fits: scroll the box to read all of it before answering",
                 ));
             }
             if hidden > 0 {
-                card = card.child(div().text_color(hsla(t::ERROR)).child(format!(
+                card = card.child(div().text_color(k.error).child(format!(
                     "\u{2026} {hidden} more line{} NOT shown here: this is not the whole input",
                     if hidden == 1 { "" } else { "s" }
                 )));
@@ -149,21 +174,21 @@ pub fn dock(
                     .max_h(px(200.))
                     .overflow_y_scroll()
                     .track_scroll(body_scroll)
-                    .text_color(text())
-                    .child(TextView::markdown("plan", plan.clone())),
+                    .text_color(k.text)
+                    .child((k.plan)(plan.clone())),
             );
-            card = card.children(scroll_cue(body_scroll, "of the plan"));
+            card = card.children(scroll_cue(body_scroll, "of the plan", k.warn));
         }
         DialogKind::Question { questions, cur, .. } => {
             let q = &questions[*cur];
             card = card
-                .child(div().text_color(dim()).child(format!(
+                .child(div().text_color(k.dim).child(format!(
                     "question {} of {}{}",
                     cur + 1,
                     questions.len(),
                     q.header.as_deref().map_or(String::new(), |h| format!(" \u{b7} {h}"))
                 )))
-                .child(div().text_color(strong()).child(q.question.clone()));
+                .child(div().text_color(k.strong).child(q.question.clone()));
         }
         // a memory confirmation: the whole text it is about, in a scroll box like the approval's input
         DialogKind::Picker {
@@ -184,27 +209,27 @@ pub fn dock(
                     .overflow_y_scroll()
                     .track_scroll(body_scroll)
                     .p(px(8.))
-                    .rounded(px(6.))
+                    .rounded(px(k.box_radius))
                     .border_1()
-                    .border_color(hsla(t::BORDER))
-                    .bg(hsla(t::BG))
+                    .border_color(k.box_border)
+                    .bg(k.box_bg)
                     .children(lines.into_iter().map(|l| {
                         div()
-                            .text_color(text())
+                            .text_color(k.text)
                             .child(super::syntax::code(if l.is_empty() { " " } else { &l }, []))
                     })),
             );
             if scrolls || more_below(body_scroll) {
                 card = card.child(
                     div()
-                        .text_color(hsla(t::WARN))
+                        .text_color(k.warn)
                         .child("\u{2195} scroll the box to read all of it before answering"),
                 );
             }
         }
         DialogKind::Picker { .. } => {}
         DialogKind::Rewind(r) => {
-            card = card.child(div().text_color(hsla(t::WARN)).child(r.preview.warning()));
+            card = card.child(div().text_color(k.warn).child(r.preview.warning()));
             let groups = r.preview.groups();
             card = card.child(
                 div()
@@ -213,10 +238,10 @@ pub fn dock(
                     .overflow_y_scroll()
                     .track_scroll(body_scroll)
                     .p(px(8.))
-                    .rounded(px(6.))
+                    .rounded(px(k.box_radius))
                     .border_1()
-                    .border_color(hsla(t::BORDER))
-                    .bg(hsla(t::BG))
+                    .border_color(k.box_border)
+                    .bg(k.box_bg)
                     .flex()
                     .flex_col()
                     .gap(px(6.))
@@ -225,11 +250,11 @@ pub fn dock(
                         let total = grp.rows.len();
                         let cut = !open && total > GROUP_LINES;
                         let col = if grp.title.starts_with("Will be deleted") {
-                            hsla(t::ERROR)
+                            k.error
                         } else if grp.title.starts_with("Left alone") {
-                            dim()
+                            k.dim
                         } else {
-                            hsla(t::WARN)
+                            k.warn
                         };
                         div()
                             .flex()
@@ -239,14 +264,14 @@ pub fn dock(
                                 grp.rows
                                     .into_iter()
                                     .take(if cut { GROUP_LINES } else { usize::MAX })
-                                    .map(|l| div().text_color(text()).child(l)),
+                                    .map(|l| div().text_color(k.text).child(l)),
                             )
                             .when(total > GROUP_LINES, |d| {
                                 d.child(
                                     div()
                                         .id(("rewind-more", g))
                                         .cursor_pointer()
-                                        .text_color(hsla(t::ACCENT))
+                                        .text_color(k.accent)
                                         .child(if cut {
                                             format!("Show {} more", total - GROUP_LINES)
                                         } else {
@@ -257,7 +282,7 @@ pub fn dock(
                             })
                     })),
             );
-            card = card.children(scroll_cue(body_scroll, "lines"));
+            card = card.children(scroll_cue(body_scroll, "lines", k.warn));
         }
         DialogKind::Clean(c) => {
             let lines = c.lines();
@@ -268,23 +293,23 @@ pub fn dock(
                     .overflow_y_scroll()
                     .track_scroll(body_scroll)
                     .p(px(8.))
-                    .rounded(px(6.))
+                    .rounded(px(k.box_radius))
                     .border_1()
-                    .border_color(hsla(t::BORDER))
-                    .bg(hsla(t::BG))
+                    .border_color(k.box_border)
+                    .bg(k.box_bg)
                     .flex()
                     .flex_col()
                     .gap(px(6.))
                     .children(lines.into_iter().enumerate().map(|(i, l)| {
                         let col = match i {
-                            1 => hsla(t::ERROR),
-                            3 => dim(),
-                            _ => text(),
+                            1 => k.error,
+                            3 => k.dim,
+                            _ => k.text,
                         };
                         div().text_color(col).child(l)
                     })),
             );
-            card = card.children(scroll_cue(body_scroll, "lines"));
+            card = card.children(scroll_cue(body_scroll, "lines", k.warn));
             if c.needs_word() {
                 let ok = c.word_ok();
                 card = card.child(
@@ -293,18 +318,18 @@ pub fn dock(
                         .flex()
                         .gap(px(8.))
                         .p(px(8.))
-                        .rounded(px(6.))
+                        .rounded(px(k.box_radius))
                         .border_1()
-                        .border_color(if ok { hsla(t::ERROR) } else { hsla(t::ACCENT) })
-                        .bg(hsla(t::BG))
-                        .child(div().text_color(dim()).child(if d.answerable() {
+                        .border_color(if ok { k.error } else { k.accent })
+                        .bg(k.box_bg)
+                        .child(div().text_color(k.dim).child(if d.answerable() {
                             "Type delete (or clean) to enable the delete row:"
                         } else {
                             "Press Tab or click here first, then type delete (or clean):"
                         }))
                         .child(
                             div()
-                                .text_color(strong())
+                                .text_color(k.strong)
                                 .child(format!("{}\u{258F}", c.typed)),
                         ),
                 );
@@ -321,12 +346,12 @@ pub fn dock(
                 .flex()
                 .gap(px(8.))
                 .p(px(8.))
-                .rounded(px(6.))
+                .rounded(px(k.box_radius))
                 .border_1()
-                .border_color(hsla(t::ACCENT))
-                .bg(hsla(t::BG))
-                .child(div().text_color(dim()).child("Other:"))
-                .child(div().text_color(strong()).child(format!("{t}\u{258F}"))),
+                .border_color(k.accent)
+                .bg(k.box_bg)
+                .child(div().text_color(k.dim).child("Other:"))
+                .child(div().text_color(k.strong).child(format!("{t}\u{258F}"))),
         );
     }
     let mut list_cap = None;
@@ -343,8 +368,8 @@ pub fn dock(
         } => {
             // what the card leaves its two boxes: the chat column keeps about 310px of the window, the card's own
             // padding, title, hint and gaps ~155px; the text gets the larger half, at least three lines
-            let room = (win_h - 310. - 155.).max(3. * LH + 63.);
-            let text_cap = ((room * 0.55 / LH).floor() * LH).max(3. * LH);
+            let room = (win_h - 310. - 155.).max(3. * k.line + 63.);
+            let text_cap = ((room * 0.55 / k.line).floor() * k.line).max(3. * k.line);
             let shown = f32::from(body_scroll.bounds().size.height);
             let used = if shown > 0. {
                 shown.min(text_cap)
@@ -361,12 +386,12 @@ pub fn dock(
                     .track_scroll(body_scroll)
                     .flex()
                     .flex_col()
-                    .gap(px(LH))
-                    .line_height(px(LH))
-                    .text_color(hsla(t::ACCENT))
+                    .gap(px(k.line))
+                    .line_height(px(k.line))
+                    .text_color(k.accent)
                     .children(headers.iter().map(|(_, h)| div().child(h.clone()))),
             );
-            card = card.children(scroll_cue(body_scroll, "text"));
+            card = card.children(scroll_cue(body_scroll, "text", k.warn));
             &[]
         }
         DialogKind::Picker { headers, .. } => headers,
@@ -389,14 +414,14 @@ pub fn dock(
                     .pt(px(8.))
                     .flex()
                     .gap(px(8.))
-                    .text_color(hsla(t::ACCENT))
+                    .text_color(k.accent)
                     .child(match h.split_once('\u{1f}') {
                         // a label and the id after it, painted apart so a name cannot pass for the id
                         Some((name, id)) => div()
                             .flex()
                             .gap(px(8.))
                             .child(name.to_string())
-                            .child(div().text_color(dim()).child(id.to_string()))
+                            .child(div().text_color(k.dim).child(id.to_string()))
                             .into_any_element(),
                         None => div().child(h.clone()).into_any_element(),
                     })
@@ -411,33 +436,33 @@ pub fn dock(
                 .gap(px(10.))
                 .px(px(10.))
                 .py(px(5.))
-                .rounded(px(6.))
+                .rounded(px(k.row_radius))
                 .cursor_pointer()
                 .border_1()
                 .border_color(if on {
-                    hsla(t::ACCENT)
+                    k.sel_border
                 } else {
                     gpui::transparent_black()
                 })
-                .when(on, |d| d.bg(hsla(t::ELEVATED)))
-                .hover(|d| d.bg(hsla(t::ELEVATED)))
+                .when(on, |d| d.bg(k.sel_bg))
+                .hover(|d| d.bg(k.sel_bg))
                 .child(
                     div()
                         .w(px(18.))
                         .flex_none()
-                        .text_color(dim())
+                        .text_color(k.dim)
                         .child(if i < 9 {
                             format!("{}.", i + 1)
                         } else {
                             String::new()
                         }),
                 )
-                .children(send_dot(live, d, key, now))
+                .children(send_dot(live, d, key, now, k))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .text_color(if on { strong() } else { text() })
+                        .text_color(if on { k.strong } else { k.text })
                         .child(label.clone()),
                 )
                 .on_click(click(i))
@@ -470,7 +495,7 @@ pub fn dock(
             .track_scroll(scroll)
             .children(list),
     );
-    card = card.children(scroll_cue(scroll, "options"));
+    card = card.children(scroll_cue(scroll, "options", k.warn));
     let verb = match (&d.kind, typing.is_some()) {
         (_, true) => "Enter keeps the text \u{b7} Esc drops it",
         (
@@ -490,7 +515,7 @@ pub fn dock(
         },
         _ => "Enter confirms \u{b7} Esc rejects",
     };
-    card = card.child(div().text_color(dim()).child(format!(
+    card = card.child(div().text_color(k.dim).child(format!(
         "{}{verb}{}",
         if d.answerable() && d.digits_pick() {
             "\u{2191}\u{2193} or 1-9 choose \u{b7} "
@@ -523,7 +548,13 @@ pub(crate) fn locked_hint(enter_ready: bool) -> &'static str {
 }
 
 /// The activity dot of a `/send` picker row (the Running panel's rule), `None` in any other dialog.
-fn send_dot(live: &Live, d: &crate::live::Dialog, key: &str, now: i64) -> Option<gpui::Div> {
+fn send_dot(
+    live: &Live,
+    d: &crate::live::Dialog,
+    key: &str,
+    now: i64,
+    k: &Skin,
+) -> Option<gpui::Div> {
     use crate::tui_view::activity::Presence;
     if !matches!(
         d.kind,
@@ -542,9 +573,9 @@ fn send_dot(live: &Live, d: &crate::live::Dialog, key: &str, now: i64) -> Option
         .find(|r| r.address == key)?;
     Some(
         match r.presence(now) {
-            Presence::Active => crate::widgets::chrome::dot(hsla(t::SUCCESS), true),
-            Presence::Recent => crate::widgets::chrome::dot(hsla(t::SUCCESS), false),
-            Presence::Inactive => crate::widgets::chrome::dot(dim(), true),
+            Presence::Active => crate::widgets::chrome::dot(k.ok, true),
+            Presence::Recent => crate::widgets::chrome::dot(k.ok, false),
+            Presence::Inactive => crate::widgets::chrome::dot(k.dim, true),
         }
         .mt(px(6.)),
     )

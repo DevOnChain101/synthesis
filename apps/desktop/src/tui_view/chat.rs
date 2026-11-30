@@ -9,7 +9,6 @@ use gpui::{
 };
 use gpui_component::ActiveTheme;
 use gpui_component::input::Textarea;
-use std::sync::Arc;
 use synthesis_cli_ui_render::theme as t;
 use synthesis_view::convo::{ApprovalState, CheckRow, CheckState, Item, StepState};
 use synthesis_view::toolview::{self, Glyph, Tone};
@@ -1801,13 +1800,11 @@ pub(crate) fn assistant_style(theme: &gpui_component::Theme) -> gpui_base::TextV
         .with_dark(theme.is_dark())
 }
 
-/// Assistant prose as selectable markdown in [`assistant_style`]. `inert` is for untrusted model text (Super Agent): a
-/// link is shown but never opened and no image is loaded.
+/// Assistant prose as selectable markdown in [`assistant_style`].
 #[derive(IntoElement)]
 pub(crate) struct AssistantMd {
     id: gpui::ElementId,
     text: gpui::SharedString,
-    inert: bool,
 }
 
 impl AssistantMd {
@@ -1815,27 +1812,15 @@ impl AssistantMd {
         Self {
             id: id.into(),
             text: text.into(),
-            inert: false,
         }
-    }
-
-    pub(crate) fn inert(mut self) -> Self {
-        self.inert = true;
-        self
     }
 }
 
 impl RenderOnce for AssistantMd {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let v = gpui_base::TextView::markdown(self.id, self.text)
+        gpui_base::TextView::markdown(self.id, self.text)
             .style(assistant_style(cx.theme()))
-            .selectable(true);
-        if self.inert {
-            v.on_link_click(|_, _, _, _| {})
-                .image_source(|_| gpui::ImageSource::Custom(Arc::new(|_, _| None)))
-        } else {
-            v
-        }
+            .selectable(true)
     }
 }
 

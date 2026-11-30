@@ -2,16 +2,15 @@
 //! never reworded here. Nothing starts focused; the buttons are drawn from the model's focus.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, prelude::*, px,
+    AnyElement, ClickEvent, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use synthesis_app::outcome_cmd::ENABLE_NOTICE;
-use synthesis_cli_ui_render::theme as t;
 
 use super::OutcomesView;
 use super::model::{Btn, Step};
-use crate::theme::{self, hsla};
-use crate::widgets::chrome::{black_a, dim, rule, strong, text};
+use crate::superagent::kit::{self, ButtonKind};
+use crate::superagent::tokens::{self as t, hsla};
 
 /// The title of the dialog and the label of its confirm button, per step.
 pub(super) fn labels(step: Step) -> (&'static str, &'static str) {
@@ -40,50 +39,29 @@ impl OutcomesView {
         let refused = self.state.gate_refusal.is_some();
         let (title, yes) = labels(g.step);
         let ring = |b: Btn| g.focus == Some(b);
-        let confirm = div()
-            .id("out-guide-confirm")
-            .debug_selector(|| "out-guide-confirm".to_string())
-            .cursor_pointer()
-            .flex_none()
-            .px(px(14.))
-            .py(px(6.))
-            .rounded(px(8.))
-            .border_1()
-            .font_weight(FontWeight::MEDIUM)
-            .when(!g.busy, |d| {
-                d.bg(hsla(t::ACCENT))
-                    .border_color(hsla(if ring(Btn::Confirm) {
-                        t::ACCENT_LIGHT
-                    } else {
-                        t::ACCENT
-                    }))
-                    .text_color(hsla(t::ACCENT_INK))
-            })
-            .when(g.busy, |d| d.border_color(hsla(t::RULE)).text_color(dim()))
-            .when(ring(Btn::Confirm), |d| d.border_2())
-            .on_click(self.click(cx, |this, cx| {
+        let confirm = kit::button(
+            "out-guide-confirm",
+            if g.busy { "Working..." } else { yes },
+            if g.busy {
+                ButtonKind::Disabled
+            } else {
+                ButtonKind::Primary
+            },
+            ring(Btn::Confirm),
+            Some(Box::new(self.click(cx, |this, cx| {
                 let e = this.state.confirm_guide();
                 this.run(e, cx);
-            }))
-            .child(if g.busy { "Working..." } else { yes });
-        let cancel = div()
-            .id("out-guide-cancel")
-            .debug_selector(|| "out-guide-cancel".to_string())
-            .cursor_pointer()
-            .flex_none()
-            .px(px(14.))
-            .py(px(6.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(hsla(if ring(Btn::Cancel) {
-                t::ACCENT_LIGHT
-            } else {
-                t::BORDER
-            }))
-            .when(ring(Btn::Cancel), |d| d.border_2())
-            .text_color(text())
-            .on_click(self.click(cx, |this, _| this.state.close_guide()))
-            .child("Cancel");
+            }))),
+        )
+        .flex_none();
+        let cancel = kit::button(
+            "out-guide-cancel",
+            "Cancel",
+            ButtonKind::Secondary,
+            ring(Btn::Cancel),
+            Some(Box::new(self.click(cx, |this, _| this.state.close_guide()))),
+        )
+        .flex_none();
         let panel = div()
             .debug_selector(|| "out-guide".to_string())
             .w(px(680.))
@@ -92,20 +70,20 @@ impl OutcomesView {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .rounded(px(10.))
+            .rounded(px(t::R_PANEL))
             .border_1()
-            .border_color(hsla(t::BORDER))
-            .bg(theme::fill(t::SURFACE))
+            .border_color(t::stroke())
+            .bg(hsla(t::SURFACE))
             .child(
                 div()
                     .flex_none()
                     .px(px(14.))
                     .py(px(9.))
                     .border_b_1()
-                    .border_color(rule())
-                    .text_size(px(15.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(strong())
+                    .border_color(t::stroke())
+                    .text_size(px(t::T4.0))
+                    .font_weight(t::W_MEDIUM)
+                    .text_color(hsla(t::TEXT_STRONG))
                     .child(title),
             )
             .child(
@@ -120,7 +98,7 @@ impl OutcomesView {
                     .gap(px(8.))
                     .px(px(14.))
                     .py(px(10.))
-                    .text_color(text())
+                    .text_color(hsla(t::TEXT_STRONG))
                     .children(
                         ENABLE_NOTICE
                             .lines()
@@ -135,8 +113,8 @@ impl OutcomesView {
                     .px(px(14.))
                     .py(px(8.))
                     .border_t_1()
-                    .border_color(rule())
-                    .text_color(hsla(t::WARN))
+                    .border_color(t::stroke())
+                    .text_color(hsla(t::SOFT_BEIGE))
                     .child(synthesis_harness::sanitize_for_display(e))
             }))
             .child(
@@ -148,13 +126,13 @@ impl OutcomesView {
                     .px(px(14.))
                     .py(px(9.))
                     .border_t_1()
-                    .border_color(rule())
+                    .border_color(t::stroke())
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.))
                             .text_size(px(11.))
-                            .text_color(dim())
+                            .text_color(hsla(t::TEXT))
                             .child(
                                 "Nothing is changed until you confirm. Tab moves between the buttons, Enter acts on the focused one, Esc cancels. Your confirmation is not remembered.",
                             ),
@@ -172,7 +150,7 @@ impl OutcomesView {
                 .items_center()
                 .justify_center()
                 .p(px(24.))
-                .bg(black_a(0.55))
+                .bg(t::scrim())
                 .child(panel)
                 .into_any_element(),
         )

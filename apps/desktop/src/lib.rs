@@ -8,6 +8,7 @@ pub mod clean;
 pub mod close_ws;
 pub mod doctor_ui;
 pub mod engine;
+pub mod fmt;
 pub mod folder;
 pub mod git_head;
 pub mod handoff;

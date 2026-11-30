@@ -1180,3 +1180,83 @@ fn the_tui_switch_is_offered_from_every_frame(cx: &mut TestAppContext) {
     v.run_until_parked();
     assert!(shown(v), "a conductor-owned session");
 }
+
+/// The Super Agent draws with its own renderers (owner request 2026-11-29). From the TUI view it takes the session
+/// engine and its types only; the TUI's drawers and palette never come back in.
+#[test]
+fn the_super_agent_imports_no_rendering_module_of_the_tui_view() {
+    // engine, driver and window types
+    const TYPES: [&str; 10] = [
+        "TuiView",
+        "Embed",
+        "ChatTab",
+        "WantTerminal",
+        "WantPane",
+        "WantStored",
+        "driver::LiveCfg",
+        "driver::LiveUi",
+        "driver::locked_hint",
+        "layout::Hidden",
+    ];
+    const CHROME: [&str; 2] = ["icon", "OnClick"];
+    const BANNED: [&str; 5] = [
+        "widgets::codeblock",
+        "widgets::panes",
+        "widgets::syntax::styled",
+        "synthesis_cli_ui_render::theme",
+        "crate::theme::hsla",
+    ];
+    // the names after each `prefix`: a path, or the items of its `{..}` group
+    fn names(src: &str, prefix: &str) -> Vec<String> {
+        let ident = |c: char| c.is_alphanumeric() || c == '_' || c == ':';
+        src.split(prefix)
+            .skip(1)
+            .flat_map(|rest| match rest.strip_prefix('{') {
+                Some(g) => g[..g.find('}').unwrap_or(g.len())]
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                None => vec![rest.chars().take_while(|c| ident(*c)).collect::<String>()],
+            })
+            .collect()
+    }
+    let allowed = |n: &str, list: &[&str]| {
+        list.iter()
+            .any(|a| n == *a || n.starts_with(&format!("{a}::")))
+    };
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/superagent");
+    let (mut dirs, mut seen, mut bad) = (vec![root], 0, vec![]);
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                dirs.push(p);
+                continue;
+            }
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            // tests compare against the TUI on purpose; `tab_tiles` is not mounted (spec 5.2)
+            if name == "tests.rs" || name == "tab_tiles.rs" {
+                continue;
+            }
+            seen += 1;
+            let src = std::fs::read_to_string(&p).unwrap();
+            let src = src.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+            for n in names(src, "tui_view::") {
+                if !allowed(&n, &TYPES) {
+                    bad.push(format!("{}: tui_view::{n}", p.display()));
+                }
+            }
+            for n in names(src, "widgets::chrome::") {
+                if !allowed(&n, &CHROME) {
+                    bad.push(format!("{}: widgets::chrome::{n}", p.display()));
+                }
+            }
+            for b in BANNED.iter().filter(|b| src.contains(**b)) {
+                bad.push(format!("{}: {b}", p.display()));
+            }
+        }
+    }
+    assert!(seen > 30, "{seen} files read");
+    assert!(bad.is_empty(), "{bad:#?}");
+}
