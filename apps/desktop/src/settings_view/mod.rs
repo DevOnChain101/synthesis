@@ -7,6 +7,7 @@
 
 mod keys;
 pub mod model;
+mod nav;
 #[cfg(feature = "shot")]
 pub mod shot;
 
@@ -29,18 +30,19 @@ use synthesis_settings_ui::{Kind, Origin, Section};
 use crate::theme::hsla;
 use crate::tui_view::layout::Hidden;
 use model::{Cfg, Change, Control, McpForm, Model, Outcome, Row};
+use nav::{NAV, Nav};
 
-/// The popup is 720 to 860 wide (62% of the area), at most 720 high (80%), and keeps a margin to the window.
+/// The popup is 720 to 960 wide (75% of the area), at most 720 high (85%), and keeps a margin to the window.
 pub const POPUP_MIN_W: f32 = 720.;
-pub const POPUP_MAX_W: f32 = 860.;
+pub const POPUP_MAX_W: f32 = 960.;
 pub const POPUP_MAX_H: f32 = 720.;
 const MARGIN: f32 = 16.;
 /// Below this the popup is as large as the window allows.
 const MIN_W: f32 = 280.;
 const MIN_H: f32 = 240.;
-/// Spacing scale (8 / 12 / 16 / 20), the popup's side padding, and the fixed metrics of the rows and tabs.
+/// Spacing scale (8 / 12 / 16 / 20), the popup's side padding, and the fixed metrics of the rows and the list.
 const PAD: f32 = 20.;
-const TAB_H: f32 = 36.;
+const NAV_ITEM_H: f32 = 30.;
 const ROW_MIN_H: f32 = 52.;
 const NUMBER_W: f32 = 96.;
 const RESET_W: f32 = 26.;
@@ -48,13 +50,22 @@ const RESET_W: f32 = 26.;
 /// Size of the popup in a content area `w` x `h`.
 pub fn popup_size(w: f32, h: f32) -> (f32, f32) {
     (
-        (w * 0.62)
+        (w * 0.75)
             .clamp(POPUP_MIN_W, POPUP_MAX_W)
             .min(w - 2. * MARGIN)
             .max(MIN_W)
             .min(w),
-        (h * 0.8).clamp(MIN_H, POPUP_MAX_H).min(h),
+        (h * 0.85)
+            .clamp(MIN_H, POPUP_MAX_H)
+            .min(h - 2. * MARGIN)
+            .max(MIN_H)
+            .min(h),
     )
+}
+
+/// Width of the section list: narrower in a small popup.
+pub fn nav_w(pw: f32) -> f32 {
+    if pw >= 640. { 188. } else { 124. }
 }
 
 /// Width of the column all the controls of a row sit in, right-aligned.
@@ -82,37 +93,6 @@ fn card() -> gpui::Div {
         .border_color(hsla(t::BORDER))
         .bg(alpha(t::TEXT, 0.025))
         .overflow_hidden()
-}
-
-/// The tabs, in order.
-const TABS: [Section; 11] = [
-    Section::Appearance,
-    Section::Interface,
-    Section::Memory,
-    Section::Execution,
-    Section::Guards,
-    Section::Hooks,
-    Section::Providers,
-    Section::Mcp,
-    Section::Skills,
-    Section::SubAgents,
-    Section::UserPrompt,
-];
-
-fn tab_label(s: Section) -> &'static str {
-    match s {
-        Section::Appearance => "Appearance",
-        Section::Interface => "Interface",
-        Section::Memory => "Memory",
-        Section::Execution => "Execution",
-        Section::Guards => "Guards",
-        Section::Hooks => "Hooks",
-        Section::Providers => "Providers",
-        Section::Mcp => "MCP",
-        Section::Skills => "Skills",
-        Section::SubAgents => "Sub-agents",
-        Section::UserPrompt => "Prompt",
-    }
 }
 
 /// The dash panels switched off in `synt.tui.panels.*` (applied when the TUI view starts).
@@ -189,6 +169,46 @@ fn btn(id: impl Into<SharedString>, label: &str, primary: bool) -> gpui::Statefu
         .child(label.to_string())
 }
 
+/// A question over the popup: title, content, buttons.
+fn overlay(
+    selector: &'static str,
+    avail: f32,
+    title: String,
+    content: impl IntoElement,
+    buttons: Vec<gpui::Stateful<gpui::Div>>,
+) -> gpui::Div {
+    div()
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(alpha(t::BG, 0.6))
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(16.))
+        .child(
+            div()
+                .debug_selector(move || selector.to_string())
+                .w(px(420_f32.min(avail - 32.)))
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .p(px(18.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(hsla(t::ACCENT))
+                .bg(hsla(t::SURFACE))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(hsla(t::TEXT_STRONG))
+                        .child(title),
+                )
+                .child(content)
+                .child(div().flex().justify_end().gap(px(8.)).children(buttons)),
+        )
+}
+
 fn switch(on: bool, locked: bool) -> gpui::Div {
     div()
         .relative()
@@ -249,10 +269,14 @@ pub struct SettingsView {
     keys: keys::Keys,
     notice: Option<String>,
     scroll: ScrollHandle,
-    /// The tab strip's own scrolling (it never wraps).
-    tab_scroll: ScrollHandle,
-    /// The tab shown (a search shows every section).
-    tab: Section,
+    /// The section list's own scrolling.
+    nav_scroll: ScrollHandle,
+    /// The section shown (a search shows every section).
+    tab: Nav,
+    /// A removal that waits for an answer: the provider, and whether its saved key goes too.
+    remove_ask: Option<(String, bool)>,
+    /// A loop is already polling the doctor checks.
+    doctor_polling: bool,
     /// Why "Restart session" cannot be used now (the shell says).
     restart_block: Option<String>,
     /// One slider per percentage field, by key.
@@ -298,27 +322,6 @@ impl SettingsView {
         };
         if let Some(m) = &mut model {
             m.start_doctor();
-            // the checks run on their own thread: look every 250 ms until they are in, then redraw
-            cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(250))
-                        .await;
-                    let Ok(done) = this.update(cx, |v, cx| {
-                        let done = v.model.as_mut().is_none_or(|m| m.poll_doctor());
-                        if done {
-                            cx.notify();
-                        }
-                        done
-                    }) else {
-                        break;
-                    };
-                    if done {
-                        break;
-                    }
-                }
-            })
-            .detach();
         }
         let mut subs = vec![];
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
@@ -415,16 +418,19 @@ impl SettingsView {
             })
         };
         let keys = keys::Keys::new(window, cx);
-        // a revealed key does not stay on a window the person left
+        // a revealed key does not stay on a window the person left; coming back reads the files
+        // again (the person may have edited them)
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.keys.hide();
                 cx.notify();
+            } else {
+                this.reload_from_disk(window, cx);
             }
         }));
         let prov_headers = area(PROV_HEADERS_HINT, window, cx);
         let prov_models = area(PROV_MODELS_HINT, window, cx);
-        SettingsView {
+        let mut view = SettingsView {
             model,
             err,
             search,
@@ -445,15 +451,82 @@ impl SettingsView {
             keys,
             notice: None,
             scroll: ScrollHandle::new(),
-            tab_scroll: ScrollHandle::new(),
-            tab: TABS[0],
+            nav_scroll: ScrollHandle::new(),
+            tab: NAV[0],
+            remove_ask: None,
+            doctor_polling: false,
             restart_block: None,
             sliders,
             wsl_polling: false,
             prov_polling: false,
             inset,
             _subs: subs,
+        };
+        view.poll_doctor(cx);
+        view
+    }
+
+    /// The doctor checks run on their own thread: looks every 250 ms until they are in, then redraws.
+    fn poll_doctor(&mut self, cx: &mut Context<Self>) {
+        if self.doctor_polling || self.model.is_none() {
+            return;
         }
+        self.doctor_polling = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+                let Ok(done) = this.update(cx, |v, cx| {
+                    let done = v.model.as_mut().is_none_or(|m| m.poll_doctor());
+                    if done {
+                        v.doctor_polling = false;
+                        cx.notify();
+                    }
+                    done
+                }) else {
+                    break;
+                };
+                if done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Reads the files again and moves the fields whose saved value changed.
+    pub(crate) fn reload_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = |m: &Model, key: &str| {
+            m.store
+                .schema
+                .field(key)
+                .and_then(|f| match m.row(f).control {
+                    Control::Number { text, .. } => Some(text),
+                    _ => None,
+                })
+        };
+        let tui = self.tui_now();
+        let Some(m) = &mut self.model else { return };
+        let before: Vec<_> = self
+            .inputs
+            .keys()
+            .map(|k| (k.clone(), text(m, k)))
+            .collect();
+        m.reload();
+        for (key, old) in before {
+            let new = text(m, &key);
+            if new != old
+                && let (Some(new), Some(input)) = (new, self.inputs.get(&key))
+            {
+                input.update(cx, |s, cx| s.set_value(new, window, cx));
+            }
+        }
+        if self.tui_now() != tui {
+            self.show_persisted(window, cx);
+        }
+        self.poll_prov_list(cx);
+        cx.notify();
     }
 
     /// Looks every 250 ms for the engine's provider list (WSL mode, first call) until it is in, then redraws.
@@ -585,7 +658,10 @@ impl SettingsView {
 
     /// Esc: the open confirmation first, then the popup.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.keys.consent.take().is_some() {
+        if self.keys.consent.take().is_some()
+            || self.keys.import_ask.take().is_some()
+            || self.remove_ask.take().is_some()
+        {
             cx.notify();
             return;
         }
@@ -751,6 +827,7 @@ impl SettingsView {
             headers: self.prov_headers.read(cx).value().to_string(),
             models: self.prov_models.read(cx).value().to_string(),
             confirmed: String::new(),
+            auth_header: String::new(),
         };
         let typed = self.keys.typed(keys::Slot::Custom, cx);
         let mut draft = draft;
@@ -872,9 +949,27 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Remove: asks first when the provider has saved values of its own.
     fn prov_remove(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(m) = &self.model else { return };
+        let saved = !m.providers_in_wsl() && m.has_saved_values(id);
+        if saved {
+            self.remove_ask = Some((id.into(), true));
+            cx.notify();
+        } else {
+            self.prov_remove_now(id, true, window, cx);
+        }
+    }
+
+    fn prov_remove_now(
+        &mut self,
+        id: &str,
+        delete_keys: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(m) = &mut self.model else { return };
-        match m.remove_provider(id) {
+        match m.remove_provider(id, delete_keys) {
             Ok(()) => {
                 self.notice = Some(format!("Removed provider {id}."));
                 if self.prov_editing.as_deref() == Some(id) {
@@ -884,6 +979,56 @@ impl SettingsView {
             Err(e) => self.prov_error = Some(e),
         }
         cx.notify();
+    }
+
+    /// Asked before a provider with saved values is removed.
+    fn remove_dialog(&self, avail: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (id, delete) = self.remove_ask.clone()?;
+        let gone = id.clone();
+        Some(
+            overlay(
+                "remove-ask",
+                avail,
+                format!("Remove provider {id}?"),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .id("remove-keys")
+                            .debug_selector(|| "remove-keys".to_string())
+                            .tab_index(0)
+                            .focus_visible(ring)
+                            .rounded(px(10.))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                if let Some((_, d)) = &mut this.remove_ask {
+                                    *d = !*d;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(switch(delete, false)),
+                    )
+                    .child(small("Also delete its saved key", t::TEXT)),
+                vec![
+                    btn("remove-no", "Cancel", false).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.remove_ask = None;
+                            cx.notify();
+                        },
+                    )),
+                    btn("remove-yes", "Remove", true)
+                        .debug_selector(|| "remove-yes".to_string())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
+                            if let Some((_, delete)) = this.remove_ask.take() {
+                                this.prov_remove_now(&gone, delete, w, cx);
+                            }
+                        })),
+                ],
+            )
+            .into_any_element(),
+        )
     }
 
     /// Test connection: shows what is sent and where; anything but a `SYNT_*` variable waits for a click.
@@ -1312,141 +1457,264 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn info_block(&self, s: Section, m: &Model, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// The editors and read-only lists of a section, under its rows.
+    fn info_block(
+        &self,
+        n: Nav,
+        m: &Model,
+        cx: &mut Context<Self>,
+    ) -> Vec<(&'static str, Vec<AnyElement>)> {
+        let note = |s: Section| {
+            s.note()
+                .map(|n| small(n, t::MUTED).my(px(4.)).into_any_element())
+        };
+        match n {
+            Nav::Models => vec![("Providers", self.providers_block(m, cx))],
+            Nav::Mcp => vec![("Servers", self.mcp_block(m, cx))],
+            Nav::Permissions => note(Section::Guards)
+                .map(|n| ("Sandbox and network", vec![n]))
+                .into_iter()
+                .collect(),
+            Nav::Instructions => vec![
+                (
+                    "Instruction files (AGENTS.md)",
+                    self.instructions_block(m, cx),
+                ),
+                ("Skills", self.skills_block(m, cx)),
+                (
+                    "Sub-agents and prompt",
+                    [Section::SubAgents, Section::UserPrompt]
+                        .into_iter()
+                        .filter_map(note)
+                        .collect(),
+                ),
+            ],
+            Nav::Advanced => vec![
+                ("Files", self.files_block(m, cx)),
+                ("Doctor", self.doctor_block(m, cx)),
+            ],
+            _ => vec![],
+        }
+    }
+
+    fn instructions_block(&self, m: &Model, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut out: Vec<AnyElement> = vec![];
-        if let Some(n) = s.note() {
+        for (i, (p, there)) in m.agents_md.iter().enumerate() {
+            let mut row = div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .py(px(3.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(11.))
+                        .text_color(hsla(t::MUTED))
+                        .child(p.display().to_string()),
+                )
+                .child(badge(
+                    if *there { "found" } else { "missing" },
+                    if *there { t::SUCCESS } else { t::MUTED },
+                ));
+            if *there {
+                let (open, show) = (p.clone(), p.clone());
+                row = row
+                    .child(btn(format!("agents-open-{i}"), "Open", false).on_click(
+                        cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_with_system(&open)),
+                    ))
+                    .child(btn(format!("agents-reveal-{i}"), "Reveal", false).on_click(
+                        cx.listener(move |_, _: &ClickEvent, _, cx| cx.reveal_path(&show)),
+                    ));
+            }
+            out.push(row.into_any_element());
+        }
+        out
+    }
+
+    fn skills_block(&self, m: &Model, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut out: Vec<AnyElement> = vec![];
+        if let Some(n) = Section::Skills.note() {
             out.push(small(n, t::MUTED).my(px(4.)).into_any_element());
         }
-        match s {
-            Section::UserPrompt => {
-                out.push(
-                    small("Instruction files (AGENTS.md)", t::TEXT)
-                        .mt(px(6.))
-                        .into_any_element(),
-                );
-                for (p, there) in &m.agents_md {
-                    out.push(
+        for (n, d, src) in &m.skills {
+            out.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .py(px(3.))
+                    .child(
                         div()
                             .flex()
-                            .items_start()
                             .gap(px(8.))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .text_size(px(11.))
-                                    .text_color(hsla(t::MUTED))
-                                    .child(p.display().to_string()),
-                            )
-                            .child(badge(
-                                if *there { "found" } else { "missing" },
-                                if *there { t::SUCCESS } else { t::MUTED },
-                            ))
-                            .into_any_element(),
-                    );
-                }
-                out.push(
-                    small("Provider keys", t::TEXT)
-                        .mt(px(10.))
-                        .into_any_element(),
-                );
-                for k in &m.providers {
-                    out.push(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .size(px(7.))
-                                    .rounded_full()
-                                    .flex_none()
-                                    .bg(hsla(if k.set { t::SUCCESS } else { t::MUTED })),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(12.))
                                     .text_color(hsla(t::TEXT))
-                                    .child(k.provider.clone()),
+                                    .child(n.clone()),
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .text_size(px(11.))
-                                    .text_color(hsla(t::MUTED))
-                                    .child(k.label.clone()),
-                            )
-                            .into_any_element(),
-                    );
-                }
-                if let Some(e) = &m.mcp_error {
-                    out.push(
-                        small(format!("Providers could not be read: {e}"), t::ERROR)
-                            .into_any_element(),
-                    );
-                }
-                out.push(small("Doctor", t::TEXT).mt(px(10.)).into_any_element());
-                out.push(
-                    div()
-                        .id("doctor-summary")
-                        .text_size(px(11.5))
-                        .text_color(hsla(t::TEXT))
-                        .child(match (&m.doctor, &m.doctor_error) {
-                            (Some(r), _) => synthesis_app::doctor::summary(r),
-                            (None, Some(e)) => format!("not checked: {e}"),
-                            (None, None) => "checking...".into(),
-                        })
-                        .into_any_element(),
-                );
-                for r in m
-                    .doctor
-                    .iter()
-                    .flatten()
-                    .filter(|r| r.level != synthesis_app::doctor::Level::Ok)
-                {
-                    let colour = if r.level == synthesis_app::doctor::Level::Fail {
-                        t::ERROR
-                    } else {
-                        t::WARN
-                    };
-                    out.push(small(crate::doctor_ui::line(r), colour).into_any_element());
-                }
-                out.push(small("Read-only. /doctor in the chat lists every check; names of variables are shown, never values.", t::MUTED).into_any_element());
-                out.push(
-                    small("Keys are environment variables you manage (ADR-011). This view shows whether one is set, never its value, and has no field for a key.", t::MUTED)
-                        .mt(px(4.))
-                        .into_any_element(),
-                );
-            }
-            Section::Skills => {
-                for (n, d, src) in &m.skills {
-                    out.push(
+                            .child(badge(src.clone(), t::MUTED)),
+                    )
+                    .child(small(d.chars().take(140).collect::<String>(), t::MUTED))
+                    .into_any_element(),
+            );
+        }
+        let dir = m.cfg.home.join("skills");
+        if dir.is_dir() {
+            out.push(
+                div()
+                    .flex()
+                    .child(
+                        btn("skills-reveal", "Reveal the skills folder", false).on_click(
+                            cx.listener(move |_, _: &ClickEvent, _, cx| cx.reveal_path(&dir)),
+                        ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+
+    /// The optional way out to the files themselves; nothing needs it.
+    fn files_block(&self, m: &Model, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let open = |name: &'static str| {
+            btn(format!("open-{name}"), &format!("Open {name}"), false)
+                .debug_selector(move || format!("open-{name}"))
+                .tab_index(0)
+                .focus_visible(ring)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let Some(m) = &this.model else { return };
+                    match m.ensure_file(name) {
+                        Ok(p) => cx.open_with_system(&p),
+                        Err(e) => this.notice = Some(format!("{name} cannot be opened: {e}")),
+                    }
+                    cx.notify();
+                }))
+        };
+        let home = m.cfg.home.clone();
+        let mut out = vec![
+            small(
+                format!(
+                    "Optional: everything here can be edited in the files too, in {}. This window reads them again when you come back to it.",
+                    home.display()
+                ),
+                t::MUTED,
+            )
+            .into_any_element(),
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(8.))
+                .my(px(4.))
+                .child(open("settings.json"))
+                .child(open("synt.json"))
+                .child(
+                    btn("reveal-home", "Reveal folder", false)
+                        .tab_index(0)
+                        .focus_visible(ring)
+                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                            cx.reveal_path(&home)
+                        })),
+                )
+                .into_any_element(),
+        ];
+        if m.providers_in_wsl() {
+            out.push(
+                small("The engine runs in WSL and reads the synt.json inside the distro, not the one opened here.", t::WARN)
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+
+    fn doctor_block(&self, m: &Model, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut out: Vec<AnyElement> = vec![
+            div()
+                .id("doctor-summary")
+                .text_size(px(11.5))
+                .text_color(hsla(t::TEXT))
+                .child(match (&m.doctor, &m.doctor_error) {
+                    (Some(r), _) => synthesis_app::doctor::summary(r),
+                    (None, Some(e)) => format!("not checked: {e}"),
+                    (None, None) => "checking...".into(),
+                })
+                .into_any_element(),
+        ];
+        for r in m
+            .doctor
+            .iter()
+            .flatten()
+            .filter(|r| r.level != synthesis_app::doctor::Level::Ok)
+        {
+            let colour = if r.level == synthesis_app::doctor::Level::Fail {
+                t::ERROR
+            } else {
+                t::WARN
+            };
+            out.push(small(crate::doctor_ui::line(r), colour).into_any_element());
+        }
+        out.push(
+            div()
+                .flex()
+                .my(px(4.))
+                .child(
+                    btn("doctor-run", "Run again", false)
+                        .debug_selector(|| "doctor-run".to_string())
+                        .tab_index(0)
+                        .focus_visible(ring)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if let Some(m) = &mut this.model {
+                                // a run in progress is left to finish
+                                if !this.doctor_polling {
+                                    m.rerun_doctor();
+                                }
+                            }
+                            this.poll_doctor(cx);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        );
+        out.push(small("Read-only. /doctor in the chat lists every check; names of variables are shown, never values.", t::MUTED).into_any_element());
+        out.push(
+            small("Provider keys", t::TEXT)
+                .mt(px(10.))
+                .into_any_element(),
+        );
+        for k in &m.providers {
+            out.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .py(px(3.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(hsla(t::TEXT))
-                                            .child(n.clone()),
-                                    )
-                                    .child(badge(src.clone(), t::MUTED)),
-                            )
-                            .child(small(d.chars().take(140).collect::<String>(), t::MUTED))
-                            .into_any_element(),
-                    );
-                }
-            }
-            Section::Providers => out.extend(self.providers_block(m, cx)),
-            Section::Mcp => out.extend(self.mcp_block(m, cx)),
-            Section::Interface => out.extend(self.panels_block(cx)),
-            _ => {}
+                            .size(px(7.))
+                            .rounded_full()
+                            .flex_none()
+                            .bg(hsla(if k.set { t::SUCCESS } else { t::MUTED })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(hsla(t::TEXT))
+                            .child(k.provider.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(11.))
+                            .text_color(hsla(t::MUTED))
+                            .child(k.label.clone()),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if let Some(e) = &m.mcp_error {
+            out.push(
+                small(format!("Providers could not be read: {e}"), t::ERROR).into_any_element(),
+            );
         }
         out
     }
@@ -1751,7 +2019,9 @@ impl SettingsView {
                 .child(head)
                 .child(small(format!("key: {status}"), color))
                 .child(small(models, t::MUTED));
-            col = col.children(self.test_lines(m, &e.id, cx));
+            col = col
+                .children(self.import_row(m, &e.id, cx))
+                .children(self.test_lines(m, &e.id, cx));
             out.push(col.into_any_element());
         }
         let editing = self.prov_editing.as_deref();
@@ -2122,49 +2392,38 @@ impl SettingsView {
 }
 
 impl SettingsView {
-    /// The tab strip: one line that never wraps. It scrolls sideways when the popup is too narrow, with a fade at
-    /// the edge that hides tabs; the active tab is underlined; Left/Right (strip focused) and Ctrl/Cmd+[ ] switch.
-    fn tabs(&self, cx: &mut Context<Self>) -> AnyElement {
-        let off = self.tab_scroll.offset().x;
-        let max = self.tab_scroll.max_offset().x;
-        let fade = |left: bool| {
-            let (a, b) = (crate::theme::solid(t::SURFACE), alpha(t::SURFACE, 0.));
-            let (from, to) = if left { (a, b) } else { (b, a) };
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .w(px(28.))
-                .when(left, |d| d.left_0())
-                .when(!left, |d| d.right_0())
-                .bg(gpui::linear_gradient(
-                    90.,
-                    gpui::linear_color_stop(from, 0.),
-                    gpui::linear_color_stop(to, 1.),
-                ))
-        };
-        let mut row = div()
-            .id("settings-tabs")
-            .debug_selector(|| "tabs".to_string())
+    /// The section list: one focus stop, Up/Down (or Ctrl/Cmd+[ ]) step through it; it scrolls
+    /// when the popup is short.
+    fn nav_list(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let searching = self
+            .model
+            .as_ref()
+            .is_some_and(|m| !m.filter.trim().is_empty());
+        let mut list = div()
+            .id("settings-nav-list")
+            .size_full()
             .flex()
-            .flex_nowrap()
-            .h_full()
-            .overflow_x_scroll()
-            .track_scroll(&self.tab_scroll)
-            .gap(px(2.));
-        for t in TABS {
-            let on = t == self.tab;
-            row = row.child(
+            .flex_col()
+            .gap(px(1.))
+            .p(px(8.))
+            .overflow_y_scroll()
+            .track_scroll(&self.nav_scroll);
+        for n in NAV {
+            let on = n == self.tab && !searching;
+            list = list.child(
                 div()
-                    .id(SharedString::from(format!("tab-{}", tab_label(t))))
-                    .debug_selector(move || format!("tab-{}", tab_label(t)))
+                    .id(SharedString::from(format!("nav-{n:?}")))
+                    .debug_selector(move || format!("nav-{n:?}"))
                     .flex_none()
                     .flex()
                     .items_center()
-                    .h_full()
-                    .px(px(7.))
-                    .whitespace_nowrap()
+                    .h(px(NAV_ITEM_H))
+                    .px(px(8.))
+                    .rounded(px(6.))
                     .cursor_pointer()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .text_size(px(12.))
                     .font_weight(if on {
                         FontWeight::MEDIUM
@@ -2172,64 +2431,62 @@ impl SettingsView {
                         FontWeight::NORMAL
                     })
                     .text_color(hsla(if on { t::TEXT_STRONG } else { t::MUTED }))
-                    .border_b_2()
-                    .border_color(if on {
-                        hsla(t::ACCENT)
-                    } else {
-                        alpha(t::ACCENT, 0.)
-                    })
+                    .when(on, |d| d.bg(alpha(t::ACCENT, 0.24)))
                     .hover(|d| d.text_color(hsla(t::TEXT_STRONG)))
                     .on_click(
-                        cx.listener(move |this, _: &ClickEvent, w, cx| this.set_tab(t, w, cx)),
+                        cx.listener(move |this, _: &ClickEvent, w, cx| this.set_tab(n, w, cx)),
                     )
-                    .child(tab_label(t)),
+                    .child(n.label()),
             );
         }
         div()
-            .id("settings-tabs-nav")
-            .relative()
-            .h(px(TAB_H))
+            .id("settings-nav")
+            .debug_selector(|| "settings-nav".to_string())
+            .w(px(width))
+            .h_full()
             .flex_none()
-            .border_b_1()
+            .border_r_1()
             .border_color(alpha(t::TEXT, 0.10))
             .tab_index(0)
             .focus_visible(ring)
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, w, cx| {
                 let step = match ev.keystroke.key.as_str() {
-                    "left" => -1,
-                    "right" => 1,
+                    "up" => -1,
+                    "down" => 1,
                     _ => return,
                 };
                 this.step_tab(step, w, cx);
                 cx.stop_propagation();
             }))
-            .child(row)
-            .when(off < px(-1.), |d| d.child(fade(true)))
-            .when(max > px(0.) && off > -max + px(1.), |d| {
-                d.child(fade(false))
-            })
+            .child(list)
             .into_any_element()
     }
 
-    fn set_tab(&mut self, t: Section, window: &mut Window, cx: &mut Context<Self>) {
-        self.tab = t;
+    /// Shows a section; a search is left.
+    fn set_tab(&mut self, n: Nav, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab = n;
+        self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        if let Some(m) = &mut self.model {
+            m.filter.clear();
+        }
         self.keys.wipe(window, cx);
         self.poll_prov_list(cx);
         self.scroll.set_offset(gpui::point(px(0.), px(0.)));
-        if let Some(i) = TABS.iter().position(|x| *x == t) {
-            self.tab_scroll.scroll_to_item(i);
+        if let Some(i) = NAV.iter().position(|x| *x == n) {
+            self.nav_scroll.scroll_to_item(i);
         }
         cx.notify();
     }
 
-    /// The tab `by` places further (wrapping round).
+    /// The section `by` places further (wrapping round).
     fn step_tab(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let i = TABS.iter().position(|x| *x == self.tab).unwrap_or(0) as isize;
-        let to = TABS[(i + by).rem_euclid(TABS.len() as isize) as usize];
+        let i = NAV.iter().position(|x| *x == self.tab).unwrap_or(0) as isize;
+        let to = NAV[(i + by).rem_euclid(NAV.len() as isize) as usize];
         self.set_tab(to, window, cx);
     }
 
-    /// The body: cards of rows under section headings (the tab's, or every tab's matches while searching).
+    /// The body: cards of rows under section headings, then the section's editors (the chosen
+    /// section's, or every section's matches while searching).
     fn body(&self, cw: f32, cx: &mut Context<Self>) -> gpui::Div {
         let mut body = div().flex().flex_col();
         let Some(m) = &self.model else {
@@ -2238,24 +2495,29 @@ impl SettingsView {
             }
             return body;
         };
-        let q = m.filter.trim();
+        let q = m.filter.trim().to_lowercase();
         let searching = !q.is_empty();
         let mut first = true;
-        for g in m.groups() {
-            if !searching && g.section != self.tab {
+        let groups = m.groups();
+        for n in NAV {
+            if !searching && n != self.tab {
                 continue;
             }
             // rows of one card share a `group`; cards keep the order the schema lists them in
             let mut cards: Vec<(&str, Vec<&Row>)> = vec![];
-            for r in &g.rows {
-                match cards.iter_mut().find(|(n, _)| *n == r.group) {
+            let rows = groups
+                .iter()
+                .flat_map(|g| g.rows.iter().map(move |r| (g.section, r)))
+                .filter(|(s, r)| Nav::of(&r.key, *s) == n);
+            for (_, r) in rows {
+                match cards.iter_mut().find(|(g, _)| *g == r.group) {
                     Some((_, v)) => v.push(r),
                     None => cards.push((r.group, vec![r])),
                 }
             }
             for (name, rows) in cards {
                 let title = if searching {
-                    format!("{} \u{b7} {name}", tab_label(g.section))
+                    format!("{} \u{b7} {name}", n.label())
                 } else {
                     name.to_string()
                 };
@@ -2265,28 +2527,46 @@ impl SettingsView {
                 for (i, r) in rows.iter().enumerate() {
                     card = card.child(self.field_row(r, cw, i == 0, cx));
                 }
-                if g.section == Section::Interface && name == "Panels" && !searching {
+                if n == Nav::Interface && name == "Panels" && !searching {
                     card = card.child(div().p(px(14.)).children(self.panels_block(cx)));
                 }
                 body = body.child(card);
             }
-            if !searching && g.section == Section::Guards {
-                body = body.child(self.heading("Trusted folders", first));
-                first = false;
-                body = body.child(self.trusted_card(m, cw, cx));
+            if searching && !n.finds(&q) {
+                continue;
             }
-            if !searching {
-                let info = self.info_block(g.section, m, cx);
-                if !info.is_empty() {
-                    let title = if g.rows.is_empty() {
-                        tab_label(g.section)
-                    } else {
-                        "Details"
-                    };
-                    body = body.child(self.heading(title, first));
-                    first = false;
-                    body = body.child(card().p(px(14.)).children(info));
+            let titled = |t: &str| {
+                if searching {
+                    format!("{} \u{b7} {t}", n.label())
+                } else {
+                    t.to_string()
                 }
+            };
+            if n == Nav::Permissions {
+                body = body
+                    .child(self.heading(&titled("Trusted folders"), first))
+                    .child(self.trusted_card(m, cw, cx));
+                first = false;
+            }
+            // searched for by name only: its rows are already above
+            if searching && n == Nav::Interface {
+                body = body
+                    .child(self.heading(&titled("Panels"), first))
+                    .child(card().p(px(14.)).children(self.panels_block(cx)));
+                first = false;
+            }
+            for (title, info) in self.info_block(n, m, cx) {
+                if info.is_empty() {
+                    continue;
+                }
+                body = body
+                    .child(self.heading(&titled(title), first))
+                    .child(card().p(px(14.)).children(info));
+                first = false;
+            }
+            if first && !searching {
+                body = body.child(small("Nothing to set here yet.", t::MUTED));
+                first = false;
             }
         }
         if first {
@@ -2373,12 +2653,15 @@ impl Render for SettingsView {
             f32::from(vp.width) - self.inset,
             f32::from(vp.height) - crate::ui::TITLEBAR_H,
         );
-        let cw = control_w(pw);
+        let nw = nav_w(pw);
+        let cw = control_w(pw - nw);
         let body = self.body(cw, cx);
         let diag = self.model.as_ref().and_then(|m| self.diagnostics(m));
         let dialog = self
             .confirm_dialog(pw, cx)
-            .or_else(|| self.consent_dialog(pw, cx));
+            .or_else(|| self.consent_dialog(pw, cx))
+            .or_else(|| self.import_dialog(pw, cx))
+            .or_else(|| self.remove_dialog(pw, cx));
         let sw = (pw * 0.36).clamp(140., 300.);
 
         let header = div()
@@ -2433,26 +2716,33 @@ impl Render for SettingsView {
             .overflow_hidden()
             // the popup swallows clicks; the backdrop under it closes
             .occlude()
-            .child(header)
-            .child(div().px(px(PAD)).flex_none().child(self.tabs(cx)))
+            .child(header.border_b_1().border_color(alpha(t::TEXT, 0.10)))
             .child(
                 div()
-                    .relative()
+                    .flex()
                     .flex_1()
                     .min_h(px(0.))
+                    .child(self.nav_list(nw, cx))
                     .child(
                         div()
-                            .id("settings-scroll")
-                            .debug_selector(|| "settings-scroll".to_string())
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll)
-                            .px(px(PAD))
-                            .pt(px(16.))
-                            .pb(px(16.))
-                            .child(body),
-                    )
-                    .child(Scrollbar::vertical(&self.scroll)),
+                            .relative()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .h_full()
+                            .child(
+                                div()
+                                    .id("settings-scroll")
+                                    .debug_selector(|| "settings-scroll".to_string())
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.scroll)
+                                    .px(px(PAD))
+                                    .pt(px(16.))
+                                    .pb(px(16.))
+                                    .child(body),
+                            )
+                            .child(Scrollbar::vertical(&self.scroll)),
+                    ),
             )
             .children(diag.map(|d| div().px(px(PAD)).pb(px(6.)).child(d)))
             .child(self.footer(cx))
@@ -2504,14 +2794,15 @@ mod tests {
     use synthesis_config::{Env, ProjectTrust};
 
     #[test]
-    fn popup_is_720_to_860_wide_at_most_720_high_and_keeps_a_margin() {
-        assert_eq!(popup_size(1400., 870.), (860., 696.));
-        assert_eq!(popup_size(1000., 670.), (720., 536.));
-        assert_eq!(popup_size(700., 600.), (668., 480.));
+    fn popup_is_720_to_960_wide_at_most_720_high_and_keeps_a_margin() {
+        assert_eq!(popup_size(1400., 870.), (960., 720.));
+        assert_eq!(popup_size(1000., 670.), (750., 569.5));
+        assert_eq!(popup_size(700., 600.), (668., 510.));
         // never over the area, even tiny ones
         assert_eq!(popup_size(260., 200.), (260., 200.));
         assert_eq!(control_w(720.), 259.2);
         assert_eq!(control_w(300.), 168.);
+        assert_eq!((nav_w(720.), nav_w(500.)), (188., 124.));
     }
 
     #[test]
@@ -2593,13 +2884,13 @@ mod tests {
             near(p.size.height, ph, "height");
             near(p.origin.x, (w - pw) / 2., "x");
             near(p.origin.y, (h - ph) / 2., "y");
-            // the search box, the tabs and the first row stay inside the popup
+            // the search box, the list and the first row stay inside the popup
             let s = b(v, "settings-search");
             assert!(
                 s.origin.x >= p.origin.x && s.right() <= p.right() + px(0.5),
                 "{w}: search inside"
             );
-            let r = b(v, "row-synt.tui.opacity");
+            let r = b(v, "row-synt.modelInfo.fetch");
             assert!(
                 r.origin.x >= p.origin.x && r.right() <= p.right() + px(0.5),
                 "{w}: row inside"
@@ -2608,37 +2899,43 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_tab_strip_never_wraps(cx: &mut TestAppContext) {
+    fn every_section_is_listed_and_reached_with_the_keyboard(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::apply(cx);
+        });
         let dir = tempfile::tempdir().unwrap();
-        for w in [360., 480., 720., 760., 800., 860., 1000., 1400.] {
-            let v = open(cx, dir.path(), w, 800.);
-            let first = b(v, "tab-Appearance");
-            for t in TABS {
-                let r = b(
-                    v,
-                    Box::leak(format!("tab-{}", tab_label(t)).into_boxed_str()),
-                );
-                assert_eq!(
-                    r.origin.y,
-                    first.origin.y,
-                    "{w}: {} on the same line",
-                    tab_label(t)
-                );
-                assert_eq!(r.size.height, first.size.height, "{w}");
-            }
-            assert!(f32::from(first.size.height) <= TAB_H, "{w}: one line");
-            // where all eleven fit the popup (about 810 wide with the margin) they are all inside it; narrower, the
-            // strip scrolls
-            let p = b(v, "settings-panel");
-            let last = b(v, "tab-Prompt");
-            if popup_size(w, 800. - crate::ui::TITLEBAR_H).0 >= 820. {
+        for (w, h) in [(360., 420.), (800., 600.), (1400., 900.)] {
+            let c = cfg(dir.path());
+            let (ent, v) =
+                cx.add_window_view(|window, cx| SettingsView::new(window, cx, Ok(c), 0.));
+            v.simulate_resize(size(px(w), px(h)));
+            v.run_until_parked();
+            let (p, list) = (b(v, "settings-panel"), b(v, "settings-nav"));
+            assert!(list.right() < p.right() && list.bottom() <= p.bottom());
+            click(v, "nav-Models");
+            // the list has the focus after the click: Down walks every section and wraps
+            for n in NAV.iter().skip(1).chain([&NAV[0]]) {
+                v.simulate_keystrokes("down");
+                assert_eq!(ent.read_with(v, |s, _| s.tab), *n, "{w}x{h}");
+                // the section shows something, and the chosen item is in view
+                let item = b(v, Box::leak(format!("nav-{n:?}").into_boxed_str()));
                 assert!(
-                    last.right() <= p.right() - px(PAD),
-                    "{w}: every tab visible ({:?} vs {:?})",
-                    last.right(),
-                    p.right()
+                    item.origin.y >= list.origin.y - px(0.5)
+                        && item.bottom() <= list.bottom() + px(0.5),
+                    "{w}x{h}: {n:?} in view"
                 );
+                assert!(v.debug_bounds("no-match").is_none());
             }
+            v.simulate_keystrokes("up");
+            assert_eq!(ent.read_with(v, |s, _| s.tab), Nav::Advanced);
+        }
+    }
+
+    #[test]
+    fn every_schema_key_has_a_listed_section() {
+        for f in &synthesis_settings_ui::SettingsSchema::new().fields {
+            assert!(NAV.contains(&Nav::of(&f.key, f.section)), "{}", f.key);
         }
     }
 
@@ -2648,7 +2945,7 @@ mod tests {
         let v = open(cx, dir.path(), 1000., 800.);
         for (tab, keys) in [
             (
-                "tab-Interface",
+                "nav-Interface",
                 vec![
                     "synt.tui.show_thinking",
                     "synt.tui.logo",
@@ -2656,18 +2953,18 @@ mod tests {
                 ],
             ),
             (
-                "tab-Appearance",
+                "nav-Appearance",
                 vec!["synt.tui.opacity", "synt.tui.blur", "synt.desktop.material"],
             ),
             (
-                "tab-Memory",
+                "nav-Memory",
                 vec![
                     "synt.memory.enabled",
                     "synt.memory.daily_budget_usd",
                     "synt.images.retentionDays",
                 ],
             ),
-            ("tab-MCP", vec!["synt.mcp.toolSearch", "synt.mcp.servers"]),
+            ("nav-Mcp", vec!["synt.mcp.toolSearch", "synt.mcp.servers"]),
         ] {
             click(v, tab);
             let edges: Vec<f32> = keys
@@ -2708,7 +3005,7 @@ mod tests {
             });
             v.run_until_parked();
         };
-        // the Appearance tab is open, but a match in Memory shows, and the unrelated opacity row does not
+        // the first section is open, but a match in Memory shows, and the unrelated opacity row does not
         search(v, "retention");
         assert!(v.debug_bounds("row-synt.images.retentionDays").is_some());
         assert!(v.debug_bounds("row-synt.tui.opacity").is_none());
@@ -2716,17 +3013,22 @@ mod tests {
         search(v, "zzzz-nothing");
         assert!(v.debug_bounds("no-match").is_some());
         assert!(v.debug_bounds("footer").is_some(), "the footer stays");
-        search(v, "");
+        // any key is found by its name, and the editors of a section by theirs
+        for f in &synthesis_settings_ui::SettingsSchema::new().fields {
+            search(v, &f.key.to_lowercase());
+            let row = Box::leak(format!("row-{}", f.key).into_boxed_str());
+            assert!(v.debug_bounds(row).is_some(), "{}", f.key);
+        }
+        for (q, there) in [("synt.json", "open-synt.json"), ("doctor", "doctor-run")] {
+            search(v, q);
+            assert!(v.debug_bounds(there).is_some(), "{q}");
+        }
+        // choosing a section leaves the search
+        search(v, "retention");
+        click(v, "nav-Appearance");
+        v.run_until_parked();
         assert!(v.debug_bounds("row-synt.tui.opacity").is_some());
-        // the arrow keys of the tab strip step through the tabs and wrap round
-        v.update(|w, cx| {
-            ent.update(cx, |s, cx| {
-                s.step_tab(-1, w, cx);
-                assert_eq!(s.tab, TABS[TABS.len() - 1]);
-                s.step_tab(1, w, cx);
-                assert_eq!(s.tab, TABS[0]);
-            })
-        });
+        ent.read_with(v, |s, _| assert_eq!(s.model.as_ref().unwrap().filter, ""));
     }
 
     #[gpui::test]
@@ -2740,7 +3042,7 @@ mod tests {
         let file = c.home.join("synt.json");
         let (ent, v) = cx.add_window_view(|window, cx| SettingsView::new(window, cx, Ok(c), 0.));
         v.simulate_resize(size(px(1000.), px(900.)));
-        click(v, "tab-Providers");
+        click(v, "nav-Models");
         let fill = |v: &mut VisualTestContext, i: usize, text: &'static str| {
             v.update(|w, cx| {
                 ent.update(cx, |s, cx| {
@@ -2890,7 +3192,7 @@ mod tests {
                 s.model.as_mut().unwrap().use_secrets(none);
             })
         });
-        click(v, "tab-Providers");
+        click(v, "nav-Models");
         let act =
             |v: &mut VisualTestContext,
              f: &dyn Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>)| {
@@ -3026,8 +3328,10 @@ mod tests {
                 .unwrap()
                 .contains("late.example")
         );
-        // removing the provider removes its key
+        // removing the provider asks, and by default takes its key along
         act(v, &|s, w, cx| s.prov_remove("acme", w, cx));
+        click(v, "remove-yes");
+        v.run_until_parked();
         let none = Secrets::with_store(&home, Err("x".into()));
         assert!(none.entries().unwrap().is_empty());
     }
@@ -3036,11 +3340,12 @@ mod tests {
     fn tabs_show_one_section_and_a_search_shows_all(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let v = open(cx, dir.path(), 1000., 800.);
-        // Appearance is the first tab: opacity and blur, not the memory rows
+        // Appearance: opacity and blur, not the memory rows
+        click(v, "nav-Appearance");
         assert!(v.debug_bounds("row-synt.tui.opacity").is_some());
         assert!(v.debug_bounds("row-synt.tui.blur").is_some());
         assert!(v.debug_bounds("row-synt.memory.enabled").is_none());
-        click(v, "tab-Memory");
+        click(v, "nav-Memory");
         assert!(v.debug_bounds("row-synt.memory.enabled").is_some());
         assert!(v.debug_bounds("row-synt.tui.opacity").is_none());
     }
@@ -3237,5 +3542,127 @@ mod tests {
         let h = hidden_from(&t);
         assert!(h.usage && !h.session);
         assert!(dir.path().join("home/settings.json").exists());
+    }
+
+    #[gpui::test]
+    fn an_env_key_is_imported_after_the_dialog_and_removal_asks_about_it(cx: &mut TestAppContext) {
+        use synthesis_config::secrets::Secrets;
+        const KEY: &str = "fake-import-key-0123456789abcdefWXYZ";
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::apply(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cfg(dir.path());
+        let home = c.home.clone();
+        c.env = Env::from_pairs([
+            ("HOME", home.to_string_lossy().into_owned()),
+            ("SYNT_HOME", home.to_string_lossy().into_owned()),
+            ("SYNT_GW", KEY.to_string()),
+        ]);
+        let write = || {
+            std::fs::write(
+                home.join("synt.json"),
+                serde_json::json!({"$schema": synthesis_config::SCHEMA_V1, "providers": {"gw": {
+                    "type": "openai", "baseURL": "https://gw.example.com/v1",
+                    "apiKey": "{env:SYNT_GW}"}}})
+                .to_string(),
+            )
+            .unwrap()
+        };
+        write();
+        let (ent, v) = cx.add_window_view(|window, cx| SettingsView::new(window, cx, Ok(c), 0.));
+        v.simulate_resize(size(px(1000.), px(900.)));
+        // never the computer's store: none here, so only the consented file takes a key
+        let secrets = Secrets::with_store(&home, Err("test".into()));
+        v.update(|_, cx| {
+            ent.update(cx, |s, cx| {
+                let m = s.model.as_mut().unwrap();
+                m.use_secrets(secrets.clone());
+                m.reload();
+                cx.notify();
+            })
+        });
+        v.run_until_parked();
+        let plan = ent.read_with(v, |s, _| {
+            s.model.as_ref().unwrap().imports["gw"].clone().unwrap()
+        });
+        assert!(v.debug_bounds("import-gw").is_some());
+        v.update(|_, cx| {
+            ent.update(cx, |s, cx| {
+                s.keys.import_ask = Some(("gw".into(), plan));
+                cx.notify();
+            })
+        });
+        v.run_until_parked();
+        // nothing is stored by showing the question
+        assert!(secrets.entries().unwrap().is_empty());
+        click(v, "import-yes");
+        v.run_until_parked();
+        assert!(secrets.entries().unwrap().is_empty());
+        click(v, "key-consent-yes");
+        v.run_until_parked();
+        let file = || std::fs::read_to_string(home.join("synt.json")).unwrap();
+        assert!(file().contains("{secret:provider/gw/apiKey}") && !file().contains(KEY));
+        assert_eq!(secrets.entries().unwrap().len(), 1);
+        ent.read_with(v, |s, _| {
+            assert!(s.model.as_ref().unwrap().imports.is_empty())
+        });
+        // removing asks about the saved key; switched off, the key stays
+        let remove = |v: &mut VisualTestContext| {
+            v.update(|w, cx| ent.update(cx, |s, cx| s.prov_remove("gw", w, cx)));
+            v.run_until_parked();
+        };
+        remove(v);
+        assert!(file().contains("\"gw\""));
+        click(v, "remove-keys");
+        v.run_until_parked();
+        click(v, "remove-yes");
+        v.run_until_parked();
+        assert!(!file().contains("\"gw\""));
+        assert_eq!(secrets.entries().unwrap().len(), 1);
+        // the default takes it along
+        write();
+        remove(v);
+        click(v, "remove-yes");
+        v.run_until_parked();
+        assert!(secrets.entries().unwrap().is_empty());
+    }
+
+    #[gpui::test]
+    fn a_file_edited_outside_is_read_again_and_a_missing_one_can_be_started(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::apply(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let c = cfg(dir.path());
+        let home = c.home.clone();
+        let (ent, v) = cx.add_window_view(|window, cx| SettingsView::new(window, cx, Ok(c), 0.));
+        v.update(|w, cx| {
+            ent.update(cx, |s, cx| {
+                let m = s.model.as_ref().unwrap();
+                let p = m.ensure_file("synt.json").unwrap();
+                assert!(
+                    std::fs::read_to_string(&p)
+                        .unwrap()
+                        .contains(synthesis_config::SCHEMA_V1)
+                );
+                std::fs::write(
+                    home.join("settings.json"),
+                    r#"{"synt":{"budget":{"max_turns":7}}}"#,
+                )
+                .unwrap();
+                // an existing file is never replaced
+                m.ensure_file("settings.json").unwrap();
+                s.reload_from_disk(w, cx);
+                assert_eq!(
+                    s.inputs["synt.budget.max_turns"].read(cx).value().as_ref(),
+                    "7"
+                );
+            })
+        });
     }
 }

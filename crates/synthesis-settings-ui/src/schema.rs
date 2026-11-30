@@ -560,6 +560,7 @@ pub fn group_of(key: &str, section: Section) -> &'static str {
         Execution
             if key.starts_with("synt.shell.")
                 || key.starts_with("synt.sandbox.")
+                || key.starts_with("synt.secrets.")
                 || key == "env" =>
         {
             "Shell and environment"

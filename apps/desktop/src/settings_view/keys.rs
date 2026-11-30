@@ -11,13 +11,13 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{Icon, IconName, Sizable as _};
-use synthesis_app::provider_cfg::{Draft, Entry};
+use synthesis_app::provider_cfg::{Draft, Entry, Import};
 use synthesis_cli_ui_render::theme as t;
 use synthesis_config::Protocol;
 use synthesis_config::secrets::{SecretText, api_key_name, reference};
 
 use super::model::{Model, Stored};
-use super::{SettingsView, activates, alpha, badge, btn, card, ring, small};
+use super::{SettingsView, activates, alpha, badge, btn, card, overlay, ring, small};
 use crate::theme::hsla;
 
 /// How long a revealed key stays on screen.
@@ -61,6 +61,13 @@ pub(super) struct Save {
     pub after: After,
 }
 
+/// What waits for the consent to an unencrypted file.
+#[derive(Clone)]
+pub(super) enum Waiting {
+    Save(Save),
+    Import { id: String, hash: String },
+}
+
 /// A masked field; leaving it hides what it revealed.
 struct Field {
     input: Entity<InputState>,
@@ -101,8 +108,11 @@ pub(super) struct Keys {
     /// Counts the times the key fields were left: a store reply from before changes no field,
     /// asks nothing and starts nothing.
     left: u64,
-    /// A save waiting for the consent to an unencrypted file: why there is no secure storage.
-    pub consent: Option<(String, Save)>,
+    /// A save or import waiting for the consent to an unencrypted file: why there is no secure
+    /// storage.
+    pub consent: Option<(String, Waiting)>,
+    /// An import the person is reading before they say yes: the provider and what is copied.
+    pub import_ask: Option<(String, Import)>,
     pub after_confirm: After,
     /// A store call is running.
     busy: bool,
@@ -120,6 +130,7 @@ impl Keys {
             seq: 0,
             left: 0,
             consent: None,
+            import_ask: None,
             after_confirm: After::default(),
             busy: false,
             builtin_error: None,
@@ -136,6 +147,7 @@ impl Keys {
         self.hide();
         self.left += 1;
         self.consent = None;
+        self.import_ask = None;
         self.custom = field(Slot::Custom, window, cx);
         self.builtin = [0, 1].map(|i| field(Slot::Builtin(i), window, cx));
     }
@@ -280,7 +292,9 @@ impl SettingsView {
                         window,
                         cx,
                     ),
-                    Ok(Stored::NoSecureStore(why)) => v.keys.consent = Some((why, save)),
+                    Ok(Stored::NoSecureStore(why)) => {
+                        v.keys.consent = Some((why, Waiting::Save(save)))
+                    }
                     Err(e) => v.keys.fail(save.slot, e, &mut v.prov_error),
                 }
                 cx.notify();
@@ -316,6 +330,122 @@ impl SettingsView {
             window,
             cx,
         );
+    }
+
+    /// Copies the key into the store off the UI thread (the person said yes to the dialog).
+    pub(super) fn import_key(
+        &mut self,
+        id: String,
+        hash: String,
+        allow_file: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(m) = &self.model else { return };
+        if self.keys.busy {
+            return;
+        }
+        let store = match m.key_store() {
+            Ok(s) => s,
+            Err(e) => {
+                self.prov_error = Some(e);
+                return cx.notify();
+            }
+        };
+        self.keys.busy = true;
+        let left = self.keys.left;
+        let (job_id, job_hash) = (id.clone(), hash.clone());
+        let job = cx
+            .background_executor()
+            .spawn(async move { store.import(&job_id, &job_hash, allow_file) });
+        cx.spawn(async move |this, cx| {
+            let r = job.await;
+            let _ = this.update(cx, |v, cx| {
+                v.keys.busy = false;
+                let here = v.keys.left == left;
+                match r {
+                    Ok(Stored::Saved(_)) => {
+                        v.notice = Some(format!(
+                            "Saved the key of {id} into secure storage. Remove the old variable, file or auth.json entry yourself once it works."
+                        ));
+                    }
+                    Ok(Stored::NoSecureStore(why)) if here => {
+                        v.keys.consent = Some((why, Waiting::Import { id, hash }));
+                    }
+                    Ok(Stored::NoSecureStore(_)) => {}
+                    Err(e) => v.notice = Some(format!("The key of {id} was not imported: {e}")),
+                }
+                if let Some(m) = &mut v.model {
+                    m.keys_changed();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Under a provider: what can be copied into secure storage, or why it cannot.
+    pub(super) fn import_row(
+        &self,
+        m: &Model,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let row = match m.imports.get(id)? {
+            Err(e) => {
+                small(format!("Cannot save into secure storage: {e}"), t::MUTED).into_any_element()
+            }
+            Ok(plan) => {
+                let (id, plan2) = (id.to_string(), plan.clone());
+                let selector = format!("import-{id}");
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        btn(selector.clone(), "Save into secure storage", false)
+                            .debug_selector(move || selector.clone())
+                            .tab_index(0)
+                            .focus_visible(ring)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.keys.import_ask = Some((id.clone(), plan2.clone()));
+                                cx.notify();
+                            })),
+                    )
+                    .child(small(format!("from {}", plan.from), t::MUTED))
+                    .into_any_element()
+            }
+        };
+        Some(row)
+    }
+
+    /// What is copied and where it will be sent, before anything is read.
+    pub(super) fn import_dialog(&self, avail: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (id, plan) = self.keys.import_ask.as_ref()?;
+        Some(
+            overlay(
+                "import-ask",
+                avail,
+                format!("Save the key of {id} into secure storage?"),
+                div().text_color(hsla(t::TEXT)).child(plan.text.clone()),
+                vec![
+                    btn("import-no", "Cancel", false).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.keys.import_ask = None;
+                            cx.notify();
+                        },
+                    )),
+                    btn("import-yes", "Save into secure storage", true)
+                        .debug_selector(|| "import-yes".to_string())
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if let Some((id, plan)) = this.keys.import_ask.take() {
+                                this.import_key(id, plan.hash, false, cx);
+                            }
+                        })),
+                ],
+            )
+            .into_any_element(),
+        )
     }
 
     fn delete_key(
@@ -665,6 +795,7 @@ impl SettingsView {
                 )
                 .child(self.key_field(slot, revealable, cx))
                 .child(buttons)
+                .children(self.import_row(m, id, cx))
                 .children(self.test_lines(m, id, cx));
             if let Some((_, e)) = self.keys.builtin_error.as_ref().filter(|(n, _)| *n == i) {
                 c = c.child(small(e.clone(), t::ERROR));
@@ -678,63 +809,36 @@ impl SettingsView {
     pub(super) fn consent_dialog(&self, avail: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (why, _) = self.keys.consent.as_ref()?;
         Some(
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .bg(alpha(t::BG, 0.6))
-                .flex()
-                .items_center()
-                .justify_center()
-                .px(px(16.))
-                .child(
-                    div()
-                        .debug_selector(|| "key-consent".to_string())
-                        .w(px(420_f32.min(avail - 32.)))
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.))
-                        .p(px(18.))
-                        .rounded(px(12.))
-                        .border_1()
-                        .border_color(hsla(t::ACCENT))
-                        .bg(hsla(t::SURFACE))
-                        .child(
-                            div()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(hsla(t::TEXT_STRONG))
-                                .child("Save the key unencrypted?"),
-                        )
-                        .child(div().text_color(hsla(t::WARN)).child(format!(
-                            "No secure storage is available on this computer ({why}). Save the key unencrypted in your Synthesis folder? Programs running as you can read it."
-                        )))
-                        .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .gap(px(8.))
-                                .child(
-                                    btn("key-consent-no", "Cancel", false).on_click(cx.listener(
-                                        |this, _: &ClickEvent, _, cx| {
-                                            this.keys.consent = None;
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    btn("key-consent-yes", "Save unencrypted", true)
-                                        .debug_selector(|| "key-consent-yes".to_string())
-                                        .on_click(cx.listener(
-                                            |this, _: &ClickEvent, w, cx| {
-                                                if let Some((_, save)) = this.keys.consent.take() {
-                                                    this.store_key(save, true, w, cx);
-                                                }
-                                            },
-                                        )),
-                                ),
-                        ),
-                )
-                .into_any_element(),
+            overlay(
+                "key-consent",
+                avail,
+                "Save the key unencrypted?".into(),
+                div().text_color(hsla(t::WARN)).child(format!(
+                    "No secure storage is available on this computer ({why}). Save the key unencrypted in your Synthesis folder? Programs running as you can read it."
+                )),
+                vec![
+                    btn("key-consent-no", "Cancel", false).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.keys.consent = None;
+                            cx.notify();
+                        },
+                    )),
+                    btn("key-consent-yes", "Save unencrypted", true)
+                        .debug_selector(|| "key-consent-yes".to_string())
+                        .on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+                            match this.keys.consent.take() {
+                                Some((_, Waiting::Save(save))) => {
+                                    this.store_key(save, true, w, cx)
+                                }
+                                Some((_, Waiting::Import { id, hash })) => {
+                                    this.import_key(id, hash, true, cx)
+                                }
+                                None => {}
+                            }
+                        })),
+                ],
+            )
+            .into_any_element(),
         )
     }
 }

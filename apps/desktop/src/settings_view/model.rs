@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 use synthesis_app::mcp::{AddArgs, ScopeArg, add_server, plan, remove_server};
 use synthesis_app::provider_cfg::{
-    self, Confirm, Ctx, Draft as ProviderDraft, Entry as ProviderEntry, Preflight,
+    self, Confirm, Ctx, Draft as ProviderDraft, Entry as ProviderEntry, Import, Preflight,
 };
 use synthesis_app::{Homes, load_config};
 use synthesis_config::secrets::{Backend, Binding, SecretText, Secrets, SetError as KeyError};
@@ -154,6 +154,29 @@ impl KeyStore {
                 provider_cfg::delete_secret(home, secrets, name)
             }
             KeyStore::Engine(s) => s.secret_delete(name),
+        }
+    }
+    /// Copies a key the person already has (variable, file, `auth.json`) into this computer's
+    /// store and points the provider at it. An engine in WSL has no such call.
+    pub fn import(&self, id: &str, hash: &str, allow_file: bool) -> Result<Stored, String> {
+        let KeyStore::Local {
+            home,
+            user_home,
+            env,
+            secrets,
+        } = self
+        else {
+            return Err("a key inside WSL is not imported here: paste it instead".into());
+        };
+        let ctx = Ctx {
+            home,
+            user_home,
+            env,
+        };
+        match provider_cfg::import_key(&ctx, secrets, id, hash, allow_file) {
+            Ok(b) => Ok(Stored::Saved(b)),
+            Err(KeyError::NoSecureStore(why)) => Ok(Stored::NoSecureStore(why)),
+            Err(KeyError::Failed(why)) => Err(why),
         }
     }
     /// The value, for the reveal control: read in this process, never over a link to an engine.
@@ -425,6 +448,9 @@ pub struct Model {
     /// The custom providers of the user `synt.json` (raw entries, never a key), or why they cannot be listed or edited.
     pub prov_entries: Vec<ProviderEntry>,
     pub prov_error: Option<String>,
+    /// What "Save into secure storage" would copy, by provider id (or why it cannot); empty in
+    /// WSL mode.
+    pub imports: BTreeMap<String, Result<Import, String>>,
     /// The provider whose connection is being tested, and the last answer `(provider, text)`.
     pub prov_testing: Option<String>,
     pub prov_result: Option<(String, String)>,
@@ -537,6 +563,7 @@ impl Model {
             providers: vec![],
             prov_entries: vec![],
             prov_error: None,
+            imports: BTreeMap::new(),
             prov_testing: None,
             prov_result: None,
             prov_slot: Arc::default(),
@@ -729,6 +756,22 @@ impl Model {
                 Err(e) => (vec![], Some(e)),
             }
         };
+        self.imports.clear();
+        if self.prov_sink.is_none() && self.prov_error.is_none() {
+            let ctx = Ctx {
+                home: &c.home,
+                user_home: &c.user_home,
+                env: &c.env,
+            };
+            let ids = provider_cfg::BUILTIN_IDS
+                .into_iter()
+                .chain(self.prov_entries.iter().map(|e| e.id.as_str()));
+            for id in ids {
+                if let Some(p) = provider_cfg::import_plan(&ctx, id) {
+                    self.imports.insert(id.to_string(), p);
+                }
+            }
+        }
         let h = c.homes();
         match load_config(&c.env, &h, Some(&c.cwd), ProjectTrust::Untrusted) {
             Err(e) => self.mcp_error = Some(e),
@@ -1234,8 +1277,52 @@ impl Model {
         }
     }
 
-    /// Removes the provider and its saved key.
-    pub fn remove_provider(&mut self, id: &str) -> Result<(), String> {
+    /// Whether provider `id` refers to a saved key or header value.
+    pub fn has_saved_values(&self, id: &str) -> bool {
+        let prefix = format!("provider/{id}/");
+        self.secrets
+            .entries()
+            .is_ok_and(|e| e.keys().any(|n| n.starts_with(&prefix)))
+    }
+
+    /// Reads every file again: they may have been edited outside the app.
+    pub fn reload(&mut self) {
+        self.store.reload();
+        self.refresh_info();
+    }
+
+    /// Runs the doctor checks again.
+    pub fn rerun_doctor(&mut self) {
+        self.doctor = None;
+        self.doctor_error = None;
+        self.start_doctor();
+    }
+
+    /// `settings.json` or `synt.json` of the synt home, for the person's own editor: a missing one
+    /// is started empty.
+    pub fn ensure_file(&self, name: &str) -> Result<PathBuf, String> {
+        let path = self.cfg.home.join(name);
+        if !path.exists() {
+            let text = if name == "synt.json" {
+                format!(
+                    "{{\n  \"$schema\": \"{}\"\n}}\n",
+                    synthesis_config::SCHEMA_V1
+                )
+            } else {
+                "{}\n".to_string()
+            };
+            synthesis_settings::edit_json_atomic(&path, name, |v| {
+                *v = serde_json::from_str(&text)?;
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(path)
+    }
+
+    /// Removes the provider; `delete_keys` also removes its saved key and header values (an engine
+    /// in WSL always does).
+    pub fn remove_provider(&mut self, id: &str, delete_keys: bool) -> Result<(), String> {
         if let Some(s) = self.prov_sink.clone() {
             s.remove(id)?;
             self.relist_provider();
@@ -1244,7 +1331,11 @@ impl Model {
         self.providers_writable()?;
         // shortcut: on the UI thread, as the file edit is; a store that asks to unlock stalls the
         // window until answered
-        let r = provider_cfg::remove_with_key(&self.cfg.home, &self.secrets, id);
+        let r = if delete_keys {
+            provider_cfg::remove_with_key(&self.cfg.home, &self.secrets, id)
+        } else {
+            provider_cfg::remove(&self.cfg.home, id)
+        };
         self.prov_result = None;
         self.refresh_info();
         r
@@ -1821,6 +1912,7 @@ mod tests {
             models: "m1 | Model One | 128k | 8k | low,high".into(),
             headers: String::new(),
             confirmed: String::new(),
+            auth_header: String::new(),
         }
     }
 
@@ -1868,8 +1960,8 @@ mod tests {
             std::fs::read_to_string(m.cfg.home.join("synt.json")).unwrap(),
             before
         );
-        m.remove_provider("acme").unwrap();
-        assert!(m.prov_entries.is_empty() && m.remove_provider("acme").is_err());
+        m.remove_provider("acme", true).unwrap();
+        assert!(m.prov_entries.is_empty() && m.remove_provider("acme", true).is_err());
     }
 
     /// The engine inside the distro, as far as Settings can tell: its own home, reached only through the sink.
@@ -1969,7 +2061,7 @@ mod tests {
         let mut http = draft("plain");
         http.base_url = "http://llm.example.com/v1".into();
         assert!(m.save_provider(&http, false).is_err());
-        m.remove_provider("acme").unwrap();
+        m.remove_provider("acme", true).unwrap();
         assert!(m.prov_entries.is_empty());
         // Test connection stays native-only
         assert!(m.provider_preflight("acme").is_err());

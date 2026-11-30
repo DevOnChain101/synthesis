@@ -301,9 +301,7 @@ impl SettingsView {
                 m.filter = search.into();
             }
         }
-        if let Some(t) =
-            tab.and_then(|t| super::TABS.into_iter().find(|s| super::tab_label(*s) == t))
-        {
+        if let Some(t) = tab.and_then(|t| super::NAV.into_iter().find(|n| n.label() == t)) {
             self.tab = t;
         }
         self.scroll.set_offset(gpui::point(px(0.), px(-scroll)));
