@@ -215,12 +215,19 @@ fn the_stdio_engine_cannot_queue_anything() {
             brief_sha256: "0".repeat(64),
             note: None,
             mechanism: None,
+            hold_ms: None,
             cmd: cmd.clone(),
         },
         Call::OutcomeContractApprove {
             id: id.into(),
             version: 1,
             hash: "h".into(),
+            hold_ms: None,
+            cmd: cmd.clone(),
+        },
+        Call::CommandRevert {
+            outcome: id.into(),
+            target_key: "k".into(),
             cmd: cmd.clone(),
         },
         Call::OutcomeStart(OutcomeCommand {
@@ -342,6 +349,7 @@ fn ro_goal_is_created_in_a_folder_that_is_not_a_git_repository_and_the_kinds_nev
     }
     features.push("approvals_queue");
     features.push("approvals_one_tap");
+    features.push("approvals_undo");
     assert_eq!(c.status().unwrap()["features"], serde_json::json!(features));
     let ro = Contract::read_only(
         "review it".into(),

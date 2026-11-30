@@ -18,8 +18,9 @@ pub const PLAN_APPROVED: &str = "plan.approved";
 pub const ATTEMPT_STARTED: &str = "attempt.started";
 pub const DECISION_CREATED: &str = "decision.created";
 pub const DECISION_RESOLVED: &str = "decision.resolved";
-/// Reserved by docs/specs/approvals.md 5.2 (nothing writes them yet); `approvals.history` reads them.
+/// Undo cancelled a held answer before it was applied (docs/specs/approvals.md 5.2).
 pub const APPROVAL_REVERTED: &str = "approval.reverted";
+/// Reserved by docs/specs/approvals.md 5.2 (nothing writes it yet); `approvals.history` reads it.
 pub const APPROVAL_AUTO_DECIDED: &str = "approval.auto_decided";
 /// A `request_evidence` answer closed a decision and the orchestrator stored its successor (`supersedes`).
 pub const DECISION_REBRIEFED: &str = "decision.rebriefed";

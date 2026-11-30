@@ -1717,3 +1717,37 @@ fn approvals_come_from_the_user_and_managed_files_only_and_a_bad_managed_value_i
         );
     }
 }
+
+#[test]
+fn the_undo_window_is_the_users_or_managed_files_and_bounded() {
+    let f = fx();
+    let secs = || {
+        f.load(ProjectTrust::Trusted)
+            .synthesis
+            .approvals
+            .undo_seconds
+    };
+    assert_eq!(secs(), 10, "the default");
+    f.user(json!({"synt":{"approvals":{"undo_seconds":0}}}));
+    f.project(json!({"synt":{"approvals":{"undo_seconds":30}}}));
+    assert_eq!(secs(), 0, "a repository cannot change it");
+    for bad in [json!(31), json!(-1), json!(2.5), json!("5")] {
+        f.user(json!({"synt":{"approvals":{"undo_seconds":bad}}}));
+        assert_eq!(secs(), 10, "kept");
+    }
+    f.user(json!({"synt":{"approvals":{"undo_seconds":0}}}));
+    for (managed, want) in [
+        (json!({"undo_seconds":25}), 25),
+        (json!({"undo_seconds":999}), 10),
+        (json!({"undo":1}), 10),
+        (json!(false), 10),
+        (json!({"one_tap":false}), 0),
+    ] {
+        write(
+            f.home.path(),
+            "managed.json",
+            json!({"synt":{"approvals":managed}}),
+        );
+        assert_eq!(secs(), want);
+    }
+}

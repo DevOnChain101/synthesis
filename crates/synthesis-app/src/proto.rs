@@ -33,12 +33,16 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `approvals_queue` (docs/specs/approvals.md P1): `approvals.queue` and `approvals.history`.
 /// `approvals_one_tap` (P2): `decision.resolve` takes `mechanism`; an owner without it would ignore the
 /// field, so a surface that does not see it must not offer one-tap.
-pub const FEATURES: [&str; 5] = [
+/// `approvals_undo` (P3): `hold_ms` on `decision.resolve` and `outcome.contract.approve`, and
+/// `command.revert`. An owner without it would apply at once, so a surface that does not see it sends
+/// neither.
+pub const FEATURES: [&str; 6] = [
     "read_only_goal",
     "report_review",
     "attempt_message",
     "approvals_queue",
     "approvals_one_tap",
+    "approvals_undo",
 ];
 // ---- end S1 P2a/P2b --------------------------------------------------------------------------------
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -352,6 +356,9 @@ pub enum Call {
         id: String,
         version: u32,
         hash: String,
+        /// As on `decision.resolve`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold_ms: Option<u64>,
         #[serde(flatten)]
         cmd: CommandArgs,
     },
@@ -432,6 +439,10 @@ pub enum Call {
         /// How the person answered (default: the card). The owner checks a `one_tap` again.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mechanism: Option<Mechanism>,
+        /// Milliseconds the owner holds the answer before applying it (0 to 30000); `command.revert`
+        /// cancels it meanwhile.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold_ms: Option<u64>,
         #[serde(flatten)]
         cmd: CommandArgs,
     },
@@ -464,6 +475,14 @@ pub enum Call {
         outcome: String,
         #[serde(default)]
         after_event_id: u64,
+    },
+    /// Undo: cancels the answer queued under `target_key` if it has not been applied.
+    #[serde(rename = "command.revert")]
+    CommandRevert {
+        outcome: String,
+        target_key: String,
+        #[serde(flatten)]
+        cmd: CommandArgs,
     },
     #[serde(rename = "evidence.get")]
     EvidenceGet {
@@ -552,6 +571,7 @@ impl Call {
                 | Call::AttemptMessage { .. }
                 | Call::ApprovalsQueue { .. }
                 | Call::ApprovalsHistory { .. }
+                | Call::CommandRevert { .. }
                 | Call::EvidenceGet { .. }
                 | Call::CommandStatus { .. }
                 | Call::EventsSubscribe { .. }
@@ -567,6 +587,7 @@ impl Call {
             Call::OutcomeContractApprove { cmd, .. }
             | Call::OutcomeContractRevise { cmd, .. }
             | Call::AttemptMessage { cmd, .. }
+            | Call::CommandRevert { cmd, .. }
             | Call::DecisionResolve { cmd, .. } => Some(cmd.surface),
             Call::OutcomeStart(c)
             | Call::OutcomePause(c)
@@ -592,6 +613,7 @@ impl Call {
             Call::OutcomeCancel(_) => Some(Action::Cancel),
             Call::OutcomeAck(_) => Some(Action::Ack),
             Call::DecisionResolve { .. } => Some(Action::ResolveDecision),
+            Call::CommandRevert { .. } => Some(Action::Revert),
             Call::AttemptMessage { .. } => Some(Action::MessageWorker),
             Call::OrchestratorStatus
             | Call::OutcomeList { .. }

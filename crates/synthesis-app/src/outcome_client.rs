@@ -166,6 +166,8 @@ pub struct OutcomeClient<T: Transport> {
     /// The key of a `create` whose result is not known (the link failed): the next `create` of this
     /// client sends the same key, so the server returns the first draft instead of making a second.
     create_key: Option<String>,
+    /// See [`Self::hold_for`].
+    hold_ms: Option<u64>,
 }
 
 fn malformed<T>(what: &str) -> Result<T, ClientError> {
@@ -186,6 +188,7 @@ impl<T: Transport> OutcomeClient<T> {
             t,
             surface,
             create_key: None,
+            hold_ms: None,
         }
     }
 
@@ -392,6 +395,7 @@ impl<T: Transport> OutcomeClient<T> {
             brief_sha256: card.brief_sha256.clone(),
             note: note.map(str::to_string),
             mechanism: None,
+            hold_ms: self.hold_ms,
             cmd: self.args(key),
         })?;
         self.reply(v, key, "decision.resolve")
@@ -416,6 +420,7 @@ impl<T: Transport> OutcomeClient<T> {
             brief_sha256: brief_sha256.into(),
             note: None,
             mechanism: Some(Mechanism::OneTap),
+            hold_ms: self.hold_ms,
             cmd: self.args(key),
         })?;
         self.reply(v, key, "decision.resolve")
@@ -432,9 +437,33 @@ impl<T: Transport> OutcomeClient<T> {
             id: id.into(),
             version,
             hash: hash.into(),
+            hold_ms: self.hold_ms,
             cmd: self.args(key),
         })?;
         self.reply(v, key, "outcome.contract.approve")
+    }
+
+    /// Answers and approvals sent from now on ask to be held `ms` before they are applied (0: not
+    /// held, as the CLI does). Only for a server that lists `approvals_undo`.
+    pub fn hold_for(&mut self, ms: u64) {
+        self.hold_ms = (ms > 0).then_some(ms);
+    }
+
+    /// Undo: cancels the answer sent under `target_key` if the owner has not applied it. The reply
+    /// is the revert's own command; what became of the answer is read from `command_status` of
+    /// `target_key`.
+    pub fn revert(
+        &mut self,
+        outcome: &str,
+        target_key: &str,
+        key: &str,
+    ) -> Result<CommandReply, ClientError> {
+        let v = self.t.call(Call::CommandRevert {
+            outcome: outcome.into(),
+            target_key: target_key.into(),
+            cmd: self.args(key),
+        })?;
+        self.reply(v, key, "command.revert")
     }
 
     /// Queues a revised contract (the version inside is ignored: the owner numbers it). The settled

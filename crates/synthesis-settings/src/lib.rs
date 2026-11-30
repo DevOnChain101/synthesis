@@ -291,39 +291,74 @@ impl Default for OrchestratorSettings {
 pub struct ApprovalSettings {
     /// One-tap on a low-risk row whose answer the orchestrator recommends.
     pub one_tap: bool,
+    /// Seconds a Super Agent answer is held before it is applied (Undo); 0: no hold.
+    pub undo_seconds: u32,
 }
 
 impl Default for ApprovalSettings {
     fn default() -> Self {
-        Self { one_tap: true }
+        Self {
+            one_tap: true,
+            undo_seconds: DEFAULT_UNDO_SECONDS,
+        }
     }
 }
 
+const DEFAULT_UNDO_SECONDS: u32 = 10;
+const MAX_UNDO_SECONDS: u64 = 30;
+
 impl ApprovalSettings {
-    /// A wrong value keeps the previous one; in the managed file it, or a key this build does not
-    /// know, switches the mechanism off.
+    /// A wrong value keeps the previous one. In the managed file a wrong value, or a key this build
+    /// does not know, takes the careful one: one-tap off, the default hold.
     fn apply(&mut self, o: &Value, what: &str, diags: &mut Vec<String>) {
-        let unknown = |o: &serde_json::Map<String, Value>| o.keys().any(|k| k != "one_tap");
-        if what == "managed settings" && o.as_object().is_some_and(unknown) {
+        let managed = what == "managed settings";
+        let known = ["one_tap", "undo_seconds"];
+        let unknown = o
+            .as_object()
+            .is_some_and(|o| o.keys().any(|k| !known.contains(&k.as_str())));
+        if managed && unknown {
             diags.push(format!(
                 "{what}: synt.approvals has an unknown key: one-tap is switched off"
             ));
-            self.one_tap = false;
+            *self = Self {
+                one_tap: false,
+                ..Self::default()
+            };
             return;
         }
-        let one_tap = match o.as_object().map(|o| o.get("one_tap")) {
-            Some(None) => return,
-            Some(Some(v)) => v.as_bool(),
-            None => None,
+        let Some(o) = o.as_object() else {
+            diags.push(format!("{what}: synt.approvals must be an object, kept"));
+            if managed {
+                *self = Self {
+                    one_tap: false,
+                    ..Self::default()
+                };
+            }
+            return;
         };
-        match one_tap {
-            Some(b) => self.one_tap = b,
-            None => {
-                diags.push(format!(
-                    "{what}: synt.approvals.one_tap must be true or false, kept"
-                ));
-                if what == "managed settings" {
-                    self.one_tap = false;
+        if let Some(v) = o.get("one_tap") {
+            match v.as_bool() {
+                Some(b) => self.one_tap = b,
+                None => {
+                    diags.push(format!(
+                        "{what}: synt.approvals.one_tap must be true or false, kept"
+                    ));
+                    if managed {
+                        self.one_tap = false;
+                    }
+                }
+            }
+        }
+        if let Some(v) = o.get("undo_seconds") {
+            match v.as_u64().filter(|n| *n <= MAX_UNDO_SECONDS) {
+                Some(n) => self.undo_seconds = n as u32,
+                None => {
+                    diags.push(format!(
+                        "{what}: synt.approvals.undo_seconds must be a whole number from 0 to {MAX_UNDO_SECONDS}, kept"
+                    ));
+                    if managed {
+                        self.undo_seconds = DEFAULT_UNDO_SECONDS;
+                    }
                 }
             }
         }
