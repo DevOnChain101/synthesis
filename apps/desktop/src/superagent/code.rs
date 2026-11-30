@@ -2,12 +2,12 @@
 //! a block offers is decided in `widgets::codeplan`; Run is the gated Run of the session's view
 //! (`TuiView::embed_runner`), this file only draws it.
 
-use std::time::Duration;
+use std::{ops::Range, time::Duration};
 
 use gpui::{
-    AnyElement, AnyView, Div, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    RenderOnce, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, div,
-    prelude::*, px,
+    AnyElement, AnyView, Div, HighlightStyle, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, RenderOnce, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, div, prelude::*, px,
 };
 use synthesis_view::codeblock::{Block, Kind, Seg};
 
@@ -16,6 +16,7 @@ use crate::ui::Tip;
 use crate::widgets::chrome::icon;
 use crate::widgets::codeplan::{self, Plan, RunUi};
 use crate::widgets::seltext::SelText;
+use crate::widgets::syntax;
 
 /// The message: `prose(i, markdown)` draws a stretch of prose, `run(i, block, command)` gives the Run button of a
 /// complete command block (or `None`).
@@ -50,9 +51,9 @@ fn button(id: SharedString, glyph: &str, tip: SharedString, c: Hsla, armed: bool
         .rounded(px(t::R_CONTROL))
         .cursor_pointer()
         .when(armed, |d| {
-            d.bg(t::alpha(t::SOFT_BEIGE, 0.14))
+            d.bg(t::alpha(t::WARN, 0.14))
                 .border_1()
-                .border_color(t::alpha(t::SOFT_BEIGE, 0.5))
+                .border_color(t::alpha(t::WARN, 0.5))
         })
         .hover(|d| d.bg(t::hover()))
         .tooltip_show_delay(Duration::from_millis(350))
@@ -83,11 +84,7 @@ impl RenderOnce for Copy {
 /// The approval chip (when armed) and the button.
 fn run_button(id: SharedString, r: RunUi) -> (Option<Div>, Stateful<Div>) {
     let look = codeplan::run_look(&r.label);
-    let c = hsla(if r.warn {
-        t::SOFT_BEIGE
-    } else {
-        t::ACCENT_LIGHT
-    });
+    let c = hsla(if r.warn { t::WARN } else { t::ACCENT_LIGHT });
     let chip = look.chip.map(|l| {
         div()
             .text_size(px(t::T1.0))
@@ -108,14 +105,19 @@ fn run_button(id: SharedString, r: RunUi) -> (Option<Div>, Stateful<Div>) {
     (chip, btn)
 }
 
-fn line(id: SharedString, text: String, c: Hsla) -> Div {
+fn line(
+    id: SharedString,
+    text: String,
+    c: Hsla,
+    colours: Vec<(Range<usize>, HighlightStyle)>,
+) -> Div {
     let text = if text.is_empty() { " ".into() } else { text };
     div()
         .px(px(t::S3))
         .min_w(px(0.))
         .whitespace_normal()
         .text_color(c)
-        .child(SelText::new(id, text))
+        .child(SelText::new(id, text).highlights(colours))
 }
 
 fn note(s: impl Into<SharedString>) -> Div {
@@ -130,6 +132,7 @@ fn section(p: Plan) -> Div {
     let Plan {
         id,
         kind,
+        lang,
         head,
         hidden,
         run,
@@ -138,13 +141,12 @@ fn section(p: Plan) -> Div {
         more,
         as_written,
         inline,
-        ..
     } = p;
     let mut buttons = div().flex().items_center().gap(px(t::S1));
     if hidden {
         buttons = buttons.child(
             div()
-                .text_color(hsla(t::SOFT_BEIGE))
+                .text_color(hsla(t::WARN))
                 .text_size(px(t::T1.0))
                 .child(codeplan::HIDDEN_NOTE),
         );
@@ -174,13 +176,20 @@ fn section(p: Plan) -> Div {
         } else {
             hsla(t::TEXT_STRONG)
         };
-        let row = line(format!("{id}-l{i}").into(), l, c);
+        let colours = if matches!(kind, Kind::Code | Kind::Command) && !hidden {
+            let command = kind == Kind::Command;
+            syntax::block_highlights_with(&t::syntax(), command, &lang, &l)
+        } else {
+            vec![]
+        };
+        let row = line(format!("{id}-l{i}").into(), l, c, colours);
         body = body.child(row.when_some(tone_bg(tone).filter(|_| diff), |d, bg| d.bg(bg)));
     }
     if !as_written.is_empty() {
         body = body.child(note("as written:").pt(px(t::S1)));
         for (i, l) in as_written.into_iter().enumerate() {
-            body = body.child(line(format!("{id}-w{i}").into(), l, hsla(t::TEXT)));
+            let id = format!("{id}-w{i}").into();
+            body = body.child(line(id, l, hsla(t::TEXT), vec![]));
         }
     }
     if more > 0 {
@@ -194,7 +203,8 @@ fn section(p: Plan) -> Div {
         .rounded(px(t::R_CONTROL))
         .border_1()
         .border_color(t::stroke())
-        .bg(t::well())
+        // solid: code colours must stay readable at any window opacity
+        .bg(hsla(t::BG))
         .overflow_hidden();
     if inline {
         return outer

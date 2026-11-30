@@ -7,6 +7,8 @@ use std::time::Duration;
 use gpui::{FontWeight, Hsla, rgb};
 use synthesis_view::toolview::Tone;
 
+use crate::widgets::syntax::Palette;
+
 // Brand colours (0xRRGGBB).
 pub const BG: u32 = 0x0B0C0F;
 pub const SURFACE: u32 = 0x15171B;
@@ -19,6 +21,40 @@ pub const ACCENT_LIGHT: u32 = 0xF7F8FA;
 pub const MUTED_BLUE: u32 = 0x0B1322;
 pub const SOFT_BEIGE: u32 = 0xD7CEC7;
 const WHITE: u32 = 0xFFFFFF;
+
+// State colours (diffs, warnings, errors) and code colours: calm, AA on BG and SURFACE (tested).
+pub const ADD: u32 = 0x8CC79A;
+pub const ERROR: u32 = 0xE8938F;
+pub const WARN: u32 = 0xE3B567;
+pub const SYN_KEYWORD: u32 = 0xB9AAE3;
+pub const SYN_STRING: u32 = 0xB5C99A;
+pub const SYN_NUMBER: u32 = 0xD9AE8C;
+pub const SYN_CALL: u32 = 0x92B6DE;
+pub const SYN_FLAG: u32 = 0x8EC3C4;
+/// Alpha of a diff row's ground.
+pub const DIFF_A: f32 = 0.12;
+
+/// The code colours (`widgets::syntax` scans, these paint).
+pub fn syntax() -> Palette {
+    Palette {
+        comment: hsla(TEXT),
+        string: hsla(SYN_STRING),
+        number: hsla(SYN_NUMBER),
+        keyword: hsla(SYN_KEYWORD),
+        call: hsla(SYN_CALL),
+        command: hsla(SYN_CALL),
+        argument: hsla(TEXT_STRONG),
+        flag: hsla(SYN_FLAG),
+        path: hsla(TEXT_STRONG),
+        operator: hsla(TEXT),
+        variable: hsla(SYN_NUMBER),
+        extra_keywords: &[
+            "as", "class", "def", "elif", "else", "enum", "fn", "for", "impl", "in", "loop",
+            "match", "mod", "mut", "pub", "self", "Self", "static", "struct", "trait", "use",
+            "where", "while", "None", "True", "False",
+        ],
+    }
+}
 
 pub fn hsla(c: u32) -> Hsla {
     rgb(c).into()
@@ -39,23 +75,25 @@ pub const SCRIM_A: f32 = 0.72;
 pub const GLASS_TINT_A: f32 = 0.86;
 pub const GLASS_TINT_POP_A: f32 = 0.88;
 
-/// Text colour of a tool result's [`Tone`]. No green or red: the signs and words carry the state (as in the kit's
-/// status glyphs); what needs attention is soft beige.
+/// Text colour of a tool result's [`Tone`]: green added or done, red removed or failed, amber warning. The
+/// `+`/`-` signs, glyphs and words say the same, so colour is never the only cue.
 pub fn tone_fg(tone: Tone) -> Hsla {
     hsla(match tone {
         Tone::Text => TEXT_STRONG,
         Tone::Dim | Tone::Hunk => TEXT,
-        Tone::Strong | Tone::Add => ACCENT_LIGHT,
-        Tone::Accent | Tone::Ok => ACCENT,
-        Tone::Err | Tone::Del | Tone::Warn => SOFT_BEIGE,
+        Tone::Strong => ACCENT_LIGHT,
+        Tone::Accent => ACCENT,
+        Tone::Ok | Tone::Add => ADD,
+        Tone::Err | Tone::Del => ERROR,
+        Tone::Warn => WARN,
     })
 }
 
 /// Background of a diff row.
 pub fn tone_bg(tone: Tone) -> Option<Hsla> {
     match tone {
-        Tone::Add => Some(alpha(ACCENT, 0.10)),
-        Tone::Del => Some(alpha(SOFT_BEIGE, 0.07)),
+        Tone::Add => Some(alpha(ADD, DIFF_A)),
+        Tone::Del => Some(alpha(ERROR, DIFF_A)),
         _ => None,
     }
 }
@@ -218,6 +256,55 @@ mod tests {
     }
 
     #[test]
+    fn tones_map_to_green_red_and_amber() {
+        for (tone, c) in [
+            (Tone::Add, ADD),
+            (Tone::Ok, ADD),
+            (Tone::Del, ERROR),
+            (Tone::Err, ERROR),
+            (Tone::Warn, WARN),
+            (Tone::Text, TEXT_STRONG),
+        ] {
+            assert_eq!(tone_fg(tone), hsla(c), "{tone:?}");
+        }
+        assert_eq!(tone_bg(Tone::Add), Some(alpha(ADD, DIFF_A)));
+        assert_eq!(tone_bg(Tone::Del), Some(alpha(ERROR, DIFF_A)));
+        assert_eq!(tone_bg(Tone::Text), None);
+    }
+
+    /// Code sits on solid grounds (BG, SURFACE), so this holds at any window opacity.
+    #[test]
+    fn code_and_diff_colours_keep_aa_contrast_on_their_grounds() {
+        let ratio = |a: u32, b: u32| (lum(a) + 0.05) / (lum(b) + 0.05);
+        let mix = |top: u32, under: u32| {
+            let ch = |sh: u32| {
+                let (t, u) = ((top >> sh & 255) as f32, (under >> sh & 255) as f32);
+                (t * DIFF_A + u * (1. - DIFF_A)).round() as u32
+            };
+            ch(16) << 16 | ch(8) << 8 | ch(0)
+        };
+        for ground in [BG, SURFACE] {
+            for c in [
+                TEXT,
+                ADD,
+                ERROR,
+                WARN,
+                SYN_KEYWORD,
+                SYN_STRING,
+                SYN_NUMBER,
+                SYN_CALL,
+                SYN_FLAG,
+            ] {
+                assert!(ratio(c, ground) >= 4.5, "{c:06X} on {ground:06X}");
+            }
+            for c in [ADD, ERROR] {
+                let row = mix(c, ground);
+                assert!(ratio(c, row) >= 4.5, "{c:06X} on its row {row:06X}");
+            }
+        }
+    }
+
+    #[test]
     fn no_colour_literal_is_written_twice() {
         let src = include_str!("tokens.rs");
         let src = src.split("#[cfg(test)]").next().unwrap();
@@ -228,6 +315,10 @@ mod tests {
                 assert!(seen.insert(w.to_ascii_uppercase()), "{w} appears twice");
             }
         }
-        assert_eq!(seen.len(), 11, "ten brand colours and white");
+        assert_eq!(
+            seen.len(),
+            19,
+            "ten brand colours, white, eight state and code colours"
+        );
     }
 }

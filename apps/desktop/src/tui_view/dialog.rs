@@ -1,6 +1,8 @@
 //! The TUI view's dialog hooks: the card itself is `widgets::dialog`, shared with the Super Agent view.
 
-use gpui::{AnyElement, Context, FontWeight, IntoElement as _};
+use gpui::{
+    AnyElement, Context, FontWeight, IntoElement as _, ParentElement as _, Styled as _, div,
+};
 use gpui_component::text::TextView;
 use synthesis_cli_ui_render::theme as t;
 
@@ -26,6 +28,12 @@ fn skin(border: gpui::Hsla) -> Skin {
         dim: dim(),
         warn: hsla(t::WARN),
         error: hsla(t::ERROR),
+        warn_mark: "",
+        error_mark: "",
+        input_line: |_, _, l, c| {
+            let line = crate::widgets::syntax::code(l, []);
+            div().text_color(c).child(line).into_any_element()
+        },
         ok: hsla(t::SUCCESS),
         accent: hsla(t::ACCENT),
         box_bg: hsla(t::BG),

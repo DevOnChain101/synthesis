@@ -120,6 +120,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn warn_and_critical_are_amber_and_red() {
+        assert_eq!(arc_colour(Level::Warn), hsla(t::WARN));
+        assert_eq!(arc_colour(Level::Crit), hsla(t::ERROR));
+        assert_eq!(arc_colour(Level::Normal), hsla(t::TEXT));
+    }
+
+    #[test]
     fn unknown_window_shows_nothing() {
         assert_eq!(gauge(5000, 0), None);
     }
