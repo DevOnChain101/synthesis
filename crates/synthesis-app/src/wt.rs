@@ -284,6 +284,8 @@ mod tests {
         std::fs::write(&git, format!("#!/bin/sh\n: > '{}'\n", ran.display())).unwrap();
         std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(super::inside_repository(&git, &repo.join("sub")));
+        let linked = repo.join(".git").join("worktrees").join("x");
+        assert!(super::inside_repository(&git, &linked));
         assert!(!super::inside_repository(&git, &home));
         let run = |refuse: bool| {
             let mut opts = WorktreeOptions::new(home.clone());

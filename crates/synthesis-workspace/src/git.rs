@@ -315,10 +315,14 @@ impl Git {
         stdin: Option<&[u8]>,
     ) -> Result<Output> {
         // every call passes here first (`run_deadline` runs `guards` before it spawns)
-        if self
-            .refused_in
-            .is_some_and(|refused| refused(&self.exe, dir))
-        {
+        // a pinned call also names its repository by `GIT_DIR` (`<repo>/.git/worktrees/x`)
+        let git_dir = self.env.get("GIT_DIR").map(Path::new);
+        if self.refused_in.is_some_and(|refused| {
+            [Some(dir), git_dir]
+                .into_iter()
+                .flatten()
+                .any(|d| refused(&self.exe, d))
+        }) {
             return Err(Error::Invalid(format!(
                 "the configured git {} lies inside the repository it would work on",
                 self.exe.display()
