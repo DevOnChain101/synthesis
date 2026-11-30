@@ -5,7 +5,7 @@
 //! over coloured stripes (the desktop behind a real window) so the translucency can be seen.
 //! `--mcp typed|confirm` fills the MCP editor (a FAKE pasted value) and asks to save it.
 //! `--rule TEXT` asks to add TEXT as an allow rule (its confirmation is shown).
-//! `--ask hook|login|env` fills that editor (a FAKE value) and asks to save it.
+//! `--ask hook|longword|login|env` fills that editor (a FAKE value) and asks to save it.
 //! `--key masked|revealed|typed|consent` shows the provider editor with a FAKE saved key (a file of the
 //! throwaway home; the computer's credential store is never touched).
 
@@ -368,6 +368,11 @@ impl SettingsView {
                     "/usr/local/bin/audit-hook --log /var/log/synt/audit.log {}",
                     "--redact token ".repeat(30)
                 );
+                hook.update(cx, |s, cx| s.set_value(long, window, cx));
+                self.hook_save(window, cx);
+            }
+            "longword" => {
+                let long = format!("/usr/local/bin/{}", "abcdefgh".repeat(500));
                 hook.update(cx, |s, cx| s.set_value(long, window, cx));
                 self.hook_save(window, cx);
             }

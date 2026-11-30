@@ -487,23 +487,25 @@ impl SettingsStore {
                 reason: "it is changed in its own editor".into(),
             });
         }
-        match f.edit {
-            Edit::No(r) => {
-                return Err(SetError::NotEditable {
-                    key: key.into(),
-                    reason: r.into(),
-                });
-            }
-            Edit::Confirm(r) if !confirmed => {
-                return Err(SetError::NeedsConfirmation {
-                    key: key.into(),
-                    reason: r.into(),
-                });
-            }
-            _ => {}
+        if let Edit::No(r) = f.edit {
+            return Err(SetError::NotEditable {
+                key: key.into(),
+                reason: r.into(),
+            });
         }
         if !f.union() && self.entry(key).is_some_and(|e| e.origin == Origin::Managed) {
             return Err(SetError::Locked { key: key.into() });
+        }
+        let ask = |r: &str| SetError::NeedsConfirmation {
+            key: key.into(),
+            reason: r.into(),
+        };
+        // a price row is a change, not the table: its caller checked it, `set_price_confirmed` again
+        if let Edit::Confirm(r) = f.edit
+            && !confirmed
+            && f.kind == Kind::Prices
+        {
+            return Err(ask(r));
         }
         // rules and folders change one entry at a time, so that removing one is asked about
         if value.is_some()
@@ -540,6 +542,12 @@ impl SettingsStore {
         if let (Kind::Program, Some(p)) = (f.kind, value.as_ref().and_then(Value::as_str)) {
             self.guard().program(p).map_err(bad)?;
         }
+        // asked only about a value that can be saved: the question shows it
+        if let Edit::Confirm(r) = f.edit
+            && !confirmed
+        {
+            return Err(ask(r));
+        }
         let path: Vec<&str> = f.path().collect();
         edit_json_atomic(&self.user_path, "user settings", |doc| {
             apply(doc, &path, value.clone())?;
@@ -569,6 +577,7 @@ fn resets_need_confirmation(key: &str) -> bool {
         "autoMode.",
         "synt.peers.",
         "synt.conductor.",
+        "synt.orchestrator.",
     ]
     .iter()
     .any(|p| key.starts_with(p))

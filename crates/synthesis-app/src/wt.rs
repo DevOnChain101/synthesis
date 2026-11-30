@@ -130,11 +130,19 @@ pub fn git_path(home: &Path, managed: &Path) -> Result<Option<PathBuf>, String> 
     Ok(out)
 }
 
+/// The settings check the git path against one workspace; here it is checked against each
+/// repository the git is about to work on.
+fn inside_repository(git: &Path, dir: &Path) -> bool {
+    let root = synthesis_settings::find_project_root(dir);
+    synthesis_mcp::Workspace::new([&root, &dir.to_path_buf()]).holds(git)
+}
+
 /// Options of the worktree manager: the state dir, the worktrees dir and the configured git.
 fn options(synthesis_home: &Path) -> Result<WorktreeOptions, String> {
     let mut opts = WorktreeOptions::new(synthesis_home.to_path_buf());
     opts.worktrees_dir = Some(synthesis_home.join("worktrees"));
     opts.git_path = git_path(synthesis_home, &synthesis_settings::managed_settings_path())?;
+    opts.git_refused_in = Some(inside_repository);
     Ok(opts)
 }
 
@@ -261,6 +269,35 @@ mod tests {
             super::git_path(home, &managed).is_err(),
             "relative path refused"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_configured_git_inside_the_repository_never_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        use synthesis_workspace::{WorktreeManager, WorktreeOptions};
+        let d = tempfile::tempdir().unwrap();
+        let (home, repo) = (d.path().join("home"), d.path().join("repo"));
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        let (git, ran) = (repo.join("git"), d.path().join("ran"));
+        std::fs::write(&git, format!("#!/bin/sh\n: > '{}'\n", ran.display())).unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(super::inside_repository(&git, &repo.join("sub")));
+        assert!(!super::inside_repository(&git, &home));
+        let run = |refuse: bool| {
+            let mut opts = WorktreeOptions::new(home.clone());
+            opts.git_path = Some(git.clone());
+            opts.git_refused_in = refuse.then_some(
+                super::inside_repository as fn(&std::path::Path, &std::path::Path) -> bool,
+            );
+            let env = synthesis_config::Env::default();
+            let mgr = WorktreeManager::new(&env, opts).unwrap();
+            let _ = mgr.verify_base(&repo, &"0".repeat(40));
+            ran.exists()
+        };
+        assert!(!run(true), "the repository's program was started");
+        assert!(run(false), "the check itself starts it otherwise");
     }
 
     #[test]

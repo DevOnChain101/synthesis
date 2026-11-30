@@ -801,6 +801,14 @@ impl SettingsSchema {
         }
         for x in &mut f {
             x.group = group_of(&x.key, x.section);
+            // every limit of the Super Agent and the conductor decides what runs and is spent
+            if x.edit == Edit::Yes
+                && ["synt.orchestrator.", "synt.conductor."]
+                    .iter()
+                    .any(|p| x.key.starts_with(p))
+            {
+                x.edit = Edit::Confirm("this changes how much the Super Agent may run and spend");
+            }
         }
         SettingsSchema { fields: f }
     }

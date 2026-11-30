@@ -22,6 +22,9 @@ pub struct WorktreeOptions {
     /// A git to use instead of the one on PATH (absolute path): how a machine whose own git is
     /// older than the submodule floor points at a patched one.
     pub git_path: Option<PathBuf>,
+    /// `(git_path, folder)`: whether the configured git must not run in that folder (a repository
+    /// that holds the program would decide what runs).
+    pub git_refused_in: Option<fn(&Path, &Path) -> bool>,
     /// Author / committer for commits we create.
     pub identity: (String, String),
 }
@@ -33,6 +36,7 @@ impl WorktreeOptions {
             worktrees_dir: None,
             allow_global_config: false,
             git_path: None,
+            git_refused_in: None,
             identity: ("Synthesis Agent".into(), "synthesis@localhost".into()),
         }
     }
@@ -148,15 +152,16 @@ fn nul_split(b: &[u8]) -> impl Iterator<Item = String> + '_ {
 
 impl WorktreeManager {
     pub fn new(env: &Env, opts: WorktreeOptions) -> Result<Self> {
-        Ok(Self {
-            git: Git::new(
-                env,
-                &opts.state_dir,
-                opts.allow_global_config,
-                opts.git_path.as_deref(),
-            )?,
-            opts,
-        })
+        let mut git = Git::new(
+            env,
+            &opts.state_dir,
+            opts.allow_global_config,
+            opts.git_path.as_deref(),
+        )?;
+        if opts.git_path.is_some() {
+            git.refused_in = opts.git_refused_in;
+        }
+        Ok(Self { git, opts })
     }
 
     fn ident(&self) -> [String; 4] {

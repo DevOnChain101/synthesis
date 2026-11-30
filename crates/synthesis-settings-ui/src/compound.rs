@@ -142,24 +142,58 @@ fn env_ok(name: &str, value: &str, guard: &Guard) -> Result<(), String> {
         ));
     }
     plain("value", value, 4096)?;
-    let inside =
-        || format!("value: {name} would point into the workspace; hooks run outside the sandbox");
-    if name.eq_ignore_ascii_case("PATH") {
-        // an empty or relative folder is the current one
-        if std::env::split_paths(value)
+    let upper = name.to_ascii_uppercase();
+    let loader = upper.starts_with("LD_") || upper.starts_with("DYLD_");
+    if upper == "PATH" || loader || CODE_VARS.contains(&upper.as_str()) {
+        // an empty or relative element is the folder the command runs in; the loader also takes
+        // blanks and `;` between its elements
+        let parts: Vec<&str> = if loader {
+            value.split([' ', ';']).collect()
+        } else {
+            vec![value]
+        };
+        if parts
+            .iter()
+            .flat_map(std::env::split_paths)
             .any(|p| !p.is_absolute() || guard.names(&p.to_string_lossy(), true))
         {
-            return Err("value: every PATH folder is absolute and outside the workspace".into());
+            return Err(format!(
+                "value: every element of {name} is an absolute path outside the workspace"
+            ));
         }
         return Ok(());
     }
-    // `NODE_OPTIONS=--require=/w/x.js`, `BASH_ENV`, `LD_PRELOAD`, path lists
-    let named = value
-        .split([' ', '='])
-        .flat_map(|w| std::env::split_paths(w.trim_matches(['"', '\''])).collect::<Vec<_>>())
-        .any(|p| guard.names(&p.to_string_lossy(), true));
-    if named { Err(inside()) } else { Ok(()) }
+    // `NODE_OPTIONS=--require=/w/x.js`, path lists
+    for word in value.split([' ', '=']) {
+        let word = word.trim_matches(['"', '\'']);
+        if is_url(word) {
+            continue;
+        }
+        let list: Vec<PathBuf> = std::env::split_paths(word).collect();
+        for p in &list {
+            let p = p.to_string_lossy();
+            if (list.len() > 1 && p.is_empty()) || p == "." || p == ".." || guard.names(&p, true) {
+                return Err(format!(
+                    "value: {name} names the current folder, a relative path or the workspace; hooks run outside the sandbox"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
+
+/// Variables whose value names code a program loads.
+const CODE_VARS: [&str; 9] = [
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "NODE_PATH",
+    "PERL5LIB",
+    "RUBYLIB",
+    "GIT_CONFIG_GLOBAL",
+];
 
 fn lines(text: &str) -> impl Iterator<Item = &str> {
     text.lines().map(str::trim).filter(|l| !l.is_empty())
@@ -395,24 +429,22 @@ impl Guard {
     }
 
     /// Whether the word `w` names something a repository controls. `program`: it is the program
-    /// of a command, so a bare name is looked up on `PATH`, not in the folder.
+    /// of a command, so a bare name is looked up on `PATH`, not in the folder. Any relative word
+    /// with a separator counts: it is looked up in whatever folder the command runs in.
     pub(crate) fn names(&self, w: &str, program: bool) -> bool {
-        if w.is_empty() || w.contains("://") {
+        if w.is_empty() || (is_url(w) && !self.cwd.join(w).exists()) {
             return false;
         }
-        if ["./", "../", ".\\", "..\\"]
-            .iter()
-            .any(|p| w.starts_with(p))
-        {
-            return true;
+        if w == "." || w == ".." {
+            return !program;
         }
         let p = self.expanded(w);
         if p.is_absolute() {
             return self.ws.holds(&p);
         }
-        let there = self.cwd.join(&p);
-        let sep = w.contains(['/', '\\']);
-        (sep && there.exists()) || (!program && there.is_file())
+        w.contains('/')
+            || (cfg!(windows) && w.contains('\\'))
+            || (!program && self.cwd.join(&p).is_file())
     }
 
     /// The word of a shell command that points into the workspace.
@@ -449,6 +481,15 @@ impl Guard {
         }
         Ok(())
     }
+}
+
+/// `scheme://...`
+fn is_url(w: &str) -> bool {
+    w.split_once("://").is_some_and(|(s, _)| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+    })
 }
 
 fn hook_command(h: &Value) -> &str {
@@ -499,7 +540,7 @@ fn hook_entry(f: &HookForm, base: Option<&Value>, guard: &Guard) -> Result<Value
     }
     if let Some(w) = guard.shell(command) {
         return Err(format!(
-            "command: `{w}` points into the workspace; a hook runs outside the sandbox, so it never runs project files. Use a program outside the workspace by its absolute path"
+            "command: `{w}` is a relative path or points into the workspace; a hook runs outside the sandbox, so it never runs project files. Use absolute paths outside the workspace"
         ));
     }
     let mut h = base.and_then(Value::as_object).cloned().unwrap_or_default();
@@ -687,9 +728,14 @@ fn notify_values(f: &NotifyForm, guard: &Guard) -> Result<Vec<(&'static str, Val
             }
             for (i, a) in argv.iter().enumerate() {
                 plain("command", a, 4096)?;
-                if guard.names(a, i == 0) {
+                // `--out=rel/file` names the file after the `=`
+                let reaches = a
+                    .split('=')
+                    .enumerate()
+                    .any(|(n, part)| guard.names(part, i == 0 && n == 0));
+                if reaches {
                     return Err(format!(
-                        "command: line {} points into the workspace; use files outside it",
+                        "command: line {} points into the workspace or names a relative path; use absolute files outside it",
                         i + 1
                     ));
                 }
@@ -874,7 +920,36 @@ impl SettingsStore {
                     .map(|f| login_entry(f, old.as_ref(), *pasted, &guard))
                     .transpose()
                     .map_err(bad(key))?;
-                let (reason, detail) = match (&new, &old) {
+                // an approval stays only for an address the login is still bound to and a field
+                // that did not widen
+                let field = |e: &Value| e["field_kind"].as_str().map(String::from);
+                let stays = old
+                    .as_ref()
+                    .zip(new.as_ref())
+                    .is_some_and(|(o, (n, _))| field(o).is_none() || field(o) == field(n));
+                let keeps: Box<dyn Fn(&str) -> bool> = match &new {
+                    Some((_, spec)) if stays => {
+                        let spec = spec.clone();
+                        Box::new(move |o| synthesis_browser::secret::origin_allowed(o, &spec))
+                    }
+                    _ => Box::new(|_| false),
+                };
+                let mut approvals = vec![];
+                for a in self.user_doc(key)?["synt"]["browser"]["approved"]["secrets"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|a| a["secret"].as_str() == Some(name.as_str()))
+                {
+                    let o = a["origin"].as_str().unwrap_or("?");
+                    let what = if keeps(o) {
+                        "stays pre-approved (typed without asking you)"
+                    } else {
+                        "pre-approval removed"
+                    };
+                    approvals.push(format!("{what}: {}", sanitize_for_display(o)));
+                }
+                let (reason, mut detail) = match (&new, &old) {
                     (Some((e, _)), _) => (
                         "The agent will be able to have this value typed into pages of these addresses (it never sees the value)",
                         login_lines(&name, e, *pasted),
@@ -885,6 +960,10 @@ impl SettingsStore {
                     ),
                     (None, None) => return Err(bad(key)("nothing to change".into())),
                 };
+                for line in approvals {
+                    detail.push('\n');
+                    detail.push_str(&line);
+                }
                 Ok(Plan {
                     question: Question {
                         key,
@@ -896,16 +975,10 @@ impl SettingsStore {
                     edit: Box::new(move |doc| {
                         let entry = new.as_ref().map(|(e, _)| e);
                         change_entry(doc, "secrets", &name, old.as_ref(), entry)?;
-                        // an approval never outlives the origin it was given for, nor comes
-                        // back with a later login of the same name
+                        // nor does one come back with a later login of the same name
                         retain_approvals(doc, |a| {
                             a["secret"].as_str() != Some(name.as_str())
-                                || (old.is_some()
-                                    && new.as_ref().is_some_and(|(_, s)| {
-                                        a["origin"].as_str().is_some_and(|o| {
-                                            synthesis_browser::secret::origin_allowed(o, s)
-                                        })
-                                    }))
+                                || a["origin"].as_str().is_some_and(&keeps)
                         });
                         Ok(())
                     }),
@@ -953,6 +1026,15 @@ impl SettingsStore {
                         "domain (and its subdomains): {}",
                         sanitize_for_display(d.as_str().unwrap_or("?"))
                     ));
+                }
+                let approved = self.user_doc(key)?["synt"]["browser"]["approved"]["profiles"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(name.as_str())));
+                if approved {
+                    detail.push(
+                        "this profile is pre-approved: the agent browses with it without asking you"
+                            .into(),
+                    );
                 }
                 let (name, old) = (name.clone(), old.clone());
                 Ok(Plan {

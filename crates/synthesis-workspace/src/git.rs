@@ -19,6 +19,8 @@ pub(crate) struct Git {
     system_root: Option<String>,
     env: BTreeMap<String, String>,
     base_c: Vec<String>,
+    /// See `WorktreeOptions::git_refused_in`.
+    pub(crate) refused_in: Option<fn(&Path, &Path) -> bool>,
 }
 
 impl Git {
@@ -101,6 +103,7 @@ impl Git {
             system_root,
             env,
             base_c,
+            refused_in: None,
         })
     }
 
@@ -311,6 +314,16 @@ impl Git {
         args: &[&str],
         stdin: Option<&[u8]>,
     ) -> Result<Output> {
+        // every call passes here first (`run_deadline` runs `guards` before it spawns)
+        if self
+            .refused_in
+            .is_some_and(|refused| refused(&self.exe, dir))
+        {
+            return Err(Error::Invalid(format!(
+                "the configured git {} lies inside the repository it would work on",
+                self.exe.display()
+            )));
+        }
         let mut child = self.command(dir, extra, args, stdin.is_some()).spawn()?;
         if let (Some(data), Some(mut si)) = (stdin, child.stdin.take()) {
             // Feed from a thread so a full stdout pipe cannot deadlock us.

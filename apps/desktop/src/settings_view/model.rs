@@ -1226,7 +1226,10 @@ impl Model {
                         .chain((value == "all").then(|| "every action waits for your click".into()))
                         .collect::<Vec<_>>()
                         .join("\n"),
-                    _ => format!("{key} = {}", show_value(&value)),
+                    _ => format!(
+                        "{key} = {}",
+                        synthesis_harness::sanitize_for_display(&show_value(&value))
+                    ),
                 });
                 self.ask(&f, Action::Set(value), reason, detail)
             }
@@ -1372,6 +1375,15 @@ impl Model {
                 let r = self.store.commit(&c, false);
                 self.done(q.key, r)
             }
+        }
+    }
+
+    /// The open question about `c` still says what would be written now.
+    pub fn still_asked(&mut self, c: &Compound) -> Result<(), String> {
+        let q = self.store.question(c).map_err(|e| e.to_string())?;
+        match &self.pending {
+            Some(p) if p.detail.as_deref() == Some(q.detail.as_str()) => Ok(()),
+            _ => Err("the settings changed while the question was open; nothing was saved".into()),
         }
     }
 

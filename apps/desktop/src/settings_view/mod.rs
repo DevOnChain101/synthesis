@@ -869,11 +869,20 @@ impl SettingsView {
 
     /// A new question starts at its top, with a scroll position of its own.
     fn track_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // the reason is part of it: a question asked again for another reason is read again
         let text = self
             .model
             .as_ref()
-            .and_then(|m| m.pending.as_ref()?.detail.clone())
-            .or_else(|| self.mcp.ask.as_ref().map(|a| a.preview.clone()))
+            .and_then(|m| {
+                let p = m.pending.as_ref()?;
+                Some(format!("{}\n{}", p.reason, p.detail.as_ref()?))
+            })
+            .or_else(|| {
+                self.mcp
+                    .ask
+                    .as_ref()
+                    .map(|a| format!("{}\n{}", a.reason, a.preview))
+            })
             .unwrap_or_default();
         if text != self.read.0 {
             self.read = (text, ScrollHandle::new());
@@ -4155,6 +4164,119 @@ mod tests {
         click(v, "confirm-yes-button");
         v.run_until_parked();
         assert!(secrets.entries().unwrap().is_empty());
+    }
+
+    #[gpui::test]
+    fn a_long_command_without_blanks_is_wrapped_and_read_to_its_end(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::apply(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let c = cfg(dir.path());
+        let file = c.home.join("settings.json");
+        let (ent, v) = cx.add_window_view(|window, cx| SettingsView::new(window, cx, Ok(c), 0.));
+        v.simulate_resize(size(px(1000.), px(900.)));
+        click(v, "nav-Hooks");
+        let long = format!("x{}", "a".repeat(4000));
+        v.update(|window, cx| {
+            ent.update(cx, |s, cx| {
+                s.editors
+                    .command
+                    .update(cx, |i, cx| i.set_value(long.clone(), window, cx));
+                s.hook_save(window, cx);
+            })
+        });
+        v.run_until_parked();
+        v.update(|window, cx| window.simulate_next_frame(cx));
+        v.run_until_parked();
+        // the one word takes many lines of the box: nothing runs off its side unread
+        ent.read_with(v, |s, _| assert!(s.unread() > 20, "{}", s.unread()));
+        click(v, "confirm-yes-button");
+        assert!(!file.exists());
+        // the same detail asked for another reason is read again
+        v.update(|_, cx| {
+            ent.update(cx, |s, cx| {
+                let end = s.read.1.max_offset().y;
+                s.read.1.set_offset(gpui::point(px(0.), -end));
+                cx.notify();
+            })
+        });
+        v.run_until_parked();
+        ent.read_with(v, |s, _| assert_eq!(s.unread(), 0));
+        v.update(|_, cx| {
+            ent.update(cx, |s, cx| {
+                let p = s.model.as_mut().unwrap().pending.as_mut().unwrap();
+                p.reason = "Something else".into();
+                cx.notify();
+            })
+        });
+        v.run_until_parked();
+        ent.read_with(v, |s, _| assert!(s.unread() > 0));
+    }
+
+    #[gpui::test]
+    fn a_login_cancelled_while_it_is_saved_leaves_no_value(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::apply(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let c = cfg(dir.path());
+        let home = c.home.clone();
+        let mock = keyring_core::mock::Store::new().unwrap();
+        let secrets = synthesis_config::secrets::Secrets::with_store(&home, Ok(mock));
+        let (ent, v) = cx.add_window_view(|window, cx| SettingsView::new(window, cx, Ok(c), 0.));
+        v.simulate_resize(size(px(1000.), px(900.)));
+        click(v, "nav-Browser");
+        let ask = |s: &mut SettingsView, window: &mut Window, cx: &mut Context<SettingsView>| {
+            let b = &s.editors.browser;
+            let (name, origins, value) = (b.name.clone(), b.origins.clone(), b.value.clone());
+            name.update(cx, |i, cx| i.set_value("acme", window, cx));
+            origins.update(cx, |i, cx| i.set_value("https://app.acme.com", window, cx));
+            value.update(cx, |i, cx| {
+                i.set_value("fake-login-value-0123456789", window, cx)
+            });
+            s.login_save(window, cx);
+            s.model.as_ref().unwrap().pending.as_ref().unwrap();
+        };
+        v.update(|window, cx| {
+            ent.update(cx, |s, cx| {
+                s.model.as_mut().unwrap().use_secrets(secrets.clone());
+                ask(s, window, cx);
+            })
+        });
+        let frame = |v: &mut VisualTestContext| {
+            v.run_until_parked();
+            v.update(|window, cx| window.simulate_next_frame(cx));
+            v.run_until_parked();
+        };
+        frame(v);
+        // yes, then cancelled before the store answered
+        v.update(|window, cx| {
+            ent.update(cx, |s, cx| {
+                s.confirm(true, window, cx);
+                s.confirm(false, window, cx);
+            })
+        });
+        frame(v);
+        assert!(secrets.entries().unwrap().is_empty());
+        assert!(!home.join("settings.json").exists());
+        // the file changed under the question: the store is not touched
+        v.update(|window, cx| ent.update(cx, |s, cx| ask(s, window, cx)));
+        frame(v);
+        std::fs::write(
+            home.join("settings.json"),
+            r#"{"synt":{"browser":{"secrets":{"acme":{}}}}}"#,
+        )
+        .unwrap();
+        v.update(|window, cx| ent.update(cx, |s, cx| s.confirm(true, window, cx)));
+        frame(v);
+        assert!(secrets.entries().unwrap().is_empty());
+        ent.read_with(v, |s, _| {
+            let m = s.model.as_ref().unwrap();
+            assert!(m.pending.is_none() && m.errors.contains_key("synt.browser.secrets"));
+        });
     }
 
     #[test]

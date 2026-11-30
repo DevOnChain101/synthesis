@@ -9,7 +9,7 @@ use gpui::{
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use serde_json::Value;
 use synthesis_cli_ui_render::theme as t;
-use synthesis_config::secrets::{SecretText, SetError, browser_name, reference};
+use synthesis_config::secrets::{SecretText, Secrets, SetError, browser_name, reference};
 use synthesis_harness::sanitize_for_display as san;
 use synthesis_settings_ui::{Approval, Compound, LoginForm, Origin};
 
@@ -178,19 +178,28 @@ impl SettingsView {
         }
         let value = SecretText::new(b.value.read(cx).value().to_string());
         let allow_file = b.allow_file;
-        let (Some((name, bind)), Some(m)) = (c.saved_binding(), &self.model) else {
+        let (Some((name, bind)), Some(m)) = (c.saved_binding(), &mut self.model) else {
             return;
         };
+        // checked again before the store is touched: the file may have changed under the question
+        if let Err(why) = m.still_asked(&c) {
+            m.pending = None;
+            m.errors.insert("synt.browser.secrets".into(), why);
+            cx.notify();
+            return;
+        }
         let Ok((_, secrets)) = m.mcp_target() else {
             return;
         };
         self.editors.browser.busy = true;
+        let (store, stored) = (secrets.clone(), name.clone());
         // off the UI thread: the system may ask to unlock its store
-        let job = cx
-            .background_executor()
-            .spawn(async move { secrets.set(&name, &value, &bind, allow_file) });
+        let job = cx.background_executor().spawn(async move {
+            let had = store.entry(&stored).is_some();
+            (had, store.set(&stored, &value, &bind, allow_file))
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let r = job.await;
+            let (had, r) = job.await;
             let _ = this.update_in(cx, |v, window, cx| {
                 v.editors.browser.busy = false;
                 let Some(m) = &mut v.model else { return };
@@ -199,6 +208,9 @@ impl SettingsView {
                     |p| matches!(&p.action, super::model::Action::Compound(x) if **x == c),
                 );
                 if !open {
+                    if r.is_ok() {
+                        v.login_unwritten(&secrets, &name, had, cx);
+                    }
                     return;
                 }
                 match r {
@@ -206,6 +218,8 @@ impl SettingsView {
                         v.editors.browser.allow_file = false;
                         if m.confirm() == Outcome::Saved {
                             v.compound_saved(&c, window, cx);
+                        } else {
+                            v.login_unwritten(&secrets, &name, had, cx);
                         }
                     }
                     Err(SetError::NoSecureStore(why)) => {
@@ -225,6 +239,48 @@ impl SettingsView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// The value reached the store but the settings were not written: a new one is deleted, a
+    /// replaced one is said.
+    fn login_unwritten(
+        &mut self,
+        secrets: &Secrets,
+        name: &str,
+        had: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if had {
+            self.notice = None;
+            if let Some(m) = &mut self.model {
+                m.errors.insert(
+                    "synt.browser.secrets".into(),
+                    format!("{name}: its saved value WAS replaced but the settings were not changed; save the login again"),
+                );
+            }
+            cx.notify();
+            return;
+        }
+        let (secrets, name) = (secrets.clone(), name.to_string());
+        let job = cx
+            .background_executor()
+            .spawn(async move { secrets.delete(&name) });
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = job.await {
+                let _ = this.update(cx, |v: &mut Self, cx| {
+                    if let Some(m) = &mut v.model {
+                        m.errors.insert(
+                            "synt.browser.secrets".into(),
+                            format!(
+                                "a value was saved but not used, and could not be deleted: {e}"
+                            ),
+                        );
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// A value no login refers to any more is deleted from the store.

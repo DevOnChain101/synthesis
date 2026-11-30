@@ -506,8 +506,8 @@ also set it. Restart: a running session keeps the old value. Editable = the UI m
 | `synt.browser.approved` | EXECUTION | user file only | yes | per login origin and per profile; adding asks |
 | `synt.pricing` | EXECUTION | user file only | yes | price editor in Models & providers, after confirm |
 | `env` | EXECUTION | layered (project if trusted) | yes | name / value editor; every change asks; secret-shaped names and PATH or loader values pointing into the workspace are refused; a managed variable is locked |
-| `synt.orchestrator.{max_parallel_workers,max_attempts_per_work_item,max_cost_usd,attempt.*,worktree_retention_days,decision_expiry_hours,idle_exit_minutes,planner.*}` | EXECUTION | user and managed | yes | yes; `planner.mode` and `.model` ask |
-| `synt.conductor.{model,max_cost_usd,session_max_cost_usd,max_sessions,confirm}` | EXECUTION | user and managed | yes | yes; `model` and `confirm` ask (`close` and `message_worker` are never offered) |
+| `synt.orchestrator.{max_parallel_workers,max_attempts_per_work_item,max_cost_usd,attempt.*,worktree_retention_days,decision_expiry_hours,idle_exit_minutes,planner.*}` | EXECUTION | user and managed | yes | yes; every change and reset asks (also `max_turns`, `max_tokens`) |
+| `synt.conductor.{model,max_cost_usd,session_max_cost_usd,max_sessions,confirm}` | EXECUTION | user and managed | yes | yes; every change and reset asks (`close` and `message_worker` are never offered) |
 | `synt.notify.{kind,command,timeout_secs,network,include_text}` | EXECUTION | user and managed (managed replaces the block) | yes | one form, saved whole after confirm; turning off does not ask |
 | `synt.worktree.{gitPath,submodules}` | EXECUTION | user and managed | yes | yes, after confirm; `gitPath` outside the workspace |
 | `permissions.defaultMode` | GUARDS | layered (project may tighten) | yes | yes, after confirm: a mode other than default changes what runs without asking |

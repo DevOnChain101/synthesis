@@ -538,3 +538,168 @@ fn the_remaining_keys_are_written_as_their_loaders_read_them() {
         json!(["git status"])
     );
 }
+
+#[test]
+fn relative_words_and_code_loading_variables_are_refused() {
+    let fx = Fx::new();
+    let mut s = fx.open();
+    for bad in [
+        "not-there/run",
+        "tool --config etc/x.toml",
+        "FOO=bin/x git status",
+        "sh -c 'sub/x'",
+        "make -C .",
+        "cat < a/b",
+    ] {
+        let c = Compound::Hook {
+            old: None,
+            new: Some(form(bad)),
+        };
+        assert!(s.commit(&c, true).is_err(), "{bad:?}");
+    }
+    let tool = fx.path("bin/tool");
+    for bad in [format!("{tool}\n--out=rel/file"), format!("{tool}\n..")] {
+        let c = Compound::Notify(Some(NotifyForm {
+            kind: "command".into(),
+            command: bad.clone(),
+            timeout: String::new(),
+            network: false,
+            include_text: false,
+        }));
+        assert!(s.commit(&c, true).is_err(), "{bad:?}");
+    }
+    let env = |name: &str, v: &str| Compound::Env {
+        name: name.into(),
+        old: None,
+        new: Some(v.into()),
+    };
+    let bin = fx.path("bin");
+    let join = |a: &str, b: &str| {
+        std::env::join_paths([a, b])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    };
+    let (empty_end, dot) = (join(&bin, ""), join(&bin, "."));
+    let mut bad: Vec<(&str, &str)> = vec![
+        ("FOO", "."),
+        ("FOO", ".."),
+        ("FOO", &empty_end),
+        ("FOO", &dot),
+        ("FOO", "rel/dir"),
+        ("NODE_OPTIONS", "--require=x/y.js"),
+    ];
+    for name in [
+        "BASH_ENV",
+        "ENV",
+        "ZDOTDIR",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "NODE_PATH",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "PERL5LIB",
+        "RUBYLIB",
+        "GIT_CONFIG_GLOBAL",
+    ] {
+        for v in ["", "rc", "evil.so", &empty_end] {
+            bad.push((name, v));
+        }
+    }
+    let preload = format!("{} evil.so", fx.path("bin/tool"));
+    bad.push(("LD_PRELOAD", &preload));
+    let inside = fx.path("proj");
+    bad.push(("PYTHONPATH", &inside));
+    for (name, v) in bad {
+        assert!(s.commit(&env(name, v), true).is_err(), "{name}={v:?}");
+    }
+    assert!(!fx.user().exists());
+    for (name, v) in [
+        ("PYTHONPATH", bin.as_str()),
+        ("HOMEPAGE", "https://a.com/x"),
+    ] {
+        s.commit(&env(name, v), true)
+            .unwrap_or_else(|e| panic!("{name}={v}: {e}"));
+    }
+}
+
+#[test]
+fn super_agent_limits_and_their_resets_ask_and_a_bad_value_is_never_asked_about() {
+    let fx = Fx::new();
+    let mut s = fx.open();
+    for key in [
+        "synt.orchestrator.max_parallel_workers",
+        "synt.orchestrator.max_turns",
+        "synt.orchestrator.attempt.max_cost_usd",
+        "synt.conductor.max_sessions",
+        "synt.conductor.max_cost_usd",
+    ] {
+        assert!(
+            matches!(
+                s.set(key, json!(2)),
+                Err(SetError::NeedsConfirmation { .. })
+            ),
+            "{key}"
+        );
+        assert!(
+            matches!(s.unset(key), Err(SetError::NeedsConfirmation { .. })),
+            "{key}"
+        );
+    }
+    for (key, bad) in [
+        ("synt.conductor.model", json!("a/b\u{202e}")),
+        ("synt.orchestrator.planner.model", json!("a b")),
+        ("synt.worktree.gitPath", json!("git\u{200b}")),
+        ("synt.orchestrator.max_turns", json!(100000)),
+    ] {
+        assert!(
+            matches!(s.set(key, bad), Err(SetError::Invalid { .. })),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn approvals_leave_when_the_field_widens_and_the_question_says_what_is_pre_approved() {
+    let fx = Fx::new();
+    let entry = json!({"source": "{env:SYNT_A_PASSWORD}", "origins": ["https://a.com"], "field_kind": "password"});
+    fx.write(
+        &fx.user(),
+        json!({"synt": {"browser": {"secrets": {"a": entry},
+            "approved": {"profiles": ["p"], "secrets": [{"secret": "a", "origin": "https://a.com"}]}}}}),
+    );
+    let mut s = fx.open();
+    let edit = |field: &str| Compound::Login {
+        old: Some(("a".into(), entry.clone())),
+        new: Some(LoginForm {
+            name: "a".into(),
+            origins: "https://a.com".into(),
+            field: field.into(),
+            reference: String::new(),
+        }),
+        pasted: false,
+    };
+    let kept = s.question(&edit("password")).unwrap().detail;
+    assert!(kept.contains("stays pre-approved"), "{kept}");
+    for widened in ["", "username"] {
+        let d = s.question(&edit(widened)).unwrap().detail;
+        assert!(d.contains("pre-approval removed: https://a.com"), "{d}");
+    }
+    s.commit(&edit(""), true).unwrap();
+    assert_eq!(
+        fx.read()["synt"]["browser"]["approved"]["secrets"],
+        json!([])
+    );
+    let profile = Compound::Profile {
+        name: "p".into(),
+        old: None,
+        domains: Some("a.com".into()),
+    };
+    assert!(
+        s.question(&profile)
+            .unwrap()
+            .detail
+            .contains("pre-approved")
+    );
+}
