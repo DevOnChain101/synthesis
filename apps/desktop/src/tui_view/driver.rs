@@ -27,6 +27,7 @@ use self::swap::Owner;
 use super::{ChatTab, Embed, TuiView, panels, select, snapshot};
 use crate::engine::{self, Args, Engine, StartOpts, UiMsg};
 use crate::live::{Action, Focus, Live, NoticeKind, Preview, SWITCH_ARM_MS, Submitted, now_ms};
+use crate::session::asks::Pressed;
 
 /// What the live view needs from `main`: the environment snapshot and the flags.
 #[derive(Clone)]
@@ -628,44 +629,12 @@ impl TuiView {
         cx.notify();
     }
 
-    /// What the conductor may read of this embedded session (conductor.md 3.6): its id, the last reply, the last
-    /// tool names, and the kind and tool of a pending ask (never its input).
+    /// What the conductor may read of this embedded session (`session::conductor`).
     pub(crate) fn embed_read(&self) -> (String, synthesis_app::conductor::SessionReport) {
-        let Some(lu) = &self.live else {
-            return Default::default();
-        };
-        let items = &lu.live.convo().items;
-        let last_reply = items
-            .iter()
-            .rev()
-            .find_map(|i| match i {
-                Item::Assistant { text, .. } => Some(text.chars().take(2000).collect()),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let last_tools = items
-            .iter()
-            .rev()
-            .filter_map(|i| match i {
-                Item::Tool { name, .. } => Some(name.clone()),
-                _ => None,
-            })
-            .take(5)
-            .collect();
-        let pending_ask = lu.live.dialogs.iter().find_map(|d| match &d.kind {
-            crate::live::DialogKind::Approval(a) => Some((a.dialog.to_string(), a.tool.clone())),
-            crate::live::DialogKind::Question { .. } => {
-                Some(("question".to_string(), String::new()))
-            }
-            crate::live::DialogKind::Plan { .. } => Some(("plan".to_string(), String::new())),
-            _ => None,
-        });
-        let report = synthesis_app::conductor::SessionReport {
-            last_reply,
-            last_tools,
-            pending_ask,
-        };
-        (lu.live.sid.clone(), report)
+        self.live
+            .as_ref()
+            .map(|l| crate::session::conductor::read(&l.live))
+            .unwrap_or_default()
     }
 
     /// The conductor's approved line goes to this session's running task (fenced, never the person's own line).
@@ -1504,9 +1473,10 @@ impl TuiView {
         // a key that finds a composer popover and a dialog together was aimed at the popover: it only removes the
         // popover, and the dialog starts over
         if self.embed.is_some()
-            && self.live.as_ref().is_some_and(|l| {
-                !l.live.dialogs.is_empty() && (self.popover_open || l.comp.is_some())
-            })
+            && self
+                .live
+                .as_ref()
+                .is_some_and(|l| self.asks.collides(&l.live, l.comp.is_some()))
         {
             self.embed_drop_popovers();
             cx.notify();
@@ -1514,7 +1484,7 @@ impl TuiView {
         }
         // Esc cancels a pending Run approval (it never approves); the key then goes on as before
         if ks.key == "escape" {
-            self.gate.borrow_mut().cancel();
+            self.run.cancel();
         }
         // the Browser tab's page takes the keys while it holds the focus (a dialog still owns the keyboard first)
         if let Some(done) = self.browser_key(ks, window, cx) {
@@ -1555,93 +1525,23 @@ impl TuiView {
         let key = ks.key.as_str();
         let (ctrl, shift) = (ks.modifiers.control, ks.modifiers.shift);
         let cmd = ks.modifiers.platform || ks.modifiers.alt;
-        let digit = key.len() == 1 && key.as_bytes()[0].is_ascii_digit() && key != "0";
         // a dialog owns the keyboard, but only while the TUI view is the one on screen: under Settings the keys
         // are Settings', and must never answer the hidden approval
         if !lu.live.dialogs.is_empty() && !self.shown {
             return false;
         }
         if !lu.live.dialogs.is_empty() {
-            let mut out = None;
-            if lu.live.typing_other() {
-                // the free-text "Other" answer of a question
-                match key {
-                    "enter" if enter_answers(ctrl, cmd, true) => lu.live.commit_other(),
-                    "escape" => {
-                        lu.live.reject();
-                    }
-                    "backspace" => lu.live.backspace_other(),
-                    "v" if ctrl || ks.modifiers.platform => {
-                        let t = cx.read_from_clipboard().and_then(|c| c.text());
-                        let t = t.unwrap_or_default();
-                        lu.live.type_other(t.lines().next().unwrap_or(""));
-                    }
-                    _ if !ctrl && !cmd && ks.key_char.is_some() => {
-                        lu.live.type_other(ks.key_char.as_deref().unwrap_or(""));
-                    }
-                    _ => {}
-                }
-                lu.dirty = true;
-                cx.notify();
-                return true;
-            }
-            // the model picker filters as you type (model ids hold digits, so they are text there)
-            if !ctrl && !cmd && (key == "backspace" || ks.key_char.is_some()) {
-                let typed = ks.key_char.as_deref().filter(|_| key != "backspace");
-                if lu.live.clean_key(typed, key == "backspace", now) {
-                    lu.dirty = true;
-                    cx.notify();
-                    return true;
-                }
-                if lu.live.model_filter_key(typed, key == "backspace") {
-                    lu.dirty = true;
-                    cx.notify();
-                    return true;
-                }
-            }
-            // drawn once, nothing typed ahead (see `refresh`): Enter answers, digits answer except the broadening options
-            let ready =
-                !self.auto_ready.is_empty() && self.auto_ready == lu.live.dialogs[0].ready_id();
-            // on a safe-default confirmation only the default (option 1) is ready; the dangerous options need the person's engagement
-            let safe_confirm = lu.live.dialogs[0].safe_default();
-            match key {
-                "up" => lu.live.move_sel(false),
-                "down" => lu.live.move_sel(true),
-                "tab" => lu.live.move_sel(!shift),
-                // Enter and digits answer only a dialog the person has engaged (arrows, Tab, a click); before
-                // that they are swallowed (they were meant for the prompt) and the footer says how to choose
-                "enter" if enter_answers(ctrl, cmd, lu.live.dialogs[0].answerable() || ready) => {
-                    let sel = lu.live.dialogs[0].sel;
-                    out = lu.live.pick(sel, now);
-                }
-                "escape" => out = lu.live.reject(),
-                "c" if ctrl => out = lu.live.reject(),
-                _ if digit
-                    && !ctrl
-                    && !cmd
-                    && (lu.live.dialogs[0].answerable()
-                        || (ready
-                            && if safe_confirm {
-                                key == "1"
-                            } else {
-                                !lu.live.dialogs[0]
-                                    .options
-                                    .get(usize::from(key.as_bytes()[0] - b'1'))
-                                    .is_some_and(|(k, _)| broadens(k))
-                            })) =>
-                {
-                    out = lu.live.pick(usize::from(key.as_bytes()[0] - b'1'), now);
-                }
-                _ => {}
-            }
-            let action = out.and_then(|k| lu.live.answer(&k, now));
-            if let Some(ix) = lu.live.dialogs.first().and_then(|d| d.scroll_child()) {
-                lu.dlg_scroll.scroll_to_item(ix);
-            }
+            let clipboard = || cx.read_from_clipboard().and_then(|c| c.text());
+            let pressed = self.asks.key(&mut lu.live, ks, clipboard, now);
             lu.dirty = true;
             cx.notify();
-            if let Some(a) = action {
-                self.run_action(a, cx);
+            if let Pressed::Moved(action) = pressed {
+                if let Some(ix) = lu.live.dialogs.first().and_then(|d| d.scroll_child()) {
+                    lu.dlg_scroll.scroll_to_item(ix);
+                }
+                if let Some(a) = action {
+                    self.run_action(a, cx);
+                }
             }
             return true;
         }
@@ -4082,15 +3982,6 @@ fn editor_at(text: &str, cursor: usize) -> LineEditor {
 }
 
 /// Options that widen what the agent may do from now on: a digit never picks one before the person touched the dialog.
-fn broadens(key: &str) -> bool {
-    matches!(key, "always" | "auto-mode" | "accept")
-}
-
-/// Plain Enter answers an engaged dialog; Cmd/Ctrl+Enter (send now) never does.
-fn enter_answers(ctrl: bool, cmd: bool, answerable: bool) -> bool {
-    answerable && !ctrl && !cmd
-}
-
 /// Enter with the popup open on a slash prefix: `Some(run)` completes the highlighted command (and
 /// runs it when `run`, i.e. it takes no argument). `None`: the text already names a command.
 fn enter_completes(
@@ -4403,14 +4294,6 @@ mod tests {
         l.busy = false;
         l.queue.push_back("later".into());
         assert!(restart_blocker_of(&l).unwrap().contains("queued prompts"));
-    }
-
-    #[test]
-    fn cmd_or_ctrl_enter_never_answers_a_dialog() {
-        assert!(enter_answers(false, false, true));
-        assert!(!enter_answers(true, false, true));
-        assert!(!enter_answers(false, true, true));
-        assert!(!enter_answers(false, false, false));
     }
 
     #[test]

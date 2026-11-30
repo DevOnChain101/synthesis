@@ -8,7 +8,7 @@ use gpui::{Context, Focusable as _, Window};
 use gpui_component::input::TextareaState;
 
 use super::TuiView;
-use crate::live::{ARM_MS, Action, Live, now_ms};
+use crate::live::{Action, Live, now_ms};
 use crate::superagent::composer;
 
 impl TuiView {
@@ -91,9 +91,8 @@ impl TuiView {
     /// A press on the dialog panel engages it (Enter and digits answer from then on).
     pub(crate) fn embed_engage(&mut self, cx: &mut Context<Self>) {
         if let Some(lu) = &mut self.live
-            && let Some(d) = lu.live.dialogs.first_mut()
+            && crate::session::asks::engage(&mut lu.live)
         {
-            d.engaged = true;
             lu.dirty = true;
         }
         cx.notify();
@@ -117,21 +116,16 @@ impl TuiView {
 
     /// The host's composer opened or closed a popover of its own.
     pub(crate) fn embed_set_popover(&mut self, open: bool) {
-        self.popover_open = open;
+        self.asks.popover = open;
     }
 
     /// A dialog and a popover over the composer never coexist: the completion popup goes (the host drops its own),
     /// and the front dialog starts over: nothing chosen, not engaged, armed again.
     pub(crate) fn embed_drop_popovers(&mut self) {
-        self.popover_open = false;
-        self.auto_ready.clear();
+        self.asks
+            .start_over(self.live.as_mut().map(|l| &mut l.live), now_ms());
         let Some(lu) = &mut self.live else { return };
         lu.comp = None;
-        if let Some(d) = lu.live.dialogs.first_mut() {
-            d.engaged = false;
-            d.sel = 0;
-            d.armed_until = d.armed_until.max(now_ms() + ARM_MS);
-        }
         lu.dirty = true;
     }
 

@@ -489,8 +489,8 @@ Super Agent draws with its own renderers; the TUI view's look is unchanged.
 | Drawn by Super Agent (`superagent/`) | Shared, one implementation, no colours |
 |---|---|
 | Markdown (`md.rs`): Medium bold and headings, SA tokens, no amber | `widgets::mdsafe`: links never open, no image loads (hidden characters are escaped in `md.rs`) |
-| Code block with Copy and two-click Run (`code.rs`) | `widgets::codeplan`: which block gets Run or Copy, what they take, the Copy state; `TuiView::embed_runner` and `synthesis_view::codeblock::Gate` decide a Run click |
-| Permission, plan, question and picker cards: the skin `dialog.rs` | `widgets::dialog` (what a card says and the option clicks; both views pass a `Skin`); keys, arming delay, engagement and the popover/dialog rules in `Live` and `TuiView` |
+| Code block with Copy and two-click Run (`code.rs`) | `widgets::codeplan`: which block gets Run or Copy, what they take, the Copy state; `session::run` (over `synthesis_view::codeblock::Gate`) decides the button and a Run click |
+| Permission, plan, question and picker cards: the skin `dialog.rs` | `widgets::dialog` (what a card says and the option clicks; both views pass a `Skin`); the key, arming, engagement and popover/dialog rules in `session::asks`, the arming delay in `Live` |
 | Tool, diff and code colours (`tokens::tone_fg`, `tone_bg`, `syntax`; owner request 2026-11-30, which replaces the earlier no-green-no-red rule): green added or done, red removed or failed, amber warning; diff rows keep the `+`/`-` sign and get a faint row ground | `synthesis_view::toolview`; the scanners of `widgets::syntax`, each view passing its `Palette` |
 | The enable dialog (`outcomes/guide_view.rs`), in SA tokens | |
 | Token counts | `fmt::tok` |
@@ -505,6 +505,27 @@ Colour in the chat (2026-11-30). The tokens are `ADD`, `ERROR`, `WARN` and `SYN_
 The plan text of a plan card is model text and is drawn inert in Super Agent. A test (`the_super_agent_imports_no_rendering_module_of_the_tui_view`) fails if a TUI rendering import or the TUI palette returns.
 
 Still borrowed (step 2): each session frame runs in a hidden headless `TuiView` (engine state `Live`, prompt box, keys, Run gate), and the sidebar's Terminal, Browser, Files and Diff panes are that view's own drawing (`TuiView::embed_pane`). The gpui-component theme (text box caret and selection) is the app's.
+
+### 5.9 Super Agent apart from the TUI view (step 2)
+
+Goal: a Super Agent frame holds a session controller, not a `TuiView`. No visual or behaviour change in any slice; each security rule has one implementation at every step.
+
+| Slice | What moves | State |
+|---|---|---|
+| A1 | The security rules, out of `tui_view` into `session/` (no view, no window): `asks` (dialog keys, arming, engagement, click, popover/dialog coexistence), `run` (Run availability, button, quiet rule, click gate and its clock), `conductor` (the read report). `TuiView` holds one `Asks` and one `RunGate` and calls them for both surfaces | done |
+| A2 | `Entity<SessionController>`: `Live`, `LiveCfg`, the prompt state and the session tasks (`launch`, `build` hand-over, `EngineRx`, pump, `engine_ready`, `apply_batch`, submit, hold-for-engine, send, inject, queue), conductor send, interrupt and first message. What a view must do itself (scroll, tabs, panels, folder picker, quit, `/resume` in another frame) leaves it as events. Replaces the `Owner` re-pointing of `driver/swap.rs`: a mode switch hands over the entity | open |
+| A3 | `run_action` split into session actions (controller) and view actions (events); `SessionHost` creates the controller and `ChatHost` reads it, with its own `Asks`, `RunGate` and key interceptor | open |
+| B | Terminal, Browser, Files and Diff panes as entities of their own (they need the controller, not the view); then no `TuiView` is created for a frame and `Embed` goes | open |
+
+Invariants every slice keeps:
+
+- A key is intercepted in this order: composer popover beside a dialog (removes the popover only), Esc cancels a pending Run, browser page, shell, explorer search, dialog, then the surface's own keys. A surface that is not on screen or not active takes none.
+- `Asks` belongs to a surface, `Live` (dialogs, `armed_until`, queue) to the session. A mode switch never carries arming: the new surface arms only after it drew the dialog with an empty prompt. A headless frame draws no TUI view, so it never arms a bare Enter; its dialogs need engagement.
+- Run reaches a shell only through `RunGate::press` returning `Run` for a real single mouse click; the terminal output never reaches the engine. `RunGate` belongs to the surface that draws the blocks and owns the shell.
+- The conductor reads no tool input, and writes only with `PersonApproved`.
+- A session is in exactly one place; its engine is closed when nobody can take it, never dropped open.
+
+Tests: the unit tests of `session/*` (no window); the existing `tui_view`, `superagent` and `driver/swap` tests unchanged apart from the source scan of `run_block`, which now covers `session/run.rs` too; before and after shots of the TUI view and the Super Agent chat. A2 adds: a task spawned before a hand-over reports to the new surface, and dropping the last holder closes the engine.
 
 ## 5a. Limit by turns, not by money (owner decision 2026-11-25)
 

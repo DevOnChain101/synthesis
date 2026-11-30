@@ -272,7 +272,7 @@ impl Dialog {
                 .is_some_and(|(k, _)| matches!(k.as_str(), "cancel" | "keep" | "no"))
     }
 
-    /// What `TuiView::auto_ready` is compared with: an agent request's id, or the title of a safe-default
+    /// What `session::asks::Asks` arms on: an agent request's id, or the title of a safe-default
     /// confirmation. Empty: this dialog is never armed for a bare Enter.
     pub fn ready_id(&self) -> String {
         match &self.kind {

@@ -193,10 +193,8 @@ pub struct TuiView {
     month_used: std::cell::Cell<f32>,
     /// The slide-over column that is open (only a collapsed column has one; closed by default).
     pub(crate) drawer: Option<Side>,
-    /// Id of the agent request (approval, plan, question) whose first frame was drawn: Enter answers it.
-    pub(crate) auto_ready: String,
-    /// A popover of an embedding composer is open: it never shares the keyboard with a dialog.
-    pub(crate) popover_open: bool,
+    /// The dialog rules of this surface: what is armed for Enter, whether a composer popover is open.
+    pub(crate) asks: crate::session::asks::Asks,
     /// Side-panel sections folded to their header (by panel id), kept for the session.
     folded: std::collections::HashSet<&'static str>,
     /// `Some` with the header hidden: the drawer buttons it would hold (left, right) move to a strip over the
@@ -210,10 +208,8 @@ pub struct TuiView {
     pub(crate) embed: Option<Embed>,
     /// The Files pane of an embedded view holds the keys while this has the focus (made when the pane is first drawn).
     pub(crate) files_focus: Option<gpui::FocusHandle>,
-    /// Run in terminal of the fenced command blocks: when each was first drawn whole, and the pending approval click.
-    gate: std::cell::RefCell<synthesis_view::codeblock::Gate>,
-    /// Origin of the gate's clock.
-    epoch: std::time::Instant,
+    /// Run in terminal of the fenced command blocks.
+    run: crate::session::run::RunGate,
 }
 
 /// An embedded view asks its owner to show its Terminal pane (a Run click in the chat).
@@ -307,16 +303,14 @@ impl TuiView {
             sub_scroll: gpui::ScrollHandle::new(),
             centre_w: 600.,
             drawer: None,
-            auto_ready: String::new(),
-            popover_open: false,
+            asks: Default::default(),
             folded: Default::default(),
             input_strip: None,
             window_active: None,
             term: None,
             embed: None,
             files_focus: None,
-            gate: Default::default(),
-            epoch: std::time::Instant::now(),
+            run: Default::default(),
         }
     }
 
@@ -357,27 +351,8 @@ impl TuiView {
     fn refresh(&mut self, window: &mut Window, cx: &gpui::App) {
         let Some(lu) = &mut self.live else { return };
         let _ = window;
-        // The agent's own requests (approval, plan, question) are ready for Enter once their first frame is drawn
-        // with nothing typed in the prompt: while the dialog is up the keys do not reach the prompt, so an empty
-        // prompt means no Enter in flight was meant for it. With a draft in the prompt they stay locked until the
-        // person engages the dialog (arrow, Tab or click), so a stray Enter or digit meant for the draft can never
-        // approve a tool call. Digits stay locked for the broadening options ("always allow", auto mode) until the
-        // person touches the dialog (`engaged`).
-        if lu.prompt.read(cx).value().is_empty()
-            && let Some(d) = lu.live.dialogs.first()
-            && (matches!(
-                d.kind,
-                crate::live::DialogKind::Approval(_)
-                    | crate::live::DialogKind::Plan { .. }
-                    | crate::live::DialogKind::Question { .. }
-            ) || d.safe_default())
-        {
-            // a confirmation whose default only keeps things as they are is armed the same way: Enter then only cancels
-            self.auto_ready = d.ready_id();
-        } else if lu.live.dialogs.is_empty() {
-            // the next confirmation (same title) needs its own first frame
-            self.auto_ready.clear();
-        }
+        self.asks
+            .frame_drawn(&lu.live, lu.prompt.read(cx).value().is_empty());
         // the tabs belong to the session: leaving one keeps them, coming back finds them
         if lu.live.sid != self.tab_sid && !lu.live.sid.is_empty() {
             let prev = std::mem::replace(&mut self.tab_sid, lu.live.sid.clone());
