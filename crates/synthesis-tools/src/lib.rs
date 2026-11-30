@@ -17,6 +17,7 @@ mod diff;
 /// Line diff of a file change, for the approval dialog preview.
 pub use diff::for_file as file_diff;
 mod edit;
+pub use edit::replaces_all;
 mod glob;
 mod grep;
 mod native;

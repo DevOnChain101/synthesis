@@ -3558,9 +3558,21 @@ pub fn toned_input_lines(tool: &str, input: &Value, max_lines: usize) -> Vec<(To
         out.extend(lines.map(|l| (tone, l)));
     };
     match tool {
-        "Bash" => push(Tone::Text, "", s("command").unwrap_or("")),
-        "Edit" | "MultiEdit" | "Write" => {
+        // how it runs comes first, so a long command cannot push it out of sight
+        "Bash" => {
+            if input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
+                push(Tone::Strong, "run_in_background", "true");
+            }
+            if let Some(t) = input.get("timeout").filter(|t| !t.is_null()) {
+                push(Tone::Strong, "timeout", &format!("{t} ms"));
+            }
+            push(Tone::Text, "", s("command").unwrap_or(""));
+        }
+        "Edit" | "Write" => {
             push(Tone::Text, "file", s("file_path").unwrap_or(""));
+            if tool == "Edit" && synthesis_tools::replaces_all(input) {
+                push(Tone::Strong, "replace_all", "true (every occurrence)");
+            }
             for (k, tone) in [
                 ("old_string", Tone::Del),
                 ("new_string", Tone::Add),
@@ -4007,6 +4019,39 @@ mod tests {
         assert!(l[1].contains("\\u{1b}"), "{:?}", l[1]);
         let l = input_lines("Bash", &v, 2);
         assert_eq!(l.last().unwrap(), "\u{2026} 1 more line");
+    }
+
+    #[test]
+    fn an_edit_ask_says_when_it_replaces_every_occurrence() {
+        let said = |flag: Value| {
+            let v = json!({"file_path": "a", "old_string": "x", "new_string": "y", "replace_all": flag});
+            input_lines("Edit", &v, 99)
+                .contains(&"replace_all: true (every occurrence)".to_string())
+        };
+        for yes in [json!(true), json!(1), json!("false"), json!({})] {
+            assert!(said(yes.clone()), "{yes}");
+        }
+        for no in [json!(false), json!(0), Value::Null] {
+            assert!(!said(no.clone()), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_bash_ask_says_how_the_command_runs() {
+        let v = json!({"command": "sleep 9", "run_in_background": true, "timeout": 600000});
+        assert_eq!(
+            input_lines("Bash", &v, 99),
+            ["run_in_background: true", "timeout: 600000 ms", "sleep 9"]
+        );
+        let v = json!({"command": "ls", "run_in_background": false});
+        assert_eq!(input_lines("Bash", &v, 99), ["ls"]);
+    }
+
+    #[test]
+    fn a_multi_edit_ask_shows_its_whole_input() {
+        let v = json!({"file_path": "a", "edits": [{"old_string": "gone", "new_string": "added"}]});
+        let all = input_lines("MultiEdit", &v, 99).join("\n");
+        assert!(all.contains("gone") && all.contains("added"), "{all}");
     }
 
     #[test]

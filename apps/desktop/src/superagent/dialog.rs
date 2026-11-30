@@ -50,11 +50,20 @@ fn sign(tone: Tone) -> &'static str {
     }
 }
 
+/// The code colours of an ask: nothing greyed, not even what reads as a comment or an operator.
+fn ask_palette() -> syntax::Palette {
+    syntax::Palette {
+        comment: hsla(t::TEXT_STRONG),
+        operator: hsla(t::TEXT_STRONG),
+        ..t::syntax()
+    }
+}
+
 /// A line of the tool input: removed and added lines signed, red and green on their row; a command coloured.
 fn input_line(tone: Tone, shell: bool, l: &str, text: Hsla) -> AnyElement {
     let l = format!("{}{l}", sign(tone));
     let colours = if shell && tone == Tone::Text {
-        syntax::block_highlights_with(&t::syntax(), true, "sh", &l)
+        syntax::block_highlights_with(&ask_palette(), true, "sh", &l)
     } else {
         vec![]
     };
@@ -89,6 +98,14 @@ mod tests {
         for (g, w) in got.iter().zip(want) {
             assert_eq!((g.0, g.1, g.2.as_str()), w);
         }
+    }
+
+    #[test]
+    fn nothing_in_an_asked_command_is_greyed() {
+        let line = "a | b > c # d && rm x";
+        let colours = syntax::block_highlights_with(&ask_palette(), true, "sh", line);
+        assert!(!colours.is_empty());
+        assert!(colours.iter().all(|(_, s)| s.color != Some(hsla(t::TEXT))));
     }
 
     #[test]

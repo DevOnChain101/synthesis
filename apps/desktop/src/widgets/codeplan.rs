@@ -91,12 +91,12 @@ fn plan(
         .as_deref()
         .filter(|_| refusal.is_none())
         .and_then(|c| run(b, c));
+    // the label is model text too
     let head = if b.lang.is_empty() {
-        b.kind.label()
+        b.kind.label().to_string()
     } else {
-        &b.lang
-    }
-    .to_string();
+        cb::escape_invisible(&b.lang)
+    };
     let head = match (refusal, tainted && b.kind == Kind::Command) {
         (Some(why), _) => format!("{head} \u{b7} Run off: {why}"),
         (None, true) => format!("{head} \u{b7} based on web/untrusted content"),
@@ -209,4 +209,19 @@ pub(crate) fn copy_state(
             .detach();
     };
     (copied, click)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invisible_characters_in_a_language_label_are_shown() {
+        let segs = cb::split("```ru\u{202e}st\nx\n```\n");
+        let Seg::Block(b) = &segs[0] else {
+            panic!("a block");
+        };
+        let p = plan("id".into(), b, false, &mut |_, _| None);
+        assert_eq!(p.head, "ru\\u{202e}st");
+    }
 }

@@ -3,8 +3,8 @@
 //! image is loaded (`widgets::mdsafe`).
 
 use gpui::{
-    AnyElement, App, ElementId, HighlightStyle, IntoElement, RenderOnce, SharedString,
-    StyleRefinement, Styled as _, Window, px,
+    AnyElement, App, ElementId, HighlightStyle, IntoElement, ParentElement as _, RenderOnce,
+    SharedString, StyleRefinement, Styled as _, Window, div, px,
 };
 use gpui_component::ActiveTheme as _;
 use synthesis_view::codeblock::{self as cb, Seg};
@@ -85,18 +85,74 @@ impl RenderOnce for Md {
 }
 
 /// The plan of a plan card (model text too).
-/// Its fenced blocks are drawn coloured (no Run), unless one is longer than a block shows: an approver reads it all.
+#[derive(Debug, PartialEq, Eq)]
+enum PlanForm {
+    /// Escaped plain text: markdown and the blocks would both drop a fence's extra words.
+    Plain,
+    Markdown,
+    /// Fenced blocks drawn coloured.
+    Blocks,
+}
+
+/// A fence line whose info is more than one word, or that is indented 4 or more and has any info. Quote and list
+/// markers are looked past.
+fn fence_hides_text(line: &str) -> bool {
+    let body = line.trim_start();
+    let indent: usize = line[..line.len() - body.len()]
+        .chars()
+        .map(|c| if c == '\t' { 4 } else { 1 })
+        .sum();
+    let body = body.trim_start_matches(|c: char| {
+        c.is_whitespace() || c.is_ascii_digit() || ">-*+.)".contains(c)
+    });
+    let Some(mark) = body.chars().next().filter(|c| matches!(c, '`' | '~')) else {
+        return false;
+    };
+    let info = body.trim_start_matches(mark);
+    if body.len() - info.len() < 3 {
+        return false;
+    }
+    let info = info.trim();
+    info.contains(|c: char| c.is_whitespace() || matches!(c, ',' | '{'))
+        || (indent >= 4 && !info.is_empty())
+}
+
+fn plan_form(plan: &str, segs: &[Seg]) -> PlanForm {
+    let cut = segs
+        .iter()
+        .any(|s| matches!(s, Seg::Block(b) if b.body.lines().count() > cb::MAX_LINES));
+    if plan.lines().any(fence_hides_text) {
+        PlanForm::Plain
+    } else if cut || !has_blocks(segs) {
+        PlanForm::Markdown
+    } else {
+        PlanForm::Blocks
+    }
+}
+
+/// The plan of a plan card (model text too). An approver reads all of it: its blocks are drawn coloured (no Run)
+/// only when that drops nothing.
 pub(crate) fn plan(plan: String) -> AnyElement {
     let segs = cb::split(&plan);
-    let whole = segs
-        .iter()
-        .all(|s| !matches!(s, Seg::Block(b) if b.body.lines().count() > cb::MAX_LINES));
-    if !whole || !has_blocks(&segs) {
-        return md("sa-plan", &plan).into_any_element();
+    match plan_form(&plan, &segs) {
+        PlanForm::Plain => div()
+            .flex()
+            .flex_col()
+            .children(cb::escape_invisible(&plan).lines().map(|l| {
+                let l = if l.is_empty() { " " } else { l };
+                div()
+                    .min_w(px(0.))
+                    .whitespace_normal()
+                    .child(crate::widgets::syntax::code(l, []))
+            }))
+            .into_any_element(),
+        PlanForm::Markdown => md("sa-plan", &plan).into_any_element(),
+        PlanForm::Blocks => {
+            let mut prose = |i: usize, s: String| md(("sa-plan-md", i), &s).into_any_element();
+            super::code::message("sa-plan", &segs, false, &mut prose, &mut |_, _, _| None)
+                .into_any_element()
+        }
     }
-    let mut prose = |i: usize, s: String| md(("sa-plan-md", i), &s).into_any_element();
-    super::code::message("sa-plan", &segs, false, &mut prose, &mut |_, _, _| None)
-        .into_any_element()
 }
 
 /// Bidi, zero-width and control characters (but not newline or tab) become visible `\u{..}` escapes.
@@ -117,6 +173,27 @@ pub(crate) fn clean(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plan_whose_fence_holds_more_text_is_shown_plain() {
+        let form = |p: &str| plan_form(p, &cb::split(p));
+        for p in [
+            "```bash rm -rf /\nls\n```",
+            "```rust,ignore\nx\n```",
+            "~~~sh {and this}\nx\n~~~",
+            "    ```sh\n    x\n    ```",
+            "> ```sh then delete it\n> x\n> ```",
+            "- ```sh then delete it\n  x\n  ```",
+        ] {
+            assert_eq!(form(p), PlanForm::Plain, "{p}");
+        }
+        assert_eq!(form("```bash\nls\n```"), PlanForm::Blocks);
+        assert_eq!(
+            form("1. do it\n\n    ```\n    x\n    ```"),
+            PlanForm::Blocks
+        );
+        assert_eq!(form("just `words` here"), PlanForm::Markdown);
+    }
 
     #[test]
     fn bold_and_headings_are_medium_never_heavy_and_nothing_is_amber() {
