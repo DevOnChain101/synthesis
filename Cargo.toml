@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["apps/*", "crates/*"]
 # vendor/ and crates/gpui-base are third-party source (see crates/gpui-base/VENDORED.md): not members, so fmt/clippy/test skip it
-exclude = ["vendor", "crates/gpui-base"]
+exclude = ["vendor", "crates/gpui-base", "crates/gpui-pre-apple"]
 # apps/desktop (GPUI) needs platform system libraries on Linux; build it explicitly:
 #   cargo build -p synthesis-desktop
 default-members = [
@@ -65,3 +65,5 @@ opt-level = 3
 notify-rust = { path = "vendor/notify-rust" }
 # gpui-base 0.8.1 plus one hook for the colour of **bold** text (crates/gpui-base/VENDORED.md)
 gpui-base = { path = "crates/gpui-base" }
+# gpui-pre-apple 0.3.10 plus the weights of a bundled variable font on Core Text (crates/gpui-pre-apple/VENDORED.md)
+gpui-pre-apple = { path = "crates/gpui-pre-apple" }

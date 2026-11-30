@@ -58,7 +58,8 @@ of the TUI design, in this repo, running the Rust engine in process.
   `gpui-pre-platform =0.3.10` with `font-kit`, `gpui-kit-assets =0.8.1`; macOS adds `gpui-pre-apple`
   with `runtime_shaders` (Command Line Tools only, no Xcode). Never mix with a git `gpui`.
 - `gpui-base =0.8.1` is vendored in `crates/gpui-base` (`[patch.crates-io]`) with small hooks: the colour and weight
-  of `**bold**` and a centred table head. On the next
+  of `**bold**` and a centred table head. `gpui-pre-apple =0.3.10` is vendored in `crates/gpui-pre-apple` for the
+  weights of the variable font (see "Typography"). On the next
   gpui-component / gpui-base bump re-apply them: `crates/gpui-base/VENDORED.md`.
 - Emphasis in chat (owner decision 2026-11-29; replaces the light-accent bold of 2026-11-24): `assistant_style` shows
   `**bold**` Medium in the strong text colour, headings SemiBold in that colour, table headers Medium. Speaker names,
@@ -151,8 +152,8 @@ letters oddly; it overrides the "pixel-matched to `cli.html`" rule for typograph
 terminal's own font). Three roles:
 - Chat prose and all interface text: Google Sans (`brand::UI_FONT`), bundled as the variable font and its italic
   (axes `wght` 400-700, `opsz`, `GRAD`). `brand::ui_font()` switches `tnum` on (digits of one width) and `calt` off.
-  macOS loads only the default instance of a bundled variable font, so there the weights 500 and 600 draw as 400
-  (italic is real); see "Known limit" below.
+  Core Text alone would load only the default instance, so `gpui-pre-apple` is vendored with a patch that adds the
+  500, 600 and 700 instances (`crates/gpui-pre-apple/VENDORED.md`).
 - Code and commands everywhere (chat code blocks and inline code, command boxes and cards, ask-card command lines,
   diffs, the file viewer, tool and check output, quoted lines; TUI view and Super Agent): Fira Code
   (`brand::CODE_FONT`, Regular, Medium and Bold), without ligatures (it inherits `calt` off, so a command to approve
@@ -166,9 +167,9 @@ terminal's own font). Three roles:
   the fallback for icon glyphs.
 - Fitting without a window uses Google Sans's own advances (`brand::text_w`, `brand::char_em`) for interface text and
   `brand::CODE_EM` (0.6) for code; the file viewer hit-tests the shaped line (`filesel::shape`).
-- Known limit (macOS): Core Text through GPUI's `add_fonts` registers one face per bundled file, the default
-  instance. Weights need either static Medium/SemiBold files (a download the owner has to approve) or instancing
-  them from the variable font.
+- Known limit: only macOS is verified. On Linux (`gpui-pre-wgpu`, cosmic-text loads a face at weight 400) the
+  weights are expected to draw as Regular and are not patched; Windows (DirectWrite lists named instances: 400, 500,
+  700, so 600 would take a neighbour) is unverified. The weight test is skipped there.
 - `design_tests` keeps `cli.html`'s panel rectangles (their text is laid out by gpui's test shaper); the terminal grid
   test checks whole cells of the system face. The real shaper is tested through `text_test`.
 

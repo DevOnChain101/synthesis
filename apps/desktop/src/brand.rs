@@ -249,6 +249,54 @@ mod tests {
         assert_eq!(family(Role::Code, "x"), "x");
     }
 
+    /// The variable font's weights are real faces to the shaper, upright and italic, and a shaped run stays in
+    /// the face it asked for (`crates/gpui-pre-apple`).
+    #[test]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        ignore = "variable-font weights are only wired on Core Text; DirectWrite and cosmic-text are unverified"
+    )]
+    fn bundled_google_sans_draws_each_weight() {
+        crate::text_test::shaped(|window, _| {
+            let mut seen = std::collections::HashSet::new();
+            for italic in [false, true] {
+                let mut narrower = gpui::px(0.);
+                for weight in [400., 500., 600., 700.] {
+                    let mut font = ui_font();
+                    font.weight = gpui::FontWeight(weight);
+                    if italic {
+                        font = font.italic();
+                    }
+                    let id = window.text_system().resolve_font(&font);
+                    assert!(
+                        seen.insert(id),
+                        "{weight} italic {italic} shares a face: {id:?}"
+                    );
+                    let s = "WWWW iiii mmmm Handgloves";
+                    let run = gpui::TextRun {
+                        len: s.len(),
+                        font,
+                        color: gpui::black(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let line =
+                        window
+                            .text_system()
+                            .shape_line(s.into(), gpui::px(100.), &[run], None);
+                    assert!(line.runs.iter().all(|r| r.font_id == id), "{weight}");
+                    assert!(
+                        line.width > narrower + gpui::px(5.),
+                        "{weight} italic {italic}: {:?} after {narrower:?}",
+                        line.width
+                    );
+                    narrower = line.width;
+                }
+            }
+        });
+    }
+
     /// The estimate of [`text_w`] against the real shaper of this platform.
     #[test]
     fn text_widths_match_the_shaped_text() {
