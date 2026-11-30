@@ -1402,16 +1402,25 @@ impl SettingsView {
             }
             Control::Number { range, .. } => {
                 if let Some(inp) = self.inputs.get(&key) {
-                    ctl = ctl.child(small(range.clone(), t::MUTED)).child(
-                        div()
-                            .debug_selector({
-                                let k = key.clone();
-                                move || format!("ctl-{k}")
-                            })
-                            .w(px(NUMBER_W))
-                            .flex_none()
-                            .child(Input::new(inp).disabled(locked)),
-                    );
+                    // a path or a model name needs the room of its range text to be read
+                    let wide = matches!(range.as_str(), "name" | "absolute path");
+                    let w = if wide {
+                        (cw - RESET_W - 8.).max(NUMBER_W)
+                    } else {
+                        NUMBER_W
+                    };
+                    ctl = ctl
+                        .children((!wide).then(|| small(range.clone(), t::MUTED)))
+                        .child(
+                            div()
+                                .debug_selector({
+                                    let k = key.clone();
+                                    move || format!("ctl-{k}")
+                                })
+                                .w(px(w))
+                                .flex_none()
+                                .child(Input::new(inp).disabled(locked)),
+                        );
                 }
             }
             Control::List(items) => {
@@ -2639,7 +2648,9 @@ impl SettingsView {
                                 .child(
                                     btn(
                                         "confirm-yes",
-                                        if self.editors.browser.allow_file {
+                                        if self.editors.browser.allow_file
+                                            && matches!(&p.action, model::Action::Compound(c) if c.saved_binding().is_some())
+                                        {
                                             "Save unencrypted"
                                         } else {
                                             "Change it"

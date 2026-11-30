@@ -90,7 +90,7 @@ pub enum ListItem {
     EnvName,
     /// `NAME@HASH`: an approval bound to one definition of a project MCP server.
     Approval,
-    /// One shell command, shown as it is.
+    /// One visible line (a shell command, a peer rule): nothing invisible, shown as it is.
     Command,
 }
 
@@ -500,9 +500,9 @@ impl SettingsSchema {
                 flag("answer", "Answers other sessions", true, "A read-only responder answers allowed peers.", "allowed peers will get answers about this session"),
                 flag("confirm_replies", "Ask before each reply", false, "You see a reply before it is sent.", "this changes whether you see replies before they are sent"),
                 flag("resume_offline", "Answer for closed sessions", false, "A closed session may be resumed to answer.", "closed sessions may be started to answer, which costs tokens"),
-                list("allow", "Allowed peers", ListItem::Text, "ws:<label>, sess:<name>, repo:<key> or workspace:<path>*. With no list: this workspace and its repository.")
+                list("allow", "Allowed peers", ListItem::Command, "ws:<label>, sess:<name>, repo:<key> or workspace:<path>*. With no list: this workspace and its repository.")
                     .edit(Edit::Confirm("peers matching this rule will be able to ask your sessions and be asked")),
-                list("deny", "Denied peers", ListItem::Text, "Beats the allowed list.")
+                list("deny", "Denied peers", ListItem::Command, "Beats the allowed list.")
                     .removing("a peer this rule blocked may be allowed again"),
                 int("max_hops", "Longest chain of questions", 2, 16, "Sessions a question may pass through."),
                 Field::new(key("max_cost_usd"), SubAgents, "Cost cap of answering (USD)", Float { min: 0.0, max: 1_000_000.0 })
@@ -515,7 +515,7 @@ impl SettingsSchema {
                 int("notify_wait_max_s", "Longest wait for a task result (s)", 3600, 604_800, "How long a subscription to a peer's task end waits."),
                 flag("accept_notify", "Share task results", false, "Hands your task result (final text, changed files) to an allowed peer that asked for it.", "allowed peers will receive your task results"),
                 flag("accept_delegation", "Accept delegated work", false, "Allowed delegators may ask this session to DO work.", "other sessions will be able to make this one work for them"),
-                list("delegation_allow", "Who may delegate", ListItem::Text, "Of the allowed peers, those who may ask for work (empty: nobody). A bare sess: rule is ignored.")
+                list("delegation_allow", "Who may delegate", ListItem::Command, "Of the allowed peers, those who may ask for work (empty: nobody). A bare sess: rule is ignored.")
                     .edit(Edit::Confirm("sessions matching this rule will be able to make this one do work")),
                 int("delegation_max_hops", "Longest delegation chain", 2, 16, "2: A to B and one further hop."),
                 int("delegation_max_tool_calls", "Tool calls per delegated task", 40, 100_000, "Limit of one delegated task."),
@@ -633,8 +633,9 @@ impl SettingsSchema {
                         "planner.max_cost_usd",
                         "Super Agent: planning cost cap (USD)",
                         10.0,
-                        "Default 1, at most 10.",
-                    ),
+                        "Most one planning run may cost, at most 10.",
+                    )
+                    .def(json!(1.0)),
                     int(
                         "planner.max_items",
                         "Super Agent: items per plan",
@@ -978,7 +979,7 @@ pub(crate) fn validate_item(item: ListItem, s: &str) -> Result<(), String> {
         ListItem::Command => {
             let ok = !s.trim().is_empty() && s.len() <= 4096;
             ok.then_some(())
-                .ok_or_else(|| "a command of up to 4096 bytes".into())
+                .ok_or_else(|| "a line of up to 4096 bytes".into())
         }
         ListItem::EnvName => {
             let mut c = s.chars();

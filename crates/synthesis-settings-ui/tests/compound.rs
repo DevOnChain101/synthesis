@@ -522,6 +522,8 @@ fn the_remaining_keys_are_written_as_their_loaders_read_them() {
         s.edit_list("synt.peers.share_commands", &add, true)
             .is_err()
     );
+    let hidden = ListEdit::Add("sess:a\u{200b}b".into());
+    assert!(s.edit_list("synt.peers.allow", &hidden, true).is_err());
     let add = ListEdit::Add("git status".into());
     let k = "synt.peers.share_commands";
     assert!(s.edit_list(k, &add, false).is_err());

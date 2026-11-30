@@ -81,6 +81,17 @@ commands and file tools cannot read or write); no protocol method or tool does. 
 deny or ask rule, auto mode) shows the exact entry and waits for a second click. Entries of other layers are never copied into the
 user file. Managed rules cannot be removed, and a managed deny wins over any allow.
 
+**Hooks, commands, browser logins and environment from Settings.** Only a click in the desktop Settings writes them, into the
+USER `settings.json`; no engine method or tool does, and project files are only shown. Whatever runs or widens shows the exact
+text, one item a line, and the confirm works only once its end was on screen. A hook, a notify argument, an `env` PATH entry or
+loader value, `synt.worktree.gitPath` and `synt.browser.path` may not name a file of the workspace; the browser path is checked
+again at session start. Limits: the check is made against the workspace open in Settings, while the settings apply to every
+project; a hook command is checked as text (variables, substitutions, `npm`, `make`, `python -m` can still run project code in
+the session folder). A browser login in `settings.json` is a reference; a pasted value goes to the key store as
+`browser/<name>`, bound to its origins and field kind, is masked in sessions like every saved value, is typed only through
+`browser_fill_secret` on a bound origin and is never returned to the model or shown again. Removing a login deletes the value and
+its pre-approvals.
+
 **MCP servers from Settings.** Only a click in the desktop Settings writes a server into the USER `synt.json` or approves a project
 server, after showing the exact program and arguments or address; no protocol method added and no tool reaches these writers. A pasted
 env value or header is a saved key `mcp/<server>/env|header/<name>`, bound to the server name and a digest of transport, command,

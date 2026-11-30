@@ -5,6 +5,7 @@
 //! over coloured stripes (the desktop behind a real window) so the translucency can be seen.
 //! `--mcp typed|confirm` fills the MCP editor (a FAKE pasted value) and asks to save it.
 //! `--rule TEXT` asks to add TEXT as an allow rule (its confirmation is shown).
+//! `--ask hook|login|env` fills that editor (a FAKE value) and asks to save it.
 //! `--key masked|revealed|typed|consent` shows the provider editor with a FAKE saved key (a file of the
 //! throwaway home; the computer's credential store is never touched).
 
@@ -38,6 +39,8 @@ pub struct Args {
     rule: Option<String>,
     /// The state of the MCP editor to show.
     mcp: Option<String>,
+    /// The editor whose question is open.
+    ask: Option<String>,
 }
 
 /// `None` unless `--view settings` is given with `--shot`.
@@ -67,6 +70,7 @@ pub fn parse(args: &[String]) -> Option<Args> {
         key: val("--key").cloned(),
         rule: val("--rule").cloned(),
         mcp: val("--mcp").cloned(),
+        ask: val("--ask").cloned(),
     })
 }
 
@@ -92,6 +96,22 @@ pub fn render(a: Args) -> Result<(), Err> {
         home.join("settings.json"),
         r#"{"synt":{"pricing":{"omniroute/m":{"input_per_mtok":1.5,"output_per_mtok":6}}},"permissions":{"allow":["Bash(cargo test:*)"],"deny":["Read(./secrets/**)"]},"autoMode":{"hard_deny":["$defaults","Never push to main"]}}"#,
     )?;
+    // the editors of hooks, checks, notifications, browser logins and the env have something to show
+    let path = home.join("settings.json");
+    let mut doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+    doc["hooks"] = serde_json::json!({
+        "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "bash-guard --strict", "timeout": 10}]}],
+        "Stop": [{"hooks": [{"type": "command", "command": "say done"}]}]});
+    doc["env"] = serde_json::json!({"CARGO_TERM_COLOR": "always"});
+    doc["synt"]["verification"] = serde_json::json!({"checks": [{"id": "test", "command": "cargo test"}, "cargo fmt --check"]});
+    doc["synt"]["notify"] =
+        serde_json::json!({"command": ["/usr/bin/logger", "-t", "synt"], "timeout_secs": 10});
+    doc["synt"]["browser"] = serde_json::json!({
+        "secrets": {"acme": {"source": "{secret:browser/acme}", "origins": ["https://app.acme.com"], "field_kind": "password"},
+                    "ci": {"source": "{env:SYNT_CI_PASSWORD}", "origins": ["http://localhost:3000"]}},
+        "profiles": {"acme": {"allow_domains": ["acme-cdn.com"]}},
+        "approved": {"profiles": ["acme"]}});
+    std::fs::write(&path, serde_json::to_string_pretty(&doc)?)?;
     std::fs::write(
         tmp.join("managed.json"),
         r#"{"permissions":{"deny":["Bash(curl:*)"]}}"#,
@@ -169,6 +189,13 @@ pub fn render(a: Args) -> Result<(), Err> {
             settings.update(cx, |v, cx| {
                 v.apply("permissions.allow", Change::Add(rule), window, cx)
             });
+        })?;
+        cx.run_until_parked();
+    }
+    if let Some(editor) = a.ask.clone() {
+        win.update(&mut cx, |behind, window, cx| {
+            let settings = behind.shell.read(cx).settings().clone();
+            settings.update(cx, |v, cx| v.seed_editor(&editor, window, cx));
         })?;
         cx.run_until_parked();
     }
@@ -320,6 +347,45 @@ impl SettingsView {
         });
         if state == "confirm" {
             self.mcp_ask_save(window, cx);
+        }
+    }
+
+    /// Fills an editor and opens its question; nothing is saved.
+    fn seed_editor(
+        &mut self,
+        which: &str,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let e = &self.editors;
+        let (hook, env_name, env_value) =
+            (e.command.clone(), e.env_name.clone(), e.env_value.clone());
+        let b = &e.browser;
+        let (name, origins, value) = (b.name.clone(), b.origins.clone(), b.value.clone());
+        match which {
+            "hook" => {
+                let long = format!(
+                    "/usr/local/bin/audit-hook --log /var/log/synt/audit.log {}",
+                    "--redact token ".repeat(30)
+                );
+                hook.update(cx, |s, cx| s.set_value(long, window, cx));
+                self.hook_save(window, cx);
+            }
+            "login" => {
+                name.update(cx, |s, cx| s.set_value("shop", window, cx));
+                origins.update(cx, |s, cx| {
+                    s.set_value("https://shop.example.com", window, cx)
+                });
+                value.update(cx, |s, cx| {
+                    s.set_value("fake-shot-login-value-not-real", window, cx)
+                });
+                self.login_save(window, cx);
+            }
+            _ => {
+                env_name.update(cx, |s, cx| s.set_value("RUST_LOG", window, cx));
+                env_value.update(cx, |s, cx| s.set_value("info", window, cx));
+                self.env_save(window, cx);
+            }
         }
     }
 
