@@ -1188,7 +1188,8 @@ impl Render for SuperAgentView {
         });
         let modals = self.outcomes.update(cx, |o, cx| o.modals(cx));
         let picker = self.picker_overlay(cx);
-        let side = self.sidebar(window, cx);
+        let modal = ask_modal.is_some() || !modals.is_empty() || picker.is_some();
+        let side = self.sidebar(modal, window, cx);
         let overlay = f32::from(window.viewport_size().width) < sidebar::OVERLAY_BELOW;
         let (side_row, side_over) = if overlay { (None, side) } else { (side, None) };
         div()

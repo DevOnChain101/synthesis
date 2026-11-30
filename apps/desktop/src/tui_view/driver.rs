@@ -34,6 +34,9 @@ use crate::live::{Action, Focus, Live, NoticeKind, Preview, SWITCH_ARM_MS, Submi
 use crate::session::asks::Pressed;
 use crate::session::controller::{EngineRx, Hold, deliver, forget, forget_note, join_closing};
 
+/// Where the keys were: the focused element and the composer's text.
+pub(super) type Keys = (Option<gpui::FocusHandle>, String);
+
 /// The folder `/new` opens a session in (decision D7, AC-03). It is the folder of the SELECTED
 /// workspace, `(key, root, available)` per row. The running session's folder is used only when it
 /// is the selected one (`live` = its workspace key and root): when the selection is empty or names
@@ -472,6 +475,36 @@ impl TuiView {
         self.ts.bv.test_page(title, h);
     }
 
+    /// Puts the session back into "starting" and hands out its engine (tests of what starts later).
+    #[cfg(test)]
+    pub(crate) fn test_hold_engine(&mut self) -> Option<Arc<Engine>> {
+        let lu = self.live.as_mut()?;
+        lu.live.starting = true;
+        lu.live.engine.take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_release_engine(&mut self, e: Arc<Engine>, cx: &mut Context<Self>) {
+        if let Some(lu) = &mut self.live {
+            (lu.live.engine, lu.live.starting) = (Some(e), false);
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_drop_questions(&mut self, cx: &mut Context<Self>) {
+        if let Some(lu) = &mut self.live {
+            lu.live.dialogs.clear();
+        }
+        cx.notify();
+    }
+
+    /// The pane's fake browser is dropped (tests).
+    #[cfg(test)]
+    pub(crate) fn test_browser_gone(&mut self) {
+        self.ts.bv = Default::default();
+    }
+
     /// The engine is up, so a browser can be asked for (tests).
     #[cfg(test)]
     pub(crate) fn test_browser_access(&self) -> bool {
@@ -624,6 +657,56 @@ impl TuiView {
         }
     }
 
+    /// Where the keys are: the focus and the composer's text.
+    pub(super) fn keys_now(&self, window: &Window, cx: &gpui::App) -> Keys {
+        let text = self
+            .live
+            .as_ref()
+            .map(|l| l.prompt.read(cx).value().to_string());
+        (window.focused(cx), text.unwrap_or_default())
+    }
+
+    /// Nothing modal or pending holds the keys: no dialog, popover, completion list or owner's overlay.
+    pub(super) fn keys_free(&self) -> bool {
+        !self.owner_modal
+            && !self.asks.popover
+            && self
+                .live
+                .as_ref()
+                .is_none_or(|l| l.live.dialogs.is_empty() && l.comp.is_none())
+    }
+
+    /// The person opened the Terminal pane: a session with no shell gets one at the next draw it is ready for.
+    pub(crate) fn embed_open_terminal(&mut self, cx: &mut Context<Self>) {
+        if self
+            .term
+            .as_ref()
+            .is_none_or(|p| p.read(cx).tabs().is_empty())
+        {
+            self.term_ask = Some(None);
+        }
+        cx.notify();
+    }
+
+    /// Starts the shell the person asked for. It takes the keys only if they are still where they were at the
+    /// click: a late shell must never receive what is being typed into the chat.
+    fn embed_term_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ask) = self.term_ask.take() else {
+            return;
+        };
+        let now = self.keys_now(window, cx);
+        let at = ask.unwrap_or_else(|| now.clone());
+        let starting = self
+            .live
+            .as_ref()
+            .is_some_and(|l| l.live.engine.is_none() && l.live.starting);
+        if starting {
+            self.term_ask = Some(Some(at));
+            return;
+        }
+        self.term_start(at == now && self.keys_free(), cx);
+    }
+
     /// Which panes the owner shows beside this embedded view (none: no shells, no browser): a pane left stops
     /// holding the keys and casting.
     pub(crate) fn embed_sides(&mut self, sides: &[ChatTab], cx: &mut Context<Self>) {
@@ -633,17 +716,22 @@ impl TuiView {
         e.sides.retain(|t| *t != ChatTab::Chat);
         if sides.contains(&ChatTab::Terminal) {
             let p = self.ensure_term(cx);
-            // the last shell was closed (that closed the pane): opening it again starts a new one
-            let empty = p.read(cx).tried && p.read(cx).tabs().is_empty();
-            p.update(cx, |p, _| p.shown = true);
-            if empty && !had {
-                self.term_new(cx);
+            p.update(cx, |p, _| {
+                // a pane shown again with no shell offers one; only the last shell closed in it closes it
+                if !had && p.tabs().is_empty() {
+                    p.tried = false;
+                }
+                p.shown = true;
+            });
+        } else {
+            self.term_ask = None;
+            if let Some(p) = &self.term {
+                p.update(cx, |p, _| p.shown = false);
             }
-        } else if let Some(p) = &self.term {
-            p.update(cx, |p, _| p.shown = false);
         }
         if !sides.contains(&ChatTab::Browser) {
             self.ts.bv.opening = None;
+            self.bar_ask = None;
             self.ts.bv.sync(false);
         }
         cx.notify();
@@ -662,6 +750,7 @@ impl TuiView {
     /// The person opened the Browser pane: with no browser running, the next draw starts one.
     pub(crate) fn embed_open_browser(&mut self, cx: &mut Context<Self>) {
         self.ts.bv.opening = Some(false);
+        self.bar_ask = Some(None);
         cx.notify();
     }
 
@@ -687,6 +776,7 @@ impl TuiView {
     pub(crate) fn embed_pane(
         &mut self,
         kind: ChatTab,
+        modal: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -695,11 +785,15 @@ impl TuiView {
             return gpui::IntoElement::into_any_element(gpui::Empty);
         }
         self.embed_add_side(kind, cx);
+        self.owner_modal = modal;
+        if kind == ChatTab::Terminal {
+            self.embed_term_start(window, cx);
+        }
         if kind == ChatTab::Files && self.files_focus.is_none() {
             self.files_focus = Some(cx.focus_handle());
         }
-        // the headless view is never drawn, so its per-frame pane work (the tree scan, the first diff, the first
-        // shell, the browser's live view) runs here
+        // the headless view is never drawn, so its per-frame pane work (the tree scan, the first diff, the
+        // browser's live view) runs here
         if kind == ChatTab::Browser {
             self.browser_tick(window, cx);
         } else {

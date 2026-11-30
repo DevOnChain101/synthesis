@@ -293,13 +293,16 @@ impl SuperAgentView {
             )
         });
         self.sync_side(cx);
-        // one click to a browser that is ready to use; only the person's own opening starts one
+        // one click to a shell or a browser that is ready to use; only the person's own opening starts one
         if offered
-            && s == Segment::Browser
             && self.side.is_open(s)
             && let Some(id) = self.front_session(cx)
         {
-            self.host.update(cx, |h, cx| h.open_browser(&id, cx));
+            self.host.update(cx, |h, cx| match s {
+                Segment::Terminal => h.open_terminal(&id, cx),
+                Segment::Browser => h.open_browser(&id, cx),
+                _ => {}
+            });
         }
     }
 
@@ -411,13 +414,14 @@ impl SuperAgentView {
         seg: Segment,
         share: f32,
         overlay: bool,
+        modal: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let body = match (seg.tab(), self.front_session(cx)) {
             (Some(k), Some(id)) => self
                 .host
-                .update(cx, |h, cx| h.pane(&id, k, window, cx))
+                .update(cx, |h, cx| h.pane(&id, k, modal, window, cx))
                 .unwrap_or_else(|| div().into_any_element()),
             _ => div()
                 .id("sa-details-scroll")
@@ -496,9 +500,11 @@ impl SuperAgentView {
         pane.into_any_element()
     }
 
-    /// The column (grip, stacked panes) when it has a pane to show; `overlay`: it floats over the panel.
+    /// The column (grip, stacked panes) when it has a pane to show; `modal`: a modal of this view is open (a pane
+    /// then takes no focus).
     pub(super) fn sidebar(
         &mut self,
+        modal: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -533,7 +539,7 @@ impl SuperAgentView {
                 stack.push(self.splitter(shown[i - 1], cx));
             }
             let share = self.side.weight[*seg as usize] / total;
-            stack.push(self.side_pane(*seg, share, overlay, window, cx));
+            stack.push(self.side_pane(*seg, share, overlay, modal, window, cx));
         }
         let column = div()
             .id("sa-side")

@@ -820,6 +820,201 @@ mod side {
         finish(&f, &sa, v);
     }
 
+    fn composer_focused(t: &Entity<crate::tui_view::TuiView>, v: &mut VisualTestContext) -> bool {
+        use gpui::Focusable as _;
+        let p = t.read_with(v, |t, _| t.embed_prompt()).unwrap();
+        p.update_in(v, |p, w, cx| p.focus_handle(cx).is_focused(w))
+    }
+
+    fn focus_composer(t: &Entity<crate::tui_view::TuiView>, v: &mut VisualTestContext) {
+        let p = t.read_with(v, |t, _| t.embed_prompt()).unwrap();
+        p.update_in(v, |p, w, cx| p.focus(w, cx));
+        v.run_until_parked();
+    }
+
+    fn shells(t: &Entity<crate::tui_view::TuiView>, v: &mut VisualTestContext) -> usize {
+        t.read_with(v, |t, cx| {
+            t.term.as_ref().map_or(0, |p| p.read(cx).tabs().len())
+        })
+    }
+
+    /// Redraws a few times: what a draw starts, and the focus it moves, have then happened.
+    fn draw(sa: &Entity<SuperAgentView>, v: &mut VisualTestContext) {
+        for _ in 0..5 {
+            sa.update(v, |_, cx| cx.notify());
+            v.run_until_parked();
+        }
+    }
+
+    /// Security: the window-wide Terminal pane must not start a shell in a session the person merely visits, and
+    /// what they type into the chat never reaches a shell.
+    #[gpui::test]
+    fn a_visited_session_starts_no_shell_and_the_composer_keeps_the_keys(cx: &mut TestAppContext) {
+        let (f, sa, v) = two_without_shells(cx);
+        let views = sa.read_with(v, |s, cx| s.host.read(cx).views());
+        let engine = views[1].update(v, |t, _| t.test_hold_engine()).unwrap();
+        sa.update(v, |s, cx| s.focus_tab(1, cx));
+        views[0].update(v, |t, cx| t.test_term_feed(b"$ ", cx));
+        toggle(&sa, v, Segment::Terminal);
+        // the other session, still starting, with the pane open
+        sa.update(v, |s, cx| s.focus_tab(2, cx));
+        draw(&sa, v);
+        focus_composer(&views[1], v);
+        views[1].update(v, |t, cx| t.test_release_engine(engine, cx));
+        draw(&sa, v);
+        assert!(composer_focused(&views[1], v), "the focus was taken");
+        v.simulate_input("rm -rf x");
+        let p = views[1].read_with(v, |t, _| t.embed_prompt()).unwrap();
+        assert_eq!(p.read_with(v, |p, _| p.value().to_string()), "rm -rf x");
+        assert_eq!(shells(&views[1], v), 0, "a visit starts no shell");
+        drop(views);
+        finish(&f, &sa, v);
+    }
+
+    /// The keys as a click on a title-bar button leaves them: on the view, not on the composer.
+    fn focus_view(sa: &Entity<SuperAgentView>, v: &mut VisualTestContext) {
+        sa.update_in(v, |s, w, cx| w.focus(&s.focus.clone(), cx));
+        v.run_until_parked();
+    }
+
+    fn shell_focused(t: &Entity<crate::tui_view::TuiView>, v: &mut VisualTestContext) -> bool {
+        let p = t.read_with(v, |t, _| t.term.clone()).unwrap();
+        p.update_in(v, |p, w, _| p.is_focused(w))
+    }
+
+    /// A click starts the shell and gives it the keys; on a session still starting it gets them only if they are
+    /// still where the click left them, and never over a pending question.
+    #[gpui::test]
+    fn a_late_shell_takes_the_keys_only_if_they_have_not_moved(cx: &mut TestAppContext) {
+        let (f, sa, v) = two_without_shells(cx);
+        let front = sa.read_with(v, |s, cx| s.host.read(cx).views()[1].clone());
+        // 0: the person moved to the composer, 1: a question came up, 2: the shortcut was pressed in the composer
+        // and they typed on, 3: nothing happened
+        for case in 0..4 {
+            let engine = front.update(v, |t, _| t.test_hold_engine()).unwrap();
+            if case == 2 {
+                focus_composer(&front, v);
+            } else {
+                focus_view(&sa, v);
+            }
+            toggle(&sa, v, Segment::Terminal);
+            draw(&sa, v);
+            assert!(v.debug_bounds("term-pending").is_some());
+            assert_eq!(shells(&front, v), 0);
+            match case {
+                0 => focus_composer(&front, v),
+                1 => front.update(v, |t, cx| t.push_test_question(cx)),
+                2 => v.simulate_input("ls"),
+                _ => {}
+            }
+            front.update(v, |t, cx| t.test_release_engine(engine, cx));
+            draw(&sa, v);
+            assert_eq!(shells(&front, v), 1, "case {case}");
+            assert_eq!(shell_focused(&front, v), case == 3, "case {case}");
+            front.update(v, |t, cx| {
+                t.test_drop_questions(cx);
+                t.test_term_close_all(cx)
+            });
+            draw(&sa, v);
+            assert!(shown(&sa, v).is_empty());
+        }
+        drop(front);
+        finish(&f, &sa, v);
+    }
+
+    /// A session visited with the Terminal pane open offers "Start shell": one click starts it with the keys.
+    #[gpui::test]
+    fn a_visited_session_offers_start_shell_and_one_click_starts_it(cx: &mut TestAppContext) {
+        let (f, sa, v) = two_without_shells(cx);
+        let views = sa.read_with(v, |s, cx| s.host.read(cx).views());
+        sa.update(v, |s, cx| s.focus_tab(1, cx));
+        toggle(&sa, v, Segment::Terminal);
+        draw(&sa, v);
+        assert_eq!(shells(&views[0], v), 1);
+        assert!(shell_focused(&views[0], v), "the click's own shell");
+        sa.update(v, |s, cx| s.focus_tab(2, cx));
+        draw(&sa, v);
+        assert_eq!(shells(&views[1], v), 0);
+        let b = v.debug_bounds("term-start").unwrap();
+        v.simulate_click(b.center(), Modifiers::default());
+        draw(&sa, v);
+        assert_eq!(shells(&views[1], v), 1);
+        assert!(shell_focused(&views[1], v));
+        drop(views);
+        finish(&f, &sa, v);
+    }
+
+    /// The new tab's address bar takes the keys only where the click left them, with nothing pending.
+    #[gpui::test]
+    fn a_late_browser_never_takes_the_keys_back(cx: &mut TestAppContext) {
+        let (f, sa, v) = two_without_shells(cx);
+        let front = sa.read_with(v, |s, cx| s.host.read(cx).views()[1].clone());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        // 0: the person moved to the composer, 1: a question came up
+        for case in 0..2 {
+            focus_view(&sa, v);
+            toggle(&sa, v, Segment::Browser);
+            draw(&sa, v);
+            match case {
+                0 => focus_composer(&front, v),
+                _ => front.update(v, |t, cx| t.push_test_question(cx)),
+            }
+            front.update(v, |t, cx| {
+                t.test_browser_launched();
+                t.test_browser_page("blank", rt.handle());
+                cx.notify();
+            });
+            wait(v, |v| {
+                front.update(v, |t, _| t.active = true);
+                sa.update(v, |_, cx| cx.notify());
+                front
+                    .update_in(v, |t, w, cx| t.test_browser_bar(w, cx))
+                    .is_some()
+            });
+            draw(&sa, v);
+            let bar = front.update_in(v, |t, w, cx| t.test_browser_bar(w, cx));
+            assert!(!bar.unwrap().0, "case {case}: the bar took the keys");
+            front.update(v, |t, cx| {
+                t.test_drop_questions(cx);
+                t.test_browser_gone()
+            });
+            toggle(&sa, v, Segment::Browser);
+        }
+        drop(front);
+        finish(&f, &sa, v);
+    }
+
+    /// [`two`] with no shell yet in either session; both engines are up.
+    fn two_without_shells(
+        cx: &mut TestAppContext,
+    ) -> (
+        super::super::session::host::tests::Fx,
+        Entity<SuperAgentView>,
+        &mut VisualTestContext,
+    ) {
+        cx.executor().allow_parking();
+        let (f, cfg) = super::super::session::host::tests::fx(2);
+        let (sa, v) = open_live(cx, cfg);
+        for i in 0..2 {
+            let req = SessionStart {
+                first_message: "hi".into(),
+                folder: Some(f.base.join(format!("f{i}")).to_string_lossy().into_owned()),
+                model: None,
+                title: None,
+            };
+            start(&sa, v, &req).unwrap();
+        }
+        let views = sa.read_with(v, |s, cx| s.host.read(cx).views());
+        for t in views {
+            wait(v, |v| t.read_with(v, |t, _| t.test_browser_access()));
+        }
+        (f, sa, v)
+    }
+
     /// Draws and waits (the engine and the browser run on their own threads) until `done`.
     fn wait(v: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
         for _ in 0..500 {
@@ -1027,6 +1222,11 @@ mod side {
         assert!(panes(&sa, v)[1].is_empty());
         // the next open of Terminal starts a shell again (a Failed or Starting tab at least), never an empty pane
         toggle(&sa, v, Segment::Terminal);
+        // (once its engine is up)
+        wait(v, |v| {
+            sa.update(v, |_, cx| cx.notify());
+            shells(&front, v) > 0
+        });
         let n = front.read_with(v, |t, cx| t.term.as_ref().unwrap().read(cx).tabs().len());
         assert_eq!(n, 1);
         assert_eq!(shown(&sa, v).len(), 2);

@@ -451,6 +451,13 @@ impl SessionHost {
         }
     }
 
+    /// The person opened the Terminal pane of session `id`: it starts a shell unless one is open.
+    pub fn open_terminal(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(v) = self.view(id) {
+            v.update(cx, |t, cx| t.embed_open_terminal(cx));
+        }
+    }
+
     /// The person opened the Browser pane of session `id`: it starts a browser unless one runs.
     pub fn open_browser(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(v) = self.view(id) {
@@ -474,11 +481,12 @@ impl SessionHost {
         &mut self,
         id: &str,
         kind: ChatTab,
+        modal: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let v = self.view(id)?.clone();
-        Some(v.update(cx, |t, cx| t.embed_pane(kind, window, cx)))
+        Some(v.update(cx, |t, cx| t.embed_pane(kind, modal, window, cx)))
     }
 }
 

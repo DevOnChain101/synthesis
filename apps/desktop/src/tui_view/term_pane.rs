@@ -277,7 +277,8 @@ impl TermPane {
         }
     }
 
-    /// Opens a shell from `plan` (the launch or why there is none). The spawn runs off the UI thread.
+    /// Opens a shell from `plan` (the launch or why there is none). The spawn runs off the UI thread. It does not
+    /// take the focus: a caller acting for the person asks with [`Self::focus`].
     pub fn open(&mut self, plan: Result<Launch, String>, cx: &mut Context<Self>) {
         self.tried = true;
         if self.shells.len() >= MAX_SHELLS {
@@ -304,7 +305,6 @@ impl TermPane {
             queued: None,
         });
         (self.cur, self.agent, self.notice) = (self.shells.len() - 1, false, None);
-        self.want_focus = true;
         cx.emit(Changed);
         cx.notify();
         let Ok(l) = plan else { return };
@@ -1412,14 +1412,29 @@ impl TuiView {
         });
     }
 
-    /// The first look at the tab opens one shell (once); a live session is needed for its folder.
+    /// The first look at the TUI view's tab opens one shell (once); a live session is needed for its folder. An
+    /// embedded view starts one only for a click or Run ([`Self::embed_open_terminal`]).
     pub(super) fn term_tick(&mut self, cx: &mut Context<Self>) {
         let pane = self.ensure_term(cx);
-        if pane.read(cx).tried || self.live.as_ref().is_none_or(|l| l.live.engine.is_none()) {
+        if self.embed.is_some()
+            || pane.read(cx).tried
+            || self.live.as_ref().is_none_or(|l| l.live.engine.is_none())
+        {
             return;
         }
+        self.term_start(true, cx);
+    }
+
+    /// Opens a shell, with the keys when `focus`.
+    pub(super) fn term_start(&mut self, focus: bool, cx: &mut Context<Self>) {
+        let pane = self.ensure_term(cx);
         let plan = self.term_launch();
-        pane.update(cx, |p, cx| p.open(plan, cx));
+        pane.update(cx, |p, cx| {
+            p.open(plan, cx);
+            if focus {
+                p.focus(cx);
+            }
+        });
     }
 
     /// App quit: the shells end now (bounded to about a second in all).
@@ -1429,10 +1444,9 @@ impl TuiView {
         }
     }
 
+    /// The person's own "+" or Run: a new shell that takes the keys.
     pub(super) fn term_new(&mut self, cx: &mut Context<Self>) {
-        let pane = self.ensure_term(cx);
-        let plan = self.term_launch();
-        pane.update(cx, |p, cx| p.open(plan, cx));
+        self.term_start(true, cx);
     }
 
     fn term_restart(&mut self, cx: &mut Context<Self>) {
@@ -1440,7 +1454,11 @@ impl TuiView {
             return;
         };
         let plan = self.term_launch();
-        pane.update(cx, |p, cx| p.restart(plan, cx));
+        // Enter in the pane or its Retry button: the person's own act
+        pane.update(cx, |p, cx| {
+            p.restart(plan, cx);
+            p.focus(cx);
+        });
     }
 
     /// The keys of the pane, before the rest of the view sees them. `Some(consumed)` ends the hook,

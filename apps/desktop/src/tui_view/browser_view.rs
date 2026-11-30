@@ -1143,6 +1143,11 @@ impl TuiView {
         let want =
             self.shown && self.active && self.pane_on(ChatTab::Browser) && !self.previewing();
         let embedded = self.embed.is_some();
+        let keys = self.keys_now(window, cx);
+        if let Some(ask) = &mut self.bar_ask {
+            ask.get_or_insert_with(|| keys.clone());
+        }
+        let free = self.keys_free();
         if let Some((tap, h)) = self
             .live
             .as_ref()
@@ -1197,8 +1202,10 @@ impl TuiView {
             .detach();
             bp.bar = Some(bar);
         }
+        // an embedded view's new tab comes late: its bar gets the keys only if they have not moved since the click
         if bp.take_focus_bar()
             && let Some(b) = &bp.bar
+            && (!embedded || (self.bar_ask.take().flatten() == Some(keys) && free))
         {
             if embedded {
                 // a new tab is ready to type into, not holding the old page's address
@@ -1299,7 +1306,7 @@ impl TuiView {
                 Some(true)
             }
             PageKey::NewTab => {
-                self.browser_new_tab(cx);
+                self.browser_new_tab(window, cx);
                 Some(true)
             }
             PageKey::CloseTab => {
@@ -1326,7 +1333,10 @@ impl TuiView {
     }
 
     /// A blank tab; the address bar takes the focus once the browser has really opened it (`take_focus_bar`).
-    fn browser_new_tab(&mut self, cx: &mut Context<Self>) {
+    fn browser_new_tab(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.embed.is_some() {
+            self.bar_ask = Some(Some(self.keys_now(window, cx)));
+        }
         self.ts.bv.act(Act::NewTab);
         cx.notify();
     }
@@ -1389,9 +1399,10 @@ impl TuiView {
                             .when(!busy, |d| {
                                 d.cursor_pointer()
                                     .hover(|d| d.bg(with_alpha(hsla(t::TEXT_STRONG), 0.08)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         if this.embed.is_some() {
                                             this.ts.bv.opening = Some(false);
+                                            this.bar_ask = Some(Some(this.keys_now(window, cx)));
                                         } else {
                                             let tap = tap.clone();
                                             this.ts.bv.launch_with(
@@ -1535,7 +1546,10 @@ impl TuiView {
                             .rounded(px(5.))
                             .cursor_pointer()
                             .hover(|d| d.bg(with_alpha(hsla(t::TEXT_STRONG), 0.08)))
-                            .on_click(cx.listener(|this, _, _, cx| this.browser_new_tab(cx)))
+                            .debug_selector(|| "bv-new-tab".to_string())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.browser_new_tab(window, cx)),
+                            )
                             .child(icon("plus", 14., dim())),
                     ),
             );

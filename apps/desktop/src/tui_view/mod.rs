@@ -174,6 +174,12 @@ pub struct TuiView {
     tree: explorer_tree::Tree,
     pane_scroll: gpui::ScrollHandle,
     log_scroll: gpui::ScrollHandle,
+    /// An embedded view: the person asked for a shell, or for a browser or a new page tab, that comes later.
+    /// The inner value is where the keys were then (`None` until the next draw records it).
+    term_ask: Option<Option<driver::Keys>>,
+    bar_ask: Option<Option<driver::Keys>>,
+    /// The owner of an embedded view has a modal or an overlay open (told at each draw of a pane).
+    owner_modal: bool,
     sub_scroll: gpui::ScrollHandle,
     /// Width of the centre column, from the last render (the tab strip wraps when it is narrower).
     centre_w: f32,
@@ -302,6 +308,9 @@ impl TuiView {
             tree: Default::default(),
             pane_scroll: gpui::ScrollHandle::new(),
             log_scroll: gpui::ScrollHandle::new(),
+            term_ask: None,
+            bar_ask: None,
+            owner_modal: false,
             sub_scroll: gpui::ScrollHandle::new(),
             centre_w: 600.,
             drawer: None,

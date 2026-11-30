@@ -28,6 +28,7 @@ use super::panels::{OnClick, dim, icon, strong, text};
 use super::{ChatTab, TuiView, WantPane};
 use crate::live::NoticeKind;
 use crate::theme::hsla;
+use crate::widgets::chrome::with_alpha;
 use crate::widgets::codeblock::icon_btn;
 use crate::widgets::panes::{self, note};
 
@@ -747,7 +748,10 @@ impl TuiView {
         live: &crate::live::Live,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let body = if p.read(cx).agent {
+        let none = self.embed.is_some() && p.read(cx).tabs().is_empty();
+        let body = if none && !p.read(cx).agent {
+            self.term_offer(cx)
+        } else if p.read(cx).agent {
             div()
                 .id(("pane", self.ts.tab as usize))
                 .flex_1()
@@ -776,6 +780,40 @@ impl TuiView {
             .flex_col()
             .child(self.term_strip(p, cx))
             .child(body)
+            .into_any_element()
+    }
+
+    /// An embedded view with no shell: one click starts it (none starts by itself).
+    fn term_offer(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if self.term_ask.is_some() {
+            return div()
+                .debug_selector(|| "term-pending".to_string())
+                .child(note("The shell starts when the session is ready."))
+                .into_any_element();
+        }
+        div()
+            .flex()
+            .child(
+                div()
+                    .id("term-start")
+                    .debug_selector(|| "term-start".to_string())
+                    .px(px(10.))
+                    .h(px(26.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(hsla(t::BORDER))
+                    .text_size(px(12.5))
+                    .text_color(strong())
+                    .cursor_pointer()
+                    .hover(|d| d.bg(with_alpha(hsla(t::TEXT_STRONG), 0.08)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.term_ask = Some(Some(this.keys_now(window, cx)));
+                        cx.notify();
+                    }))
+                    .child("Start shell"),
+            )
             .into_any_element()
     }
 
