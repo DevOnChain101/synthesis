@@ -1,48 +1,28 @@
-//! A model message drawn as prose and fenced sections (the chat of the TUI view, the Super Agent session chats
-//! and the conductor's chat). Each fenced block is its own box: a header with the kind (command, code, diff,
-//! text) and the language, icon buttons on the right (Copy; Run in terminal for a command, when the owner offers
-//! it; a tooltip names each, an armed Run also shows its approval text), then the lines (a diff coloured by
-//! line). The classification and the rules for running are pure (`synthesis_view::codeblock`); this file only draws, and the owner decides what a Run click does.
+//! The TUI view's drawing of a model message: prose and fenced sections. Each fenced block is its own box: a
+//! header with the kind (command, code, diff, text) and the language, icon buttons on the right (Copy; Run in
+//! terminal for a command, when the owner offers it; a tooltip names each, an armed Run also shows its approval
+//! text), then the lines (a diff coloured by line). What a block offers is decided in [`super::codeplan`].
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, AnyView, ClipboardItem, Div, ElementId, InteractiveElement as _, IntoElement as _,
+    AnyElement, AnyView, Div, ElementId, InteractiveElement as _, IntoElement as _,
     ParentElement as _, RenderOnce, SharedString, Stateful, StatefulInteractiveElement as _,
     Styled as _, div, prelude::*, px,
 };
 use synthesis_cli_ui_render::theme as t;
-use synthesis_view::codeblock::{self as cb, Block, Kind, Seg};
+use synthesis_view::codeblock::{Block, Kind, Seg};
 
-use super::chrome::{OnClick, dim, icon, strong, text, with_alpha};
+use super::chrome::{dim, icon, strong, text, with_alpha};
+use super::codeplan::{self, Plan, run_look};
+pub use super::codeplan::{RunUi, has_blocks};
 use super::seltext::SelText;
 use super::syntax;
 use crate::theme::hsla;
 use crate::tui_view::chat::{tone_bg, tone_fg};
 use crate::ui::Tip;
 
-use cb::MAX_LINES;
-
-/// The pointer entered (`true`) or left a button.
-pub type OnHover = Box<dyn Fn(&bool, &mut gpui::Window, &mut gpui::App)>;
-
-/// The Run button of a command section: its label (a second click asks for a different one), and the handler.
-pub struct RunUi {
-    pub label: SharedString,
-    /// The label asks for a deliberate second click.
-    pub warn: bool,
-    pub on_click: OnClick,
-    /// The pointer entered (`true`) or left the button: the gate wants it resting before a click counts.
-    pub on_hover: Option<OnHover>,
-}
-
-/// Whether `segs` holds a fenced block at all (a message without one keeps its plain markdown).
-pub fn has_blocks(segs: &[Seg]) -> bool {
-    segs.iter().any(|s| matches!(s, Seg::Block(_)))
-}
-
-/// The message: `prose(i, markdown)` draws a stretch of prose (the owner's markdown, with its own link and image
-/// rules), `run(i, block, command)` gives the Run button of a complete command block (or `None`).
+/// The message: see [`codeplan::parts`] for `prose` and `run`.
 pub fn message(
     id: &str,
     segs: &[Seg],
@@ -50,57 +30,16 @@ pub fn message(
     prose: &mut dyn FnMut(usize, String) -> AnyElement,
     run: &mut dyn FnMut(usize, &Block, &str) -> Option<RunUi>,
 ) -> Div {
-    let mut col = div().flex().flex_col().gap(px(6.)).min_w(px(0.));
-    for (i, s) in segs.iter().enumerate() {
-        col = col.child(match s {
-            Seg::Prose(p) => prose(i, p.clone()),
-            Seg::Block(b) => {
-                let cmd = (b.kind == Kind::Command && b.closed && !b.hidden)
-                    .then(|| cb::command_text(&b.lang, &b.body));
-                // a block longer than what is drawn, or with a tab, is Copy only
-                let refusal = cmd.as_deref().and_then(|c| cb::run_refusal(b, c));
-                let r = cmd
-                    .as_deref()
-                    .filter(|_| refusal.is_none())
-                    .and_then(|c| run(i, b, c));
-                section(
-                    SharedString::from(format!("{id}-b{i}")),
-                    b,
-                    cmd,
-                    r,
-                    refusal,
-                    tainted,
-                )
-                .into_any_element()
-            }
-        });
-    }
-    col
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .min_w(px(0.))
+        .children(codeplan::parts(id, segs, tainted, prose, run, &|p| {
+            section(p).into_any_element()
+        }))
 }
 
-/// What the Run button shows for the label the owner gave it (the gate's `Need::label` when armed).
-#[derive(Debug, PartialEq, Eq)]
-struct RunLook {
-    /// The approval text, shown as a chip beside the button and as its tooltip.
-    chip: Option<SharedString>,
-    armed: bool,
-    off: bool,
-}
-
-const RUN_LABEL: &str = "Run in terminal";
-
-fn run_look(label: &SharedString) -> RunLook {
-    let off = label.starts_with("Run unavailable");
-    let armed = !off && label.as_ref() != RUN_LABEL;
-    RunLook {
-        chip: armed.then(|| label.clone()),
-        armed,
-        off,
-    }
-}
-
-/// How long the Copy icon stays a check.
-const COPIED_MS: u64 = 1500;
 /// Hover time before a button's tooltip (gpui's default is 500 ms).
 const TIP_MS: u64 = 350;
 
@@ -132,7 +71,7 @@ pub(crate) fn icon_btn(
         .child(icon(name, 14., colour))
 }
 
-/// The Copy icon button: a check for [`COPIED_MS`] after a click.
+/// The Copy icon button: a check for a moment after a click.
 #[derive(IntoElement)]
 struct CopyBtn {
     id: SharedString,
@@ -141,15 +80,7 @@ struct CopyBtn {
 
 impl RenderOnce for CopyBtn {
     fn render(self, window: &mut gpui::Window, cx: &mut gpui::App) -> impl IntoElement {
-        let at = window.use_keyed_state(
-            ElementId::from(SharedString::from(format!("{}-at", self.id))),
-            cx,
-            |_, _| None::<Instant>,
-        );
-        let copied = at
-            .read(cx)
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(COPIED_MS));
-        let text = self.text;
+        let (copied, click) = codeplan::copy_state(&self.id, self.text, window, cx);
         icon_btn(
             self.id,
             if copied { "check" } else { "copy" },
@@ -157,22 +88,7 @@ impl RenderOnce for CopyBtn {
             if copied { hsla(t::SUCCESS) } else { dim() },
             None,
         )
-        .on_click(move |_, window, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-            at.update(cx, |a, cx| {
-                *a = Some(Instant::now());
-                cx.notify();
-            });
-            let at = at.clone();
-            window
-                .spawn(cx, async move |cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(COPIED_MS + 50))
-                        .await;
-                    at.update(cx, |_, cx| cx.notify());
-                })
-                .detach();
-        })
+        .on_click(click)
     }
 }
 
@@ -204,70 +120,39 @@ fn run_button(id: SharedString, r: RunUi) -> (Option<AnyElement>, Stateful<Div>)
     (chip, btn)
 }
 
-fn section(
-    id: SharedString,
-    b: &Block,
-    cmd: Option<String>,
-    run: Option<RunUi>,
-    refusal: Option<&str>,
-    tainted: bool,
-) -> Div {
-    let head = if b.lang.is_empty() {
-        b.kind.label()
-    } else {
-        &b.lang
-    }
-    .to_string();
-    let head = match (refusal, tainted && b.kind == Kind::Command) {
-        (Some(why), _) => format!("{head} \u{b7} Run off: {why}"),
-        (None, true) => format!("{head} \u{b7} based on web/untrusted content"),
-        _ => head,
-    };
+fn section(p: Plan) -> Div {
+    let Plan {
+        id,
+        kind,
+        lang,
+        head,
+        hidden,
+        run,
+        copy,
+        lines,
+        more,
+        as_written,
+        inline,
+    } = p;
     let mut buttons = div().flex().items_center().gap(px(6.));
-    if b.hidden {
+    if hidden {
         buttons = buttons.child(
             div()
                 .text_color(hsla(t::WARN))
                 .text_size(px(11.5))
-                .child("hidden characters: shown escaped, not copied or run"),
+                .child(codeplan::HIDDEN_NOTE),
         );
-    } else if b.closed {
-        if let Some(r) = run {
-            let (chip, btn) = run_button(format!("{id}-run").into(), r);
-            buttons = buttons.children(chip).child(btn);
-        }
+    }
+    if let Some(r) = run {
+        let (chip, btn) = run_button(format!("{id}-run").into(), r);
+        buttons = buttons.children(chip).child(btn);
+    }
+    if let Some(text) = copy {
         buttons = buttons.child(CopyBtn {
             id: format!("{id}-copy").into(),
-            text: cmd.clone().unwrap_or_else(|| b.body.clone()),
+            text,
         });
     }
-    // a command shows exactly what Copy and Run take (prompts stripped); the text as written follows, dimmed
-    let shown = if b.hidden {
-        cb::escape_invisible(&b.body)
-    } else {
-        cmd.clone().unwrap_or_else(|| b.body.clone())
-    };
-    let as_written = cmd
-        .as_ref()
-        .filter(|c| c.as_str() != b.body.trim_end())
-        .map(|_| b.body.clone());
-    let lines: Vec<&str> = shown.lines().collect();
-    let more = lines.len().saturating_sub(MAX_LINES);
-    let tones: Vec<_> = if b.kind == Kind::Diff && !b.hidden {
-        cb::diff_tones(&shown)
-    } else {
-        lines
-            .iter()
-            .map(|l| (synthesis_view::toolview::Tone::Text, *l))
-            .collect()
-    };
-    // a lone command is one row: the command left, the buttons right, no header (the reference design)
-    let inline = b.kind == Kind::Command
-        && !b.hidden
-        && refusal.is_none()
-        && !tainted
-        && as_written.is_none()
-        && lines.len() == 1;
     let mut body = div()
         .flex()
         .flex_col()
@@ -275,35 +160,31 @@ fn section(
         .min_w(px(0.))
         .py(px(if inline { 9. } else { 5. }))
         .text_size(px(12.5));
-    for (i, (tone, l)) in tones.into_iter().take(MAX_LINES).enumerate() {
+    for (i, (tone, l)) in lines.into_iter().enumerate() {
         let mut row = div()
             .px(px(10.))
             .min_w(px(0.))
             .whitespace_normal()
-            .text_color(if b.kind == Kind::Diff {
+            .text_color(if kind == Kind::Diff {
                 tone_fg(tone)
             } else {
                 text()
             });
-        if b.kind == Kind::Diff
+        if kind == Kind::Diff
             && let Some(bg) = tone_bg(tone)
         {
             row = row.bg(bg);
         }
-        let mut st = SelText::new(
-            SharedString::from(format!("{id}-l{i}")),
-            if l.is_empty() { " " } else { l }.to_string(),
-        );
-        if matches!(b.kind, Kind::Code | Kind::Command) && !b.hidden {
-            st = st.highlights(syntax::block_highlights(
-                b.kind == Kind::Command,
-                &b.lang,
-                l,
-            ));
+        let l = if l.is_empty() { " ".to_string() } else { l };
+        let colours = (matches!(kind, Kind::Code | Kind::Command) && !hidden)
+            .then(|| syntax::block_highlights(kind == Kind::Command, &lang, &l));
+        let mut st = SelText::new(SharedString::from(format!("{id}-l{i}")), l);
+        if let Some(c) = colours {
+            st = st.highlights(c);
         }
         body = body.child(row.child(st));
     }
-    if let Some(w) = as_written {
+    if !as_written.is_empty() {
         body = body.child(
             div()
                 .px(px(10.))
@@ -311,7 +192,7 @@ fn section(
                 .text_color(dim())
                 .child("as written:"),
         );
-        for (i, l) in w.lines().take(MAX_LINES).enumerate() {
+        for (i, l) in as_written.into_iter().enumerate() {
             body = body.child(
                 div()
                     .px(px(10.))
@@ -320,7 +201,7 @@ fn section(
                     .text_color(dim())
                     .child(SelText::new(
                         SharedString::from(format!("{id}-w{i}")),
-                        if l.is_empty() { " " } else { l }.to_string(),
+                        if l.is_empty() { " ".to_string() } else { l },
                     )),
             );
         }
@@ -375,8 +256,10 @@ mod tests {
     use std::rc::Rc;
 
     use gpui::{Context, IntoElement, Modifiers, Render, TestAppContext, Window};
+    use synthesis_view::codeblock as cb;
 
     use super::*;
+    use crate::widgets::codeplan::RunLook;
 
     struct Probe {
         text: &'static str,

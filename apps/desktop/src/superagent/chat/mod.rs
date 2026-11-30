@@ -39,8 +39,10 @@ use self::cards::Acts;
 use self::glue::{Live, NoPort, WindowPort};
 use self::model::{Gate, Shown};
 use super::chathost;
+use super::code;
 use super::composer::{self, Place};
 use super::kit::{self, ButtonKind, text};
+use super::md::md;
 use super::model_picker::{self, Event as PickerEvent, ModelChoice, ModelPicker};
 use super::tokens::{self as t, hsla};
 use crate::engine::{Choice, UiMsg};
@@ -827,21 +829,15 @@ impl ConductorChat {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let segs = synthesis_view::codeblock::split(text);
-        if !crate::widgets::codeblock::has_blocks(&segs) {
+        if !crate::widgets::codeplan::has_blocks(&segs) {
             return md(("sa-chat-md", idx), text).into_any_element();
         }
         let mut prose =
             |i: usize, p: String| md(("sa-chat-md", idx * 1024 + i), &p).into_any_element();
         let id = format!("sa-chat-{idx}");
         let Some(r) = &self.run else {
-            return crate::widgets::codeblock::message(
-                &id,
-                &segs,
-                true,
-                &mut prose,
-                &mut |_, _, _| None,
-            )
-            .into_any_element();
+            return code::message(&id, &segs, true, &mut prose, &mut |_, _, _| None)
+                .into_any_element();
         };
         // a click counts only while nothing moves in this chat either (its turn, a streaming reply)
         let quiet = !self.convo.running
@@ -854,15 +850,9 @@ impl ConductorChat {
                     }
                 )
             });
-        let blocks = crate::tui_view::run_block::embed_blocks_in(
-            quiet,
-            &r.view,
-            &id,
-            text,
-            (streaming, true),
-            &mut prose,
-            cx,
-        );
+        let mut run = TuiView::embed_runner(&r.view, (streaming, true, quiet), cx);
+        let blocks = code::message(&id, &segs, true, &mut prose, &mut run);
+        drop(run);
         div()
             .flex()
             .flex_col()
@@ -873,7 +863,7 @@ impl ConductorChat {
                     r.title, r.cwd
                 )),
             )
-            .children(blocks)
+            .child(blocks)
             .into_any_element()
     }
 
@@ -1094,27 +1084,6 @@ pub fn conversation(chat: &Entity<ConductorChat>) -> AnyElement {
 }
 
 // ------------------------------------------------------------------------------------------ small pieces
-
-/// Model text as markdown, inert: a link is shown but never opened (the model's text is untrusted, and a link
-/// could pose as a card button), and no image is loaded from a path or a URL. Hidden characters are made visible.
-pub(crate) fn md(id: impl Into<gpui::ElementId>, text: &str) -> crate::tui_view::chat::AssistantMd {
-    crate::tui_view::chat::AssistantMd::new(id, clean_md(text)).inert()
-}
-
-/// Bidi, zero-width and control characters (but not newline or tab) become visible `\u{..}` escapes.
-fn clean_md(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            '\n' | '\t' => c.to_string(),
-            c if c.is_control()
-                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}') =>
-            {
-                format!("\\u{{{:04x}}}", c as u32)
-            }
-            c => c.to_string(),
-        })
-        .collect()
-}
 
 fn clip(s: &str) -> String {
     if s.chars().count() <= ROW_MAX {

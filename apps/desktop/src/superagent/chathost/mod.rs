@@ -27,14 +27,15 @@ use synthesis_harness::sanitize_for_display;
 use synthesis_view::convo::{ApprovalState, Item};
 use synthesis_view::toolview::{self, Card, Glyph, Tone};
 
-use super::chat::md;
+use super::code;
 use super::composer::{self, Place};
 use super::kit::text;
+use super::md::md;
 use super::model_picker::{self, Event as PickerEvent, ModelPicker};
-use super::tokens::{self as t, hsla};
+use super::tokens::{self as t, hsla, tone_bg, tone_fg};
 use crate::live::Live;
 use crate::tui_view::TuiView;
-use crate::tui_view::chat::{tone_bg, tone_fg};
+use crate::widgets::codeplan::has_blocks;
 
 use model::{Block, Turn};
 
@@ -207,17 +208,12 @@ impl ChatHost {
         let mut prose = |i: usize, s: String| {
             md(SharedString::from(format!("{id}-{i}")), &s).into_any_element()
         };
-        let blocks = crate::tui_view::run_block::embed_blocks(
-            &self.tui,
-            &id,
-            body,
-            (streaming, tainted),
-            &mut prose,
-            cx,
-        );
-        let inner = match blocks {
-            Some(b) => div().child(b).into_any_element(),
-            None => md(SharedString::from(id.clone()), body).into_any_element(),
+        let segs = synthesis_view::codeblock::split(body);
+        let inner = if has_blocks(&segs) {
+            let mut run = TuiView::embed_runner(&self.tui, (streaming, tainted, true), cx);
+            code::message(&id, &segs, tainted, &mut prose, &mut run).into_any_element()
+        } else {
+            md(SharedString::from(id.clone()), body).into_any_element()
         };
         div()
             .debug_selector(|| "sa-chat-text".to_string())
@@ -456,7 +452,7 @@ impl ChatHost {
                 let tui = t2.clone();
                 Box::new(move |_, _, cx| tui.update(cx, |t, cx| t.embed_toggle(g, cx)))
             },
-            hsla(t::ACCENT),
+            &crate::superagent::dialog::skin(),
             ((win_h * 0.3).clamp(120., 320.), win_h),
             (
                 Box::new(move |_, _, cx| tui.update(cx, |t, cx| t.embed_engage(cx))),

@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use gpui::{FontWeight, Hsla, rgb};
+use synthesis_view::toolview::Tone;
 
 // Brand colours (0xRRGGBB).
 pub const BG: u32 = 0x0B0C0F;
@@ -37,6 +38,27 @@ pub const SCRIM_A: f32 = 0.72;
 /// Glass tints (macOS 27+ only): surface and elevated.
 pub const GLASS_TINT_A: f32 = 0.86;
 pub const GLASS_TINT_POP_A: f32 = 0.88;
+
+/// Text colour of a tool result's [`Tone`]. No green or red: the signs and words carry the state (as in the kit's
+/// status glyphs); what needs attention is soft beige.
+pub fn tone_fg(tone: Tone) -> Hsla {
+    hsla(match tone {
+        Tone::Text => TEXT_STRONG,
+        Tone::Dim | Tone::Hunk => TEXT,
+        Tone::Strong | Tone::Add => ACCENT_LIGHT,
+        Tone::Accent | Tone::Ok => ACCENT,
+        Tone::Err | Tone::Del | Tone::Warn => SOFT_BEIGE,
+    })
+}
+
+/// Background of a diff row.
+pub fn tone_bg(tone: Tone) -> Option<Hsla> {
+    match tone {
+        Tone::Add => Some(alpha(ACCENT, 0.10)),
+        Tone::Del => Some(alpha(SOFT_BEIGE, 0.07)),
+        _ => None,
+    }
+}
 
 /// `c` as a window background: at the window opacity (`synt.tui.opacity`), like the TUI view's fills.
 pub fn window_fill(c: u32) -> Hsla {

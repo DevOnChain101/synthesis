@@ -5,12 +5,15 @@
 
 pub mod chat;
 pub mod chathost;
+mod code;
 pub mod composer;
+mod dialog;
 pub mod frames;
 pub mod goal;
 pub mod home;
 pub mod kit;
 pub mod material;
+mod md;
 pub mod model_picker;
 pub mod outcomes;
 mod picker;

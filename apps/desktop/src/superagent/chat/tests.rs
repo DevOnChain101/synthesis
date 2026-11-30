@@ -458,22 +458,30 @@ fn the_buttons_are_tab_stops_and_a_held_enter_never_confirms(cx: &mut TestAppCon
 
 #[test]
 fn model_markdown_is_inert_and_hidden_characters_are_visible() {
-    let src = include_str!("mod.rs");
-    let body = &src[src.find("fn md(").unwrap()..];
-    let body = &body[..body.find("fn clean_md").unwrap()];
-    assert!(body.contains(".inert()"), "model text must be inert");
-    let shared = include_str!("../../tui_view/chat.rs");
+    let md = include_str!("../md.rs");
+    assert!(
+        md.contains("crate::widgets::mdsafe::inert("),
+        "model text must be inert"
+    );
+    assert_eq!(
+        md.matches("TextView::markdown(").count(),
+        1,
+        "the one markdown site"
+    );
+    assert!(md.contains("text: clean(text).into()"));
+    let shared = include_str!("../../widgets/mdsafe.rs");
     assert!(
         shared.contains(".on_link_click(|_, _, _, _| {})"),
         "links must be inert"
     );
     assert!(shared.contains(".image_source("), "no image may load");
     assert_eq!(
-        src.matches("TextView::markdown(").count(),
-        0,
-        "the one markdown site is AssistantMd"
+        include_str!("mod.rs")
+            .matches("TextView::markdown(")
+            .count(),
+        0
     );
-    let c = clean_md("a\u{202e}b\u{200b}c\u{7}d\n**e**");
+    let c = crate::superagent::md::clean("a\u{202e}b\u{200b}c\u{7}d\n**e**");
     assert_eq!(c, "a\\u{202e}b\\u{200b}c\\u{0007}d\n**e**");
 }
 
@@ -821,7 +829,9 @@ fn every_orchestrator_command_asks_twice_and_tool_results_and_oversize_blocks_ha
     // md_blocks marks every message tainted and only an assistant message goes through it
     let src = include_str!("mod.rs");
     let code = src;
-    assert!(code.contains("(streaming, true)") && code.contains("&segs,\n                true,"));
+    assert!(code.contains("(streaming, true, quiet)"));
+    assert_eq!(code.matches("code::message(").count(), 2);
+    assert_eq!(code.matches("code::message(&id, &segs, true,").count(), 2);
     assert_eq!(code.matches("self.md_blocks(").count(), 1);
     let at = code.find("self.md_blocks(").unwrap();
     assert!(
@@ -918,7 +928,7 @@ fn long_fields_are_cut_and_say_so() {
 fn the_run_gate_sees_this_chat_move_and_its_own_turn_must_be_still() {
     let src = include_str!("mod.rs");
     assert!(src.contains(".embed_note_shape(") && src.contains("self.asks.all().len()"));
-    assert!(src.contains("embed_blocks_in(") && src.contains("!self.convo.running"));
+    assert!(src.contains("embed_runner(") && src.contains("!self.convo.running"));
 }
 
 // ------------------------------------------------------------------------------------------ the model chip
