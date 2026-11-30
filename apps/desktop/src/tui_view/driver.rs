@@ -22,53 +22,17 @@ use synthesis_view::workspaces::{LoadOpts, WorkspaceList};
 mod swap;
 
 pub(crate) use self::swap::close_live;
+pub(crate) use crate::session::controller::locked_hint;
+pub use crate::session::controller::{
+    Launched, LiveCfg, SessionController, Target, startup_failure,
+};
 
 use self::swap::Owner;
 use super::{ChatTab, Embed, TuiView, panels, select, snapshot};
-use crate::engine::{self, Args, Engine, StartOpts, UiMsg};
+use crate::engine::{self, Engine, StartOpts, UiMsg};
 use crate::live::{Action, Focus, Live, NoticeKind, Preview, SWITCH_ARM_MS, Submitted, now_ms};
 use crate::session::asks::Pressed;
-
-/// What the live view needs from `main`: the environment snapshot and the flags.
-#[derive(Clone)]
-pub struct LiveCfg {
-    pub env: Env,
-    pub args: Args,
-    /// Canonical start folder.
-    pub project: PathBuf,
-    /// The project root `--trust-project` was granted for.
-    pub granted: PathBuf,
-    pub synthesis_home: PathBuf,
-    /// The user's home, for `~` in the panels.
-    pub home: Option<String>,
-    pub tz_min: i32,
-    /// `synt.tui` of the user settings (panels, thinking, verbose, expanded output).
-    pub tui: synthesis_settings::UiSettings,
-}
-
-/// A strictly increasing stamp (no ties): the order sessions were last given a task or answered in.
-pub(super) fn stamp() -> u64 {
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
-}
-
-/// Where a relaunch goes.
-pub enum Target {
-    /// A stored session, continued in place.
-    Resume(String),
-    /// The same session on this `provider/model`.
-    Model(String),
-    /// A fresh session in this folder.
-    New(PathBuf),
-    /// Hide the session we came from and open a fresh one in its folder.
-    Close,
-    /// `/close-workspace` in the open folder (the workspace key): close every session of it that no
-    /// other process holds, then open a fresh one in the folder.
-    CloseWorkspace(String),
-    /// The same session, its folder trusted for project config (the Trust dialog). `Some(choice)` in WSL mode:
-    /// the person's choice goes to the engine, which decides and stores it; `None`: the local engine's grant.
-    Trust(Option<synthesis_app::engine_methods::Mode>),
-}
+use crate::session::controller::{EngineRx, Hold, deliver, forget, forget_note, join_closing};
 
 /// The folder `/new` opens a session in (decision D7, AC-03). It is the folder of the SELECTED
 /// workspace, `(key, root, available)` per row. The running session's folder is used only when it
@@ -152,16 +116,6 @@ fn wsl_plan(target: &Option<Target>, project: &Path, sid: &str) -> WslPlan {
     }
 }
 
-/// What the worker thread hands back.
-pub struct Launched {
-    pub engine: Engine,
-    pub rx: futures::channel::mpsc::UnboundedReceiver<UiMsg>,
-    /// The stored conversation of a resumed session.
-    pub replay: Option<synthesis_view::state::ViewState>,
-    /// The model the session runs on when the person chose one (kept for later relaunches).
-    pub model: Option<String>,
-}
-
 /// Completion popup state: what the token under the cursor offers.
 pub struct Comp {
     pub items: Vec<(String, String)>,
@@ -177,8 +131,8 @@ pub struct HistNav {
 }
 
 pub struct LiveUi {
-    pub live: Live,
-    pub cfg: Arc<LiveCfg>,
+    /// The session itself (`session::controller`); what is left here is how this surface shows it.
+    pub ctl: SessionController,
     pub prompt: Entity<TextareaState>,
     /// The chat is a virtual list: only the rows near the viewport are built.
     pub list: ListState,
@@ -197,14 +151,6 @@ pub struct LiveUi {
     pub dlg_scroll: ScrollHandle,
     /// The one text box above a dialog's options (the Trust paragraphs, an approval's input).
     pub body_scroll: ScrollHandle,
-    /// The model chosen with `/model`, applied to every relaunch until a resume.
-    pub model_override: Option<String>,
-    /// The project root the person trusted for THIS session (Trust dialog): kept over the restarts that
-    /// continue the session (`/model`), dropped by any other launch. Never stored.
-    pub session_trust: Option<(PathBuf, Option<String>, bool)>,
-    /// Roots written to the trust store by the answer that restarts the session: removed again when the
-    /// trusted restart fails.
-    pub pending_remember: Vec<(PathBuf, Option<synthesis_session::trust::TrustRecord>)>,
     pub dirty: bool,
     pub comp: Option<Comp>,
     pub hist: Option<HistNav>,
@@ -219,13 +165,8 @@ pub struct LiveUi {
     bg: Vec<Task<()>>,
     /// The session was started (tick, keys, quit hook): `adopt_live` binds them again.
     started: bool,
-    /// When the person last gave this session a task, or the orchestrator did or answered (`stamp`): the mode
-    /// switch focuses the session with the highest. 0: never.
-    activity: std::cell::Cell<u64>,
     pump_task: Option<Task<()>>,
     engine_task: Option<Task<()>>,
-    /// `set_live` fed the conversation: no engine is launched.
-    fixture: bool,
     store_task: Option<Task<()>>,
     branch_task: Option<Task<()>>,
     peer_task: Option<Task<()>>,
@@ -236,22 +177,29 @@ pub struct LiveUi {
     want: Option<String>,
     /// Counts selections: a debounced read starts only if no later selection came.
     nav_seq: u64,
-    /// The last active sessions changed and are not written yet.
-    active_dirty: bool,
-    /// The `desktop-state.json` scope `live.active` belongs to (`None`: a remote engine that is not a WSL
-    /// distro, nothing is kept).
-    active_scope: Option<String>,
     /// A new workspace was opened: its session gets the keys (the composer) once it is live and no dialog
     /// (the trust decision) waits.
     pub(super) focus_new: bool,
     /// The composer takes the keys at the next frame (a mode switch with nothing to select).
     pub(super) focus_next: bool,
-    /// A line typed while the engine was not there yet (a previewed session starts, or a relaunch runs): it is
-    /// handled as soon as the engine is attached.
-    after_start: Option<String>,
     /// Blink state of the prompt's block caret.
     pub blink: super::chat::Blink,
     _subs: Vec<Subscription>,
+}
+
+// shortcut: `lu.live`, `lu.cfg` and the rest of the session read through the surface, goes when the surface holds an
+// `Entity<SessionController>` (spec 5.9, A2b)
+impl std::ops::Deref for LiveUi {
+    type Target = SessionController;
+    fn deref(&self) -> &SessionController {
+        &self.ctl
+    }
+}
+
+impl std::ops::DerefMut for LiveUi {
+    fn deref_mut(&mut self) -> &mut SessionController {
+        &mut self.ctl
+    }
 }
 
 /// A folder a new session may start in: not a network path, and canonical (symlinks and `..` resolved).
@@ -263,41 +211,6 @@ fn checked_folder(p: &Path) -> Result<PathBuf, String> {
     match synthesis_core::canonicalize(p) {
         Ok(c) if c.is_dir() => Ok(c),
         _ => Err(format!("no such folder: {}", p.display())),
-    }
-}
-
-/// Hands the built engine to the window; when the window is gone (the view was closed mid-start) nobody else
-/// owns it, so it is closed here (MCP servers, browser, session lock).
-fn deliver(
-    tx: futures::channel::oneshot::Sender<Result<Launched, String>>,
-    r: Result<Launched, String>,
-) {
-    if let Err(Ok(l)) = tx.send(r) {
-        engine::close_shared(Arc::new(l.engine));
-    }
-}
-
-/// Background closes of closed embedded frames' engines, joined on quit.
-static CLOSING: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> =
-    std::sync::Mutex::new(Vec::new());
-
-/// The receiving end of a build: whatever engine it holds when it is dropped (the view was released, the task
-/// replaced by a newer launch, or the update found no entity) is closed, never leaked.
-struct EngineRx {
-    rx: futures::channel::oneshot::Receiver<Result<Launched, String>>,
-    got: Option<Result<Launched, String>>,
-}
-
-impl Drop for EngineRx {
-    fn drop(&mut self) {
-        // closing first makes a late `send` fail, which `deliver` closes on the worker thread
-        self.rx.close();
-        let late = self.rx.try_recv().ok().flatten();
-        for r in [self.got.take(), late] {
-            if let Some(Ok(l)) = r {
-                engine::close_shared(Arc::new(l.engine));
-            }
-        }
     }
 }
 
@@ -395,16 +308,8 @@ impl TuiView {
                 .submit_on_enter(true)
         });
         let subs = vec![Self::prompt_sub(&prompt, window, cx)];
-        let mut live = Live::new();
-        live.active = select::LastActive(crate::last_session::load_active(
-            &cfg.synthesis_home,
-            crate::last_session::LOCAL,
-        ));
-        live.show_thinking = cfg.tui.show_thinking;
-        live.verbose = cfg.tui.verbose;
         LiveUi {
-            live,
-            cfg: Arc::new(cfg),
+            ctl: SessionController::new(cfg),
             prompt,
             list: {
                 let l = ListState::new(0, ListAlignment::Top, gpui::px(600.));
@@ -420,9 +325,6 @@ impl TuiView {
             flash: None,
             dlg_scroll: ScrollHandle::new(),
             body_scroll: ScrollHandle::new(),
-            model_override: None,
-            session_trust: None,
-            pending_remember: vec![],
             dirty: true,
             comp: None,
             hist: None,
@@ -433,7 +335,6 @@ impl TuiView {
             started: false,
             pump_task: None,
             engine_task: None,
-            fixture: false,
             store_task: None,
             branch_task: None,
             peer_task: None,
@@ -441,15 +342,11 @@ impl TuiView {
             loading: vec![],
             want: None,
             nav_seq: 0,
-            active_dirty: false,
-            active_scope: Some(crate::last_session::LOCAL.into()),
             focus_new: false,
             focus_next: false,
-            after_start: None,
             busy_hint: false,
             blink: Default::default(),
             _subs: subs,
-            activity: Default::default(),
         }
     }
 
@@ -514,10 +411,8 @@ impl TuiView {
     /// The embedded frame closes (or is dropped): its session ends and its shells hang up.
     pub(crate) fn close_embedded(&mut self, cx: &mut gpui::App) {
         // the close waits for the engine's last users (up to 5 s): not on the UI thread
-        if let Some(lu) = &mut self.live
-            && let Some(e) = lu.live.engine.take()
-        {
-            drop(close_off_thread(e));
+        if let Some(lu) = &mut self.live {
+            lu.close();
         }
         if let Some(p) = self.term.take() {
             p.update(cx, |p, _| p.shutdown());
@@ -643,19 +538,16 @@ impl TuiView {
         text: String,
         approval: synthesis_harness::PersonApproved,
     ) -> Result<(), String> {
-        let e = self.live.as_ref().and_then(|l| l.live.engine.clone());
-        let e = e.ok_or("the session has no engine yet")?;
-        if let Some(lu) = &self.live {
-            lu.activity.set(stamp());
+        match &self.live {
+            Some(lu) => lu.send_via_conductor(text, approval),
+            None => Err("the session has no engine yet".into()),
         }
-        e.send_via_conductor(text, Some(approval))
-            .map_err(str::to_string)
     }
 
     /// Stops the running task of this embedded session.
     pub(crate) fn embed_interrupt(&self) {
-        if let Some(e) = self.live.as_ref().and_then(|l| l.live.engine.clone()) {
-            e.cancel();
+        if let Some(lu) = &self.live {
+            lu.interrupt();
         }
     }
 
@@ -778,39 +670,17 @@ impl TuiView {
         cx: &mut Context<Self>,
     ) {
         let Some(lu) = &mut self.live else { return };
-        if let Some(why) = lu.live.engine_switch_blocker() {
-            lu.live.note(why, true);
+        let Some(start) = lu.prepare_start(&target) else {
             return;
-        }
-        if lu.fixture {
-            return;
-        }
-        // the old conversation stays on screen until the new engine replaces it: no blank frame; a preview
-        // of the session about to resume stays too, any other preview is not the new session
-        if !matches!(&target, Some(Target::Resume(id)) if lu.live.preview.as_ref().is_some_and(|p| p.sid == *id))
-        {
-            lu.live.preview = None;
+        };
+        if start.reset_list {
             lu.list_reset = true;
         }
         lu.want = None;
-        lu.live.starting = true;
-        // an unreadable setting shows no "starting distro": the build reports it
-        lu.live.starting_distro = crate::wsl::enabled(&lu.cfg.synthesis_home).unwrap_or(false);
-        lu.live.engine = None;
         lu.dirty = true;
-        // `session_trust` names its root and `launch_common` applies it only to that root, so a session-only
-        // trust with a manifest stays across sessions of the same folder. A remembered one lives in the store
-        // (which honours /trust revoke), and one without a manifest would skip the change check: neither carries
-        if !matches!(target, Some(Target::Trust(_)))
-            && lu
-                .session_trust
-                .as_ref()
-                .is_some_and(|(_, manifest, exec)| manifest.is_none() || !exec)
-        {
-            lu.session_trust = None;
-        }
-        let cfg = lu.cfg.clone();
-        let (trust, model) = (lu.session_trust.clone(), lu.model_override.clone());
+        let crate::session::controller::Start {
+            cfg, trust, model, ..
+        } = start;
         let (tx, rx) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
             deliver(tx, build(&cfg, project, prior, target, model, trust, notes));
@@ -839,102 +709,27 @@ impl TuiView {
     }
 
     fn engine_ready(&mut self, r: Result<Launched, String>, cx: &mut Context<Self>) {
+        let embedded = self.embed.is_some();
         let Some(lu) = &mut self.live else { return };
-        lu.live.starting = false;
         lu.dirty = true;
-        match r {
-            Err(e) => {
-                let hint = e
-                    .contains(LOCKED)
-                    .then(|| locked_hint(self.embed.is_some()));
-                lu.live.returned_prompt = lu.after_start.take().or(lu.live.returned_prompt.take());
-                lu.session_trust = None;
-                if !lu.pending_remember.is_empty() {
-                    let failed = forget(
-                        &lu.cfg.synthesis_home,
-                        &lu.cfg.home.as_deref().map(PathBuf::from),
-                        &mut lu.pending_remember,
-                    );
-                    if let Some(n) = forget_note(&failed) {
-                        lu.live.note(n, true);
-                    }
-                    lu.live
-                        .note("trust was not remembered: the trusted restart failed", true);
-                }
-                lu.live
-                    .note(hint.unwrap_or_else(|| startup_failure(&e)), true);
-                if e.starts_with("no model configured") {
-                    lu.live.open_setup(&e, now_ms());
-                }
-            }
-            Ok(l) => {
-                let _t = crate::trace::span(&lu.cfg.env, "engine_ready: attach (UI thread)");
-                // a restart that fell back to untrusted keeps no trust to carry
-                if !l.engine.trusted {
-                    lu.session_trust = None;
-                    if !lu.pending_remember.is_empty() {
-                        let failed = forget(
-                            &lu.cfg.synthesis_home,
-                            &lu.cfg.home.as_deref().map(PathBuf::from),
-                            &mut lu.pending_remember,
-                        );
-                        if let Some(n) = forget_note(&failed) {
-                            lu.live.note(n, true);
-                        }
-                        lu.live.note(
-                            "trust was not remembered: the session could not restart trusted",
-                            true,
-                        );
-                    }
-                }
-                lu.pending_remember.clear();
-                lu.model_override = l.model;
-                // the next launch starts here (best effort: a state file that cannot be written loses only that)
-                if !l.engine.is_remote() && !lu.fixture && self.embed.is_none() {
-                    let _ = crate::last_session::save(
-                        &lu.cfg.synthesis_home,
-                        crate::last_session::LOCAL,
-                        &crate::last_session::Last {
-                            sid: l.engine.sid.clone(),
-                            root: l.engine.cwd.clone(),
-                        },
-                    );
-                }
-                // each scope (local, one WSL distro) keeps its own last active sessions
-                let scope = crate::last_session::scope(
-                    l.engine.is_remote(),
-                    l.engine.remote_distro.as_deref(),
-                );
-                if scope != lu.active_scope {
-                    lu.live.active = select::LastActive(
-                        scope
-                            .as_deref()
-                            .map(|s| crate::last_session::load_active(&lu.cfg.synthesis_home, s))
-                            .unwrap_or_default(),
-                    );
-                    (lu.active_scope, lu.active_dirty) = (scope, false);
-                }
-                lu.live.attach(Arc::new(l.engine), l.replay);
-                lu.live.session_grant = lu
-                    .session_trust
-                    .as_ref()
-                    .filter(|t| t.2)
-                    .map(|t| t.0.to_string_lossy().into_owned());
-                lu.list_reset = true;
-                lu.stick();
-                let rx = l.rx;
-                let owner = lu.owner.clone();
-                let pump = cx.spawn(async move |_, cx| pump(owner, rx, cx).await);
-                lu.pump_task = Some(pump);
-                let (ws, sid) = (lu.live.live_ws_key(), lu.live.sid.clone());
-                self.remember_active(&ws, &sid);
-                self.save_active(cx);
-                self.refresh_store(cx);
-                cx.emit(SessionStarted);
-                // the line typed while the engine started goes out now
-                if let Some(t) = self.live.as_mut().and_then(|lu| lu.after_start.take()) {
-                    self.dispatch(t, cx);
-                }
+        let cfg = lu.cfg.clone();
+        let _t = r
+            .is_ok()
+            .then(|| crate::trace::span(&cfg.env, "engine_ready: attach (UI thread)"));
+        if let Some(rx) = lu.attach(r, embedded) {
+            lu.list_reset = true;
+            lu.stick();
+            let owner = lu.owner.clone();
+            let pump = cx.spawn(async move |_, cx| pump(owner, rx, cx).await);
+            lu.pump_task = Some(pump);
+            let (ws, sid) = (lu.live.live_ws_key(), lu.live.sid.clone());
+            lu.remember_active(&ws, &sid);
+            lu.save_active(embedded, cx);
+            self.refresh_store(cx);
+            cx.emit(SessionStarted);
+            // the line typed while the engine started goes out now
+            if let Some(t) = self.live.as_mut().and_then(|lu| lu.after_start.take()) {
+                self.dispatch(t, cx);
             }
         }
         cx.notify();
@@ -953,14 +748,8 @@ impl TuiView {
 
     pub(super) fn apply_batch(&mut self, batch: Vec<UiMsg>, cx: &mut Context<Self>) {
         let Some(lu) = &mut self.live else { return };
-        let now = now_ms();
-        let mut ended = false;
-        let mut stopped = false;
-        for m in batch {
-            stopped |= matches!(m, UiMsg::Stopped);
-            ended |= lu.live.on_msg(m, now);
-        }
-        if stopped && let Some(e) = lu.live.engine.take() {
+        let applied = lu.apply(batch);
+        if let Some(e) = applied.stopped {
             // `synt stop` cancelled the session: end it for real (hooks, store, runtime) off the UI
             // thread, and say what the close found (or that it did not end cleanly)
             let job = cx.background_spawn(async move { engine::close_shared(e) });
@@ -981,9 +770,7 @@ impl TuiView {
             });
         }
         lu.dirty = true;
-        if ended {
-            // a turn that ends is the session's answer: it counts as activity
-            lu.activity.set(stamp());
+        if applied.ended {
             self.after_task(cx);
         }
         crate::perf::notify();
@@ -993,16 +780,8 @@ impl TuiView {
     /// A task ended: reload the store panels (the usage, the session list) and start what was queued.
     fn after_task(&mut self, cx: &mut Context<Self>) {
         self.refresh_store(cx);
-        // the model reads a `!cmd`'s output before anything queued starts
         let Some(lu) = &mut self.live else { return };
-        if let Some(e) = lu.live.engine.clone()
-            && e.take_followup()
-        {
-            lu.live.busy = true;
-            if let Err(why) = e.send_followup() {
-                lu.live.busy = false;
-                lu.live.note(why, true);
-            }
+        if lu.follow_up() {
             return;
         }
         self.send_queued(cx);
@@ -1016,30 +795,11 @@ impl TuiView {
     }
 
     fn send_text(&mut self, text: String, cx: &mut Context<Self>) {
+        let embedded = self.embed.is_some();
         let Some(lu) = &mut self.live else { return };
         lu.stick();
-        let Some(e) = lu.live.engine.clone() else {
+        if !lu.send(text, embedded, cx) {
             return;
-        };
-        lu.activity.set(stamp());
-        let (ws, sid) = (lu.live.live_ws_key(), lu.live.sid.clone());
-        self.remember_active(&ws, &sid);
-        self.save_active(cx);
-        let Some(lu) = &mut self.live else { return };
-        let started = match text.strip_prefix('!') {
-            // `!cmd` / `!!cmd` (record only), as in the CLI
-            Some(rest) => {
-                let (record_only, cmd) = match rest.strip_prefix('!') {
-                    Some(c) => (true, c),
-                    None => (false, rest),
-                };
-                e.user_command(cmd.trim().to_string(), record_only)
-            }
-            None => e.send_images(text, lu.live.take_images()),
-        };
-        if let Err(why) = started {
-            lu.live.busy = false;
-            lu.live.note(why, true);
         }
         lu.dirty = true;
         cx.notify();
@@ -1180,20 +940,9 @@ impl TuiView {
 
     /// Ends the session on quit (blocking: the process is going away).
     fn shutdown_engine(&mut self) {
-        let pending: Vec<_> = CLOSING
-            .lock()
-            .map(|mut v| v.drain(..).collect())
-            .unwrap_or_default();
-        for h in pending {
-            let _ = h.join();
-        }
-        if let Some(lu) = &mut self.live
-            && let Some(e) = lu.live.engine.take()
-        {
-            // nothing of the window is left to show it in
-            if let Some(m) = engine::close_shared(e) {
-                eprintln!("synthesis-desktop: {m}");
-            }
+        join_closing();
+        if let Some(lu) = &mut self.live {
+            lu.shutdown();
         }
     }
 
@@ -1292,36 +1041,24 @@ impl TuiView {
     fn hold_for_engine(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(lu) = &mut self.live else { return };
         let line = !text.trim().is_empty();
-        if line && lu.after_start.is_some() {
-            lu.live.note(
-                "one line is already waiting for the session to start",
-                false,
-            );
-            lu.dirty = true;
-            return cx.notify();
-        }
-        if !lu.live.starting {
-            let id = lu
-                .live
-                .preview
-                .as_ref()
-                .map(|p| p.sid.clone())
-                .unwrap_or_default();
-            lu.after_start = line.then(|| text.clone());
-            if id.is_empty() {
-                // the draft of the selected workspace: a new session in its folder
-                self.run_action(Action::New, cx);
-            } else {
-                self.open_session(&id, cx);
+        match lu.hold(&text) {
+            Hold::Full => {
+                lu.dirty = true;
+                return cx.notify();
             }
-            let Some(lu) = &mut self.live else { return };
-            if !lu.live.starting {
-                // refused (a task runs, a /rewind is open): the engine stays, the box keeps the text
-                lu.after_start = None;
-                return;
+            Hold::Open(id) => {
+                if id.is_empty() {
+                    // the draft of the selected workspace: a new session in its folder
+                    self.run_action(Action::New, cx);
+                } else {
+                    self.open_session(&id, cx);
+                }
+                // refused: the engine stays, the box keeps the text
+                if self.live.as_mut().is_none_or(|lu| lu.start_refused()) {
+                    return;
+                }
             }
-        } else if line {
-            lu.after_start = Some(text);
+            Hold::Held => {}
         }
         if line {
             self.set_prompt("", window, cx);
@@ -1331,17 +1068,7 @@ impl TuiView {
     /// Send now: the harness takes the line at the next safe point (`UiMsg::SendFailed` if not).
     pub(super) fn inject(&mut self, to: String, text: String, cx: &mut Context<Self>) {
         let Some(lu) = &mut self.live else { return };
-        // refused before it was sent (engine closed): the line goes back to the queue, never lost
-        if let Some(Err(why)) = lu
-            .live
-            .engine
-            .clone()
-            .map(|e| e.send_now(to.clone(), text.clone()))
-        {
-            let why = why.to_string();
-            lu.live
-                .on_msg(UiMsg::SendFailed { to, text, why }, now_ms());
-        }
+        lu.ctl.inject(to, text);
         lu.stick();
         lu.dirty = true;
         cx.notify();
@@ -1350,14 +1077,9 @@ impl TuiView {
     /// The queued row's "Send now" and remove controls.
     pub(super) fn queue_row(&mut self, i: usize, send_now: bool, cx: &mut Context<Self>) {
         let Some(lu) = &mut self.live else { return };
-        if !send_now {
-            lu.live.queue.remove(i);
-            lu.dirty = true;
-            return cx.notify();
-        }
-        match lu.live.send_queued_now(i) {
-            Submitted::Inject { to, text } => self.inject(to, text, cx),
-            _ => {
+        match lu.ctl.queue_row(i, send_now) {
+            Some((to, text)) => self.inject(to, text, cx),
+            None => {
                 lu.dirty = true;
                 cx.notify();
             }
@@ -1919,36 +1641,19 @@ impl TuiView {
         cx.notify();
     }
 
-    /// `sid` is now the last active session of workspace `ws` (focused, started or sent to).
-    fn remember_active(&mut self, ws: &str, sid: &str) {
-        let Some(lu) = &mut self.live else { return };
-        if lu.live.active.set(ws, sid) {
-            lu.active_dirty = true;
-        }
-    }
-
-    /// Writes the last active sessions when they changed (best effort, off the UI thread, local store only).
+    /// Writes the last active sessions when they changed.
     fn save_active(&mut self, cx: &mut Context<Self>) {
-        let Some(lu) = &mut self.live else { return };
-        let Some(scope) = lu.active_scope.clone() else {
-            return;
-        };
-        if !lu.active_dirty || lu.fixture || self.embed.is_some() {
-            return;
+        let embedded = self.embed.is_some();
+        if let Some(lu) = &mut self.live {
+            lu.save_active(embedded, cx);
         }
-        lu.active_dirty = false;
-        let (home, map) = (lu.cfg.synthesis_home.clone(), lu.live.active.0.clone());
-        cx.background_spawn(async move {
-            let _ = crate::last_session::save_active(&home, &scope, &map);
-        })
-        .detach();
     }
 
     /// A workspace got the selection (keys or click): Running lists all its sessions, the one to show is picked
     /// by [`select::pick`] (nothing listed: a new draft), and the chat shows it at once. Starts no engine.
     fn follow_workspace(&mut self, cx: &mut Context<Self>) {
         let Some(lu) = &mut self.live else { return };
-        let l = &mut lu.live;
+        let l = &mut lu.ctl.live;
         if l.ws_new {
             return self.show_preview(String::new(), Some(Default::default()), cx);
         }
@@ -2038,8 +1743,10 @@ impl TuiView {
                 .map(|r| (r.id.clone(), r.last))
         };
         let (cur, ahead) = (stored(i), [stored(i.wrapping_sub(1)), stored(i + 1)]);
-        if let Some(id) = focused {
-            self.remember_active(&ws, &id);
+        if let Some(id) = focused
+            && let Some(lu) = &mut self.live
+        {
+            lu.remember_active(&ws, &id);
         }
         let Some(lu) = &mut self.live else { return };
         let mut reads: Vec<(String, i64)> = vec![];
@@ -2200,8 +1907,9 @@ impl TuiView {
         let Some(pos) = lu.rows.iter().position(|r| *r == Row::Item(anchor)) else {
             return;
         };
-        if let Some(Item::Tool { id, .. }) = lu.live.view.convo.items.get(anchor) {
-            lu.live.expanded.insert(id.clone());
+        let l = &mut lu.ctl.live;
+        if let Some(Item::Tool { id, .. }) = l.view.convo.items.get(anchor) {
+            l.expanded.insert(id.clone());
         }
         self.ts.tab = super::ChatTab::Chat;
         lu.follow = false;
@@ -2756,8 +2464,8 @@ impl TuiView {
                 }
             }
             Action::AskTrust => {
-                let home = lu.cfg.home.as_deref().map(Path::new);
-                if !lu.live.ask_trust(now_ms(), home) && !lu.live.trusted {
+                let home = lu.ctl.cfg.home.as_deref().map(Path::new);
+                if !lu.ctl.live.ask_trust(now_ms(), home) && !lu.live.trusted {
                     lu.live.note(
                         "/trust ask: no dialog (the session is starting or the question is open)",
                         true,
@@ -3394,41 +3102,6 @@ pub fn read_image_file(p: &Path) -> Result<(bool, Vec<u8>), String> {
     Ok((png, v))
 }
 
-/// Undoes the rows an answer wrote (the restart it asked for failed): a row that did not exist before is
-/// removed, one that did is put back as it was. What could not be undone is returned, for a note.
-fn forget(
-    home: &Path,
-    user_home: &Option<PathBuf>,
-    rows: &mut Vec<(PathBuf, Option<synthesis_session::trust::TrustRecord>)>,
-) -> Vec<String> {
-    use synthesis_session::trust as tr;
-    let policy = tr::Policy {
-        home: user_home.clone(),
-        synt_home: home.to_path_buf(),
-    };
-    let mut failed = vec![];
-    for (root, prev) in rows.drain(..) {
-        let r = match prev {
-            Some(r) => tr::restore(home, &r, &policy).map(|()| false),
-            None => tr::revoke(home, &root.to_string_lossy()),
-        };
-        if let Err(e) = r {
-            failed.push(format!("{}: {e}", engine::display_path(&root)));
-        }
-    }
-    failed
-}
-
-/// The note for what [`forget`] could not undo.
-fn forget_note(failed: &[String]) -> Option<String> {
-    (!failed.is_empty()).then(|| {
-        format!(
-            "trust store: could not undo the remembered trust of {}; check /trust",
-            failed.join("; ")
-        )
-    })
-}
-
 /// The notice of a trusted restart that failed and went on untrusted.
 pub fn trust_fallback_note(why: &str) -> String {
     format!(
@@ -3914,61 +3587,6 @@ async fn pump(
     }
 }
 
-/// Why the engine did not start, for the chat. A missing model gets the setup card of `synt`.
-/// The store's refusal of a second writer (`synthesis_session::Error::Locked`).
-const LOCKED: &str = "open for writing in another process";
-
-/// The refusal made actionable: which mode holds the session and how to move it.
-pub(crate) fn locked_hint(embedded: bool) -> String {
-    if embedded {
-        "this session is open in the TUI (or another synt process): let its turn finish or stop it there, \
-         then switch back to Super Agent (an idle session is handed over on the switch) and send again"
-    } else {
-        "this session is running in a Super Agent tab (or another synt process): let its turn finish or \
-         stop it there, then switch to the TUI (an idle session is handed over on the switch)"
-    }
-    .into()
-}
-
-/// Closes `e` on its own thread (the close waits for the engine's last users, up to 5 s: never on the UI
-/// thread). Quitting waits for it (`shutdown_engine`), so the engine's orderly stop is never skipped; the
-/// receiver fires once the session lock is free.
-fn close_off_thread(e: Arc<Engine>) -> futures::channel::oneshot::Receiver<()> {
-    let (tx, rx) = futures::channel::oneshot::channel();
-    let h = std::thread::spawn(move || {
-        if let Some(m) = engine::close_shared(e) {
-            eprintln!("synthesis-desktop: {m}");
-        }
-        let _ = tx.send(());
-    });
-    if let Ok(mut v) = CLOSING.lock() {
-        v.retain(|h| !h.is_finished());
-        v.push(h);
-    }
-    rx
-}
-
-pub fn startup_failure(e: &str) -> String {
-    if e.starts_with("no model configured") {
-        [
-            "Synthesis needs a model and an API key before it can run a task.".to_string(),
-            format!("why: {e}"),
-            String::new(),
-            "1. Keep the key in an environment variable you manage (never in a repository):".into(),
-            "    export MY_PROVIDER_KEY=...".into(),
-            "2. Point your user config at it, in $SYNT_HOME/synt.json (~/.synt by default):".into(),
-            r#"    {"$schema": "config.json/v1", "model": "anthropic/<model>","#.into(),
-            r#"     "providers": {"anthropic": {"apiKey": "{env:MY_PROVIDER_KEY}"}}}"#.into(),
-            "3. `synt models` lists what is configured, `synt doctor` checks the installation;"
-                .into(),
-            "   or start the app once with `--model provider/model`.".into(),
-        ]
-        .join("\n")
-    } else {
-        format!("cannot start the engine: {e}")
-    }
-}
-
 /// A `LineEditor` holding `text` with the cursor at byte offset `cursor`.
 fn editor_at(text: &str, cursor: usize) -> LineEditor {
     let mut ed = LineEditor::new();
@@ -3981,7 +3599,6 @@ fn editor_at(text: &str, cursor: usize) -> LineEditor {
     ed
 }
 
-/// Options that widen what the agent may do from now on: a digit never picks one before the person touched the dialog.
 /// Enter with the popup open on a slash prefix: `Some(run)` completes the highlighted command (and
 /// runs it when `run`, i.e. it takes no argument). `None`: the text already names a command.
 fn enter_completes(
@@ -4360,6 +3977,7 @@ mod tests {
 #[cfg(test)]
 mod switch_tests {
     use super::*;
+    use crate::engine::Args;
     use clap::Parser as _;
     use gpui::{TestAppContext, px, size};
     use serde_json::json;
@@ -4845,14 +4463,6 @@ mod switch_tests {
             "a click on the highlighted row opens it"
         );
         forget_engine(&mut w);
-    }
-
-    /// The store's refusal text is the one `locked_hint` matches.
-    #[test]
-    fn the_store_lock_refusal_is_matched_by_locked_hint() {
-        let held = synthesis_session::Error::Locked("x".into()).to_string();
-        assert!(held.contains(LOCKED));
-        assert!(locked_hint(false).contains("Super Agent") && locked_hint(true).contains("TUI"));
     }
 
     #[gpui::test]
