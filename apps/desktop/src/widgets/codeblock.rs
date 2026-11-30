@@ -178,10 +178,11 @@ fn section(p: Plan) -> Div {
         let l = if l.is_empty() { " ".to_string() } else { l };
         let colours = (matches!(kind, Kind::Code | Kind::Command) && !hidden)
             .then(|| syntax::block_highlights(kind == Kind::Command, &lang, &l));
-        let mut st = SelText::new(SharedString::from(format!("{id}-l{i}")), l);
-        if let Some(c) = colours {
-            st = st.highlights(c);
-        }
+        let st = SelText::code(
+            SharedString::from(format!("{id}-l{i}")),
+            l,
+            colours.unwrap_or_default(),
+        );
         body = body.child(row.child(st));
     }
     if !as_written.is_empty() {
@@ -199,9 +200,10 @@ fn section(p: Plan) -> Div {
                     .min_w(px(0.))
                     .whitespace_normal()
                     .text_color(dim())
-                    .child(SelText::new(
+                    .child(SelText::code(
                         SharedString::from(format!("{id}-w{i}")),
                         if l.is_empty() { " ".to_string() } else { l },
+                        vec![],
                     )),
             );
         }

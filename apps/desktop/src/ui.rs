@@ -664,27 +664,14 @@ impl Render for Shell {
     }
 }
 
-/// The bundled fonts: Inter and its fallback monospace (SIL OFL, `assets/fonts`).
+/// The bundled fonts: Google Sans and Fira Code (SIL OFL, `assets/fonts`).
 pub fn register_fonts(cx: &App) {
-    // markdown's own code blocks (the plan dialog, a rendered .md file): indentation and drawings as elsewhere
-    gpui_base::text::CODE_FONT_RANGES.get_or_init(|| {
-        |code| {
-            brand::mono_ranges(code)
-                .into_iter()
-                .map(|r| (r, brand::FALLBACK_FONT.into()))
-                .collect()
-        }
-    });
-    let fonts: [&'static [u8]; 4] = [
-        brand::UI_FONT_FILES[0],
-        brand::UI_FONT_FILES[1],
-        brand::UI_FONT_FILES[2],
-        brand::FALLBACK_FONT_FILE,
-    ];
-    if let Err(e) = cx
-        .text_system()
-        .add_fonts(fonts.into_iter().map(Cow::Borrowed).collect())
-    {
+    let fonts = brand::UI_FONT_FILES
+        .into_iter()
+        .chain(brand::CODE_FONT_FILES)
+        .map(Cow::Borrowed)
+        .collect();
+    if let Err(e) = cx.text_system().add_fonts(fonts) {
         eprintln!("synthesis-desktop: cannot register fonts: {e}");
     }
 }

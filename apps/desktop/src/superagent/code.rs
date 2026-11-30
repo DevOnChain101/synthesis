@@ -117,7 +117,7 @@ fn line(
         .min_w(px(0.))
         .whitespace_normal()
         .text_color(c)
-        .child(SelText::new(id, text).highlights(colours))
+        .child(SelText::code(id, text, colours))
 }
 
 fn note(s: impl Into<SharedString>) -> Div {

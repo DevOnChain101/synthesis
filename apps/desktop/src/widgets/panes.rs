@@ -104,6 +104,7 @@ pub fn diff_grid(d: &Value) -> Div {
                 .border_b_1()
                 .border_color(hsla(t::RULE))
                 .text_color(hsla(t::INFO))
+                .font_family(crate::brand::CODE_FONT)
                 .child(format!(
                     "@@ -{},{} +{},{} @@",
                     n("old_start"),
@@ -146,6 +147,7 @@ pub fn diff_grid(d: &Value) -> Div {
                     .child(s)
             };
             let row = div()
+                .font_family(crate::brand::CODE_FONT)
                 .relative()
                 .flex()
                 .pr(px(12.))
@@ -427,6 +429,7 @@ pub fn commands(live: &Live, v: &TermView) -> Div {
                         .child(div().text_color(hsla(t::ACCENT)).child("$"))
                         .child(
                             div()
+                                .font_family(crate::brand::CODE_FONT)
                                 .flex_1()
                                 .min_w(px(0.))
                                 .truncate()

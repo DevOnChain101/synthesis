@@ -1,5 +1,5 @@
 //! A line of chat text that takes part in the window's text selection (drag, double and triple click, Cmd/Ctrl+C
-//! through `TuiView`), with the syntax colours of `syntax::styled`. `gpui_base::SelectableText` has no
+//! through `TuiView`): prose, or code with syntax colours. `gpui_base::SelectableText` has no
 //! highlights, so this is the same element with them. The text it registers is exactly the text it paints
 //! (already redacted and sanitized), so a copy is what the person sees.
 
@@ -23,14 +23,23 @@ impl SelText {
         let text = text.into();
         Self {
             id: id.into(),
-            styled: super::syntax::code(&text, []),
+            styled: StyledText::new(text.clone()),
             text,
         }
     }
 
-    pub fn highlights(mut self, h: Vec<(Range<usize>, HighlightStyle)>) -> Self {
-        self.styled = super::syntax::code(&self.text, h);
-        self
+    /// A line set as code (`syntax::code`), with `colours`.
+    pub fn code(
+        id: impl Into<ElementId>,
+        text: impl Into<SharedString>,
+        colours: Vec<(Range<usize>, HighlightStyle)>,
+    ) -> Self {
+        let text = text.into();
+        Self {
+            id: id.into(),
+            styled: super::syntax::code(&text, colours),
+            text,
+        }
     }
 }
 

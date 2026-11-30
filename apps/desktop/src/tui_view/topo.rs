@@ -823,7 +823,7 @@ pub fn core_layout(mode: Mode, w: f32, h: f32, large: bool, ch: CoreChars) -> Co
 /// Width and height in px of the content `l` lays out in the core card (what the painter builds).
 pub fn core_content(mode: Mode, l: &CoreLayout, (tn, sn, gn): CoreChars) -> (f32, f32) {
     let line = |fs: f32| fs * 1.3;
-    // average advances of Inter, a little generous: the title and sub line are capitals, the tag is not
+    // average advances, a little generous: the title and sub line are capitals, the tag is not
     const CAPS: f32 = 0.63;
     const LOWER: f32 = 0.56;
     let text_w = |fs: f32, em: f32, n: usize| n as f32 * fs * em;

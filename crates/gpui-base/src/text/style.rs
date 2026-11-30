@@ -4,12 +4,6 @@ use gpui::{HighlightStyle, Hsla, Rems, StyleRefinement, rems};
 
 use crate::ColorTokens;
 
-/// (synthesis patch) The byte ranges of a code block's text that take another font family; set once by the
-/// application. Unset: nothing changes.
-pub static CODE_FONT_RANGES: std::sync::OnceLock<
-    fn(&str) -> Vec<(std::ops::Range<usize>, gpui::SharedString)>,
-> = std::sync::OnceLock::new();
-
 /// TextViewStyle used to customize the style for [`super::TextView`].
 ///
 /// The fields are private because this type crosses the `gpui-base` seam:

@@ -1,5 +1,5 @@
-//! Character-precise text selection of the file explorer's preview. Pure logic (no GPUI): the preview is set
-//! in a proportional face, so where a char sits comes from the shaped line (the caller gives the x of a byte
+//! Character-precise text selection of the file explorer's preview. Pure logic (no GPUI): a fallback face may
+//! answer for a char, so where it sits comes from the shaped line (the caller gives the x of a byte
 //! of [`display`]'s text). Columns are char indices of the file's line, never byte offsets.
 
 /// The preview's text size.
@@ -7,7 +7,7 @@ pub const FONT_PX: f32 = 12.5;
 
 /// The line-number column of a preview of `lines` lines: at least three digits, and its padding.
 pub fn gutter_w(lines: usize) -> f32 {
-    lines.to_string().len().max(3) as f32 * crate::brand::DIGIT_EM * FONT_PX + 12.
+    lines.to_string().len().max(3) as f32 * crate::brand::CODE_EM * FONT_PX + 12.
 }
 
 const TAB: usize = 4;
@@ -180,31 +180,20 @@ pub fn extract(lines: &[String], s: &Sel) -> String {
 
 /// The preview's line as the window shapes it (what is painted, so what a pointer is tested against).
 pub fn shape(window: &mut gpui::Window, shown: &str) -> gpui::ShapedLine {
-    let mono = crate::brand::mono_ranges(shown);
-    let run = |len: usize, mono: bool| {
-        let mut font = crate::brand::ui_font();
-        if mono {
-            font.family = crate::brand::FALLBACK_FONT.into();
-        }
-        gpui::TextRun {
-            len,
-            font,
-            color: gpui::black(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }
+    let run = gpui::TextRun {
+        len: shown.len(),
+        font: gpui::Font {
+            family: crate::brand::CODE_FONT.into(),
+            ..crate::brand::ui_font()
+        },
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
     };
-    // one line: the range, if any, starts it
-    let head = mono.first().map_or(0, |r| r.end);
-    let runs: Vec<_> = [(head, true), (shown.len() - head, false)]
-        .into_iter()
-        .filter(|(len, _)| *len > 0)
-        .map(|(len, m)| run(len, m))
-        .collect();
     window
         .text_system()
-        .shape_line(shown.to_string().into(), gpui::px(FONT_PX), &runs, None)
+        .shape_line(shown.to_string().into(), gpui::px(FONT_PX), &[run], None)
 }
 
 #[cfg(test)]
@@ -250,10 +239,10 @@ mod tests {
         assert_eq!(col_at("\tx", 42., false, ten), 1);
     }
 
-    /// Hit-testing against the real shaper: every char of a proportional line (narrow and wide letters,
-    /// indentation, a tab, a drawing, CJK) is found under its own middle, and the nearest boundary flips there.
+    /// Hit-testing against the real shaper: every char of a line (indentation, a tab, a drawing, CJK from a
+    /// fallback face) is found under its own middle, and the nearest boundary flips there.
     #[test]
-    fn proportional_text_is_hit_where_it_is_drawn() {
+    fn text_is_hit_where_it_is_drawn() {
         crate::text_test::shaped(|window, _| {
             for line in [
                 "    let width = WWWW.iiii(\"mmm\");",
@@ -283,11 +272,14 @@ mod tests {
                     );
                 }
             }
-            // the text is proportional, and indentation keeps a monospace's width
+            // monospace: columns line up
             let mut w = |s: &str| f32::from(shape(window, s).width);
-            let (wide, narrow) = (w("WWWW"), w("iiii"));
-            assert!(wide > 2. * narrow, "{wide} {narrow}");
-            assert!((w("    x") - w("x") - 4. * 0.6 * FONT_PX).abs() < 0.5);
+            for s in ["WWWW", "iiii", "    ", "\u{2500}\u{2500}!="] {
+                assert!(
+                    (w(s) - 4. * crate::brand::CODE_EM * FONT_PX).abs() < 0.5,
+                    "{s}"
+                );
+            }
         });
     }
 

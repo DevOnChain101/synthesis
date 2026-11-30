@@ -9,8 +9,8 @@
 //! y/h of the centre column and header/footer to 1px; the x/width of the centre and right columns, and what the
 //! narrower right column changes (wrapping in the cards), are checked by the rule itself (`chat_share`, `columns_*`).
 //!
-//! OWNER DECISION 2026-11-29: typography is Inter, not the design's Fira Code (docs/specs/desktop.md
-//! "Typography"). These rects are geometry; the terminal grid test expects the new 9 px cells.
+//! OWNER DECISION 2026-11-30: the interface is set in Google Sans, not the design's Fira Code, which stays for code;
+//! the terminal uses the system's monospace (docs/specs/desktop.md "Typography"). These rects are geometry.
 
 use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext, px, size};
 use serde_json::Value;
@@ -766,15 +766,15 @@ fn terminal_grid_sits_inside_the_pane(cx: &mut TestAppContext) {
             grid.bottom_right().y <= pane.bottom_right().y,
             "{what}: grid inside the pane"
         );
-        // whole rows and columns of the font's cell (9x17 px cells, owner decision 2026-11-29) fit inside the grid
+        // whole rows and columns of the face's cell fit inside the grid
         let g = tui.read_with(v, |t, cx| t.term.as_ref().map(|p| p.read(cx).grid_size()));
-        let (cols, rows) = g.flatten().expect("a drawn grid");
+        let (cols, rows, cw, ch) = g.flatten().expect("a drawn grid");
         assert!(
-            rows as f32 * 17. <= f(grid.size.height),
+            rows as f32 * ch <= f(grid.size.height),
             "{what}: {rows} rows"
         );
         assert!(
-            (cols as f32) * 9. <= f(grid.size.width),
+            (cols as f32) * cw <= f(grid.size.width),
             "{what}: {cols} cols"
         );
     }

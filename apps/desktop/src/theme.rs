@@ -121,7 +121,7 @@ pub fn status_colour(word: &str) -> t::Rgb {
     }
 }
 
-/// Dark mode with the platinum tokens. Everything, code included, is set in Inter (`brand::UI_FONT`).
+/// Dark mode with the platinum tokens: Google Sans for the interface, Fira Code for code (`brand`).
 pub fn apply(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
     let th = Theme::global_mut(cx);
@@ -159,11 +159,11 @@ pub fn apply(cx: &mut App) {
     th.focus_ring = false;
     c.caret = hsla(t::PEARL);
     th.font_family = SharedString::from(crate::brand::UI_FONT);
-    th.mono_font_family = SharedString::from(crate::brand::UI_FONT);
+    th.mono_font_family = SharedString::from(crate::brand::CODE_FONT);
     // markdown (gpui-base) reads its own copy of the families, synced only on a theme change
     let base = gpui_base::Theme::global_mut(cx);
     base.tokens.typography.sans = SharedString::from(crate::brand::UI_FONT);
-    base.tokens.typography.mono = SharedString::from(crate::brand::UI_FONT);
+    base.tokens.typography.mono = SharedString::from(crate::brand::CODE_FONT);
 }
 
 /// Tests that read or write the opacity global (any test with a `Shell`, which applies settings) hold this for their whole
