@@ -51,6 +51,11 @@ const ROW_MIN_H: f32 = 52.;
 const NUMBER_W: f32 = 96.;
 const RESET_W: f32 = 26.;
 
+/// The backdrop colour: under the popup and, painted by the shell, behind the title bar's buttons.
+pub(crate) fn scrim() -> gpui::Hsla {
+    alpha([0, 0, 0], 0.5)
+}
+
 /// Size of the popup in a content area `w` x `h`.
 pub fn popup_size(w: f32, h: f32) -> (f32, f32) {
     (
@@ -3109,7 +3114,9 @@ impl Render for SettingsView {
                     .id("settings-scrim")
                     .absolute()
                     .inset_0()
-                    .bg(alpha([0, 0, 0], 0.5))
+                    // modal: a click must not also reach the view under it (the gear there would reopen the popup)
+                    .occlude()
+                    .bg(scrim())
                     .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.close(w, cx))),
             )
             .child(

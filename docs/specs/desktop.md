@@ -614,7 +614,9 @@ per-skill on/off and planner/coder/reviewer toggles (SKILLS, SUB-AGENTS: files i
 and blur are `synt.tui.opacity` / `synt.tui.blur`).
 
 **The popup** (`settings_view`). Cmd/Ctrl+`,`, the gear in the title bar and `/config` open it; Esc (the open confirmation first), the x
-and a click on the backdrop close it. It is a centred panel over the TUI view (not a view of its own): at most 960 x 720, a
+and a click on the backdrop close it (the backdrop is modal: nothing under it gets the click). Opening it moves nothing under it: over
+Super Agent no shell title bar appears and the traffic lights stay in the title row; over the TUI the title bar is dimmed with the
+same backdrop colour (its buttons stay usable). It is a centred panel over the TUI view (not a view of its own): at most 960 x 720, a
 16 px margin to the window. A left list holds the sections (Models & providers, Permissions, Sandbox & network, Hooks, MCP,
 Memory, Execution, Browser, Super Agent, Sessions & peers, Interface, Appearance, Instructions & skills, Advanced; `nav.rs`;
 the list is one focus stop, Up/Down or Cmd/Ctrl+`[` `]` step through it); Notifications sits after Sessions & peers. A search shows

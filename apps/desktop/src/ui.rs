@@ -183,11 +183,12 @@ impl Shell {
         // the hosted chats take keys only while the Super Agent view itself is on screen (Settings over it: none)
         let on_screen = v == View::SuperAgent;
         self.sa.update(cx, |s, cx| s.set_visible(on_screen, cx));
-        // the lights (macOS only) sit in the first row of the Super Agent rail, else in the 30 px bar
+        // the lights (macOS only) sit in the first row of the Super Agent rail, else in the 30 px bar; Settings keeps
+        // them where the view under it has them
         #[cfg(target_os = "macos")]
         window.set_traffic_light_position(gpui::point(
             px(14.),
-            px(crate::superagent::traffic_light_y(v == View::SuperAgent)),
+            px(crate::superagent::traffic_light_y(sa)),
         ));
         let tui_on = v == View::Tui || (v == View::Settings && self.back == View::Tui);
         self.tui.update(cx, |t, cx| {
@@ -530,6 +531,17 @@ impl Shell {
             .when(self.under_view() == View::Tui, |d| {
                 d.bg(theme::bar_ground())
             })
+            // under Settings the bar is dimmed like the rest of the window, else it reads as a see-through strip; the
+            // first child, so the buttons stay on top and work
+            .when(self.view == View::Settings, |d| {
+                d.relative().child(
+                    div()
+                        .debug_selector(|| "titlebar-scrim".to_string())
+                        .absolute()
+                        .inset_0()
+                        .bg(settings_view::scrim()),
+                )
+            })
             .child(
                 // the drag region: the whole bar except the buttons
                 div()
@@ -658,8 +670,9 @@ impl Render for Shell {
                 }
                 cx.stop_propagation();
             }))
-            // the Super Agent view draws its own title row over the whole window
-            .children((self.view != View::SuperAgent).then(|| self.title_bar(cx)))
+            // the Super Agent view draws its own title row over the whole window, also under Settings: a bar that
+            // appeared with the popup would push the view down and expose a see-through strip
+            .children((self.under_view() != View::SuperAgent).then(|| self.title_bar(cx)))
             .child(div().flex_1().min_h(px(0.)).child(content))
     }
 }
@@ -1416,9 +1429,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn settings_over_super_agent_shows_the_shell_bar_and_the_gear_toggles_it(
-        cx: &mut TestAppContext,
-    ) {
+    fn settings_over_super_agent_adds_no_bar_and_the_gear_toggles_it(cx: &mut TestAppContext) {
         let _g = theme::opacity_guard();
         let (shell, v) = open(cx, 1100., 700.);
         shell.update_in(v, |s, window, cx| s.go(View::SuperAgent, window, cx));
@@ -1432,14 +1443,113 @@ mod tests {
             (View::Settings, View::SuperAgent)
         );
         assert!(
-            v.debug_bounds("titlebar").is_some(),
-            "the shell bar is back while Settings is open"
+            v.debug_bounds("titlebar").is_none(),
+            "no shell bar appears over the Super Agent view"
         );
-        let c = v.debug_bounds("mode-settings").unwrap().center();
+        // the gear is under the backdrop now: a click there closes the popup
+        let c = v.debug_bounds("sa-gear").unwrap().center();
         v.simulate_click(c, Default::default());
         v.run_until_parked();
         assert_eq!(shell.read_with(v, |s, _| s.view), View::SuperAgent);
         assert!(v.debug_bounds("titlebar").is_none());
+    }
+
+    /// Opening Settings moves nothing under it (the window opacity shows any strip it would expose) and the popup
+    /// stays inside the window, at every size, in every section.
+    #[gpui::test]
+    fn opening_settings_moves_nothing_and_stays_inside_the_window(cx: &mut TestAppContext) {
+        let _g = theme::opacity_guard();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            theme::apply(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let (home, ws) = (root.join("home"), root.join("ws"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg = settings_view::model::Cfg {
+            env: synthesis_config::Env::from_pairs([
+                ("HOME", home.to_string_lossy().into_owned()),
+                ("SYNT_HOME", home.to_string_lossy().into_owned()),
+            ]),
+            user_home: home.clone(),
+            home,
+            cwd: ws,
+            managed: root.join("managed.json"),
+            trust: synthesis_config::ProjectTrust::Untrusted,
+        };
+        let (shell, v) = cx.add_window_view(|window, cx| {
+            Shell::new(window, cx, None, Default::default(), Ok(cfg))
+        });
+        const UNDER: [&str; 8] = [
+            "titlebar",
+            "header",
+            "col-left",
+            "col-right",
+            "superagent",
+            "sa-rail",
+            "sa-title-row",
+            "sa-nav",
+        ];
+        let min_h = layout::MIN_H + TITLEBAR_H;
+        for (w, h) in [
+            (layout::MIN_W, min_h),
+            (1100., 700.),
+            (1920., 1200.),
+            (500., 360.),
+        ] {
+            v.simulate_resize(size(px(w), px(h)));
+            for from in [View::Tui, View::SuperAgent] {
+                shell.update_in(v, |s, window, cx| s.go(from, window, cx));
+                v.run_until_parked();
+                let before = UNDER.map(|s| v.debug_bounds(s));
+                shell.update_in(v, |s, window, cx| s.go(View::Settings, window, cx));
+                v.run_until_parked();
+                let check = |v: &mut gpui::VisualTestContext, at: &str| {
+                    for (sel, was) in UNDER.iter().zip(before) {
+                        assert_eq!(v.debug_bounds(sel), was, "{w}x{h} {from:?} {at}: {sel}");
+                    }
+                    for sel in ["settings-root", "settings-panel", "settings-search"] {
+                        let r = b(v, sel);
+                        assert!(
+                            r.0 >= 0. && r.1 >= 0. && r.0 + r.2 <= w && r.1 + r.3 <= h,
+                            "{w}x{h} {from:?} {at}: {sel} {r:?}"
+                        );
+                    }
+                };
+                check(v, "opened, search focused");
+                // the backdrop reaches the shell bar too, where there is one
+                assert_eq!(
+                    v.debug_bounds("titlebar-scrim"),
+                    v.debug_bounds("titlebar"),
+                    "{w}x{h} {from:?}: the whole window is dimmed"
+                );
+                let nav = v.debug_bounds("nav-Models").unwrap().center();
+                v.simulate_click(nav, Default::default());
+                for i in 0..20 {
+                    v.run_until_parked();
+                    check(v, &format!("section {i}"));
+                    v.simulate_keystrokes("down");
+                }
+                // the gear closes it again: on the dimmed shell bar, or under the backdrop in the Super Agent title row
+                let gear = match from {
+                    View::SuperAgent => "sa-gear",
+                    _ => "mode-settings",
+                };
+                // below the minimum window size the Super Agent title row pushes its gear off screen
+                if w >= layout::MIN_W {
+                    let c = v.debug_bounds(gear).unwrap().center();
+                    v.simulate_click(c, Default::default());
+                } else {
+                    shell.update_in(v, |s, window, cx| s.go(from, window, cx));
+                }
+                v.run_until_parked();
+                assert_eq!(shell.read_with(v, |s, _| s.view), from, "{w}x{h} closed");
+                assert!(v.debug_bounds("titlebar-scrim").is_none());
+                assert_eq!(UNDER.map(|s| v.debug_bounds(s)), before, "{w}x{h} closed");
+            }
+        }
     }
 
     #[gpui::test]
