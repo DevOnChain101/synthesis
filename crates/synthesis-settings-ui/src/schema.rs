@@ -90,6 +90,8 @@ pub enum ListItem {
     EnvName,
     /// `NAME@HASH`: an approval bound to one definition of a project MCP server.
     Approval,
+    /// One visible line (a shell command, a peer rule): nothing invisible, shown as it is.
+    Command,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,6 +116,12 @@ pub enum Kind {
     Text,
     /// An object or list the UI shows but never writes.
     ReadOnly,
+    /// Written by its own editor (see `Compound`), never by `set`.
+    Editor,
+    /// A program file by its absolute path, outside the workspace.
+    Program,
+    /// `"all"`, or `{"auto": [some of these]}` (`synt.conductor.confirm`).
+    Choices(&'static [&'static str]),
     /// `synt.pricing`: `{"<provider/model>" or "<model>": {input_per_mtok, output_per_mtok, ...}}`.
     Prices,
 }
@@ -284,8 +292,9 @@ impl SettingsSchema {
                 .def(json!("cap_unverified")).scope(Scope::Layered)
                 .help("cap_unverified: a task with only inferred checks stays unverified. allow_passed: it may pass.")
                 .edit(Edit::Confirm("allow_passed lets inferred checks alone mark a task passed")),
-            Field::new("synt.verification.checks", Execution, "Required checks", ReadOnly).scope(Scope::Layered)
-                .shown("each check is a shell command the verifier runs; edit settings.json by hand"),
+            Field::new("synt.verification.checks", Execution, "Required checks", Editor).scope(Scope::Layered)
+                .help("Commands that must pass before a task counts as verified. A trusted project's list replaces yours.")
+                .edit(Edit::Confirm("each check is a shell command the verifier runs")),
             b("synt.context.auto_compact", Execution, "Auto-compact context", true)
                 .help("Compact the conversation before the context window fills."),
             Field::new("synt.context.auto_compact_threshold", Execution, "Compact at", Float { min: 0.5, max: 0.95 })
@@ -330,19 +339,30 @@ impl SettingsSchema {
             Field::new("synt.browser.screenshots", Execution, "Browser screenshots to the model", Enum(&["withhold_when_secrets", "allow"]))
                 .scope(Scope::UserManaged).def(json!("withhold_when_secrets"))
                 .help("Applies to browser screenshots only. withhold_when_secrets (safe): the model gets no screenshot image, only a text summary of the page. allow: browser screenshots are sent to the model even when a secret is registered or a login page is open. Pixels cannot be redacted: text from the page (DOM, console, network) is still redacted and password-like inputs and textareas are shown as ***, but anything else on screen (a username or one-time code you typed, a visible token, contenteditable or canvas content) can reach the model and the provider. Pasted images, image files and MCP images stay withheld when secrets are registered. A project file cannot set this."),
-            Field::new("synt.browser.allow_unsandboxed", Execution, "Browser without sandbox", Bool).def(json!(false))
-                .shown("turns the browser sandbox off; edit settings.json by hand"),
-            Field::new("synt.browser.secrets", Execution, "Browser login secrets", ReadOnly)
-                .shown("references to credentials; edit settings.json by hand ({env:} / {file:} only)"),
-            Field::new("synt.browser.profiles", Execution, "Browser profiles", ReadOnly)
-                .shown("decides which domains a login may browse; edit settings.json by hand"),
-            Field::new("synt.browser.approved", Execution, "Browser pre-approvals", ReadOnly)
-                .shown("pre-approves logins for unattended runs; edit settings.json by hand"),
+            b("synt.browser.allow_unsandboxed", Execution, "Saved logins without the sandbox", false)
+                .help("Off: browser_fill_secret and saved profiles refuse to run unless the agent's commands are sandboxed, because they could read the logins. On: they run anyway.")
+                .edit(Edit::Confirm("commands outside the sandbox will be able to read your saved logins")),
+            b("synt.browser.allow_with_mcp", Execution, "Saved logins with local MCP servers", false)
+                .help("Off: saved logins and secrets are refused while a local (stdio) MCP server runs, because it is outside the sandbox. On: they are used anyway.")
+                .edit(Edit::Confirm("local MCP servers will be able to read your saved logins")),
+            Field::new("synt.browser.path", Execution, "Browser program", Program)
+                .help("Absolute path of the Chrome, Chromium or Edge the agent starts. It receives your logins and runs outside the sandbox. Unset: the standard locations. SYNT_BROWSER_PATH in the environment wins.")
+                .edit(Edit::Confirm("Synthesis will run this program and type your logins into it")),
+            Field::new("synt.browser.secrets", Execution, "Browser logins", Editor)
+                .help("Values the agent can have typed into the pages they are bound to; the file holds references only.")
+                .edit(Edit::Confirm("decides what is typed into which pages")),
+            Field::new("synt.browser.profiles", Execution, "Browser profiles", Editor)
+                .help("Extra domains a saved login may browse.")
+                .edit(Edit::Confirm("decides which domains a login may browse")),
+            Field::new("synt.browser.approved", Execution, "Browser pre-approvals", Editor)
+                .help("Logins used without a question.")
+                .edit(Edit::Confirm("pre-approves logins for unattended runs")),
             Field::new("synt.pricing", Execution, "Model prices", Prices)
                 .help("USD per million tokens, keyed by provider/model (or model). A model with no row uses the built-in price, if there is one.")
                 .edit(Edit::Confirm("prices decide what the spend limits count")),
-            Field::new("env", Execution, "Command environment", ReadOnly).scope(Scope::Layered)
-                .shown("variables for Bash, hooks and verification; secret-shaped names are refused by the loader, edit settings.json by hand"),
+            Field::new("env", Execution, "Command environment", Editor).scope(Scope::Layered)
+                .help("Variables for Bash, hooks and verification. Secret-shaped names are refused.")
+                .edit(Edit::Confirm("these variables reach every command the agent and your hooks run")),
             // ---- GUARDS
             Field::new("permissions.defaultMode", Guards, "Default permission mode", Enum(&["default", "acceptEdits", "plan", "dontAsk"]))
                 .def(json!("default")).scope(Scope::Tighten)
@@ -392,8 +412,9 @@ impl SettingsSchema {
                 .help("provider/model that judges actions in auto mode. Unset: the small model.")
                 .edit(Edit::Confirm(AUTO_CONFIRM)),
             // ---- HOOKS
-            Field::new("hooks", Hooks, "Hooks", ReadOnly).scope(Scope::Layered)
-                .shown("hooks are commands run with your privileges; edit settings.json by hand"),
+            Field::new("hooks", Hooks, "Hooks", Editor).scope(Scope::Layered)
+                .help("Commands run on agent events, with your rights. Hooks of every file run; a trusted project adds its own.")
+                .edit(Edit::Confirm("hooks are commands run with your privileges")),
             Field::new("disableAllHooks", Hooks, "Disable all hooks", Bool).def(json!(false)).scope(Scope::Layered)
                 .help("Run no hooks at all.")
                 .edit(Edit::Confirm("this also switches off hooks you rely on as safeguards")),
@@ -413,9 +434,6 @@ impl SettingsSchema {
             Field::new("disabledMcpjsonServers", Mcp, "Disabled MCP servers", List(ListItem::ServerName)).scope(Scope::Tighten)
                 .removing("an approved project server of this name may start again")
                 .help("Project servers that never start (beats every approval)."),
-            // ---- SUB-AGENTS
-            Field::new("synt.peers", SubAgents, "Peer sessions", ReadOnly)
-                .shown("messaging between sessions (off by default); edit settings.json by hand"),
         ];
         // ---- WSL (Windows desktop only; user file only, a project file can never turn it on)
         f.push(
@@ -457,6 +475,207 @@ impl SettingsSchema {
                 .def(json!(2_000_000))
                 .scope(Scope::UserManaged)
                 .help("Total tokens (input, output and cache) one Super Agent attempt may use, from the provider's own counts (default 2,000,000, at most 20,000,000; never unlimited). A managed settings file wins."),
+        );
+        // ---- PEERS (user file only; off by default)
+        {
+            let key = |k: &str| format!("synt.peers.{k}");
+            let flag = |k: &str, l: &str, d: bool, help: &str, ask: &'static str| {
+                Field::new(key(k), SubAgents, l, Bool)
+                    .def(json!(d))
+                    .help(help)
+                    .edit(Edit::Confirm(ask))
+            };
+            let int = |k: &str, l: &str, d: u64, max: u64, help: &str| {
+                Field::new(key(k), SubAgents, l, Int { min: 0, max })
+                    .def(json!(d))
+                    .help(help)
+                    .edit(Edit::Confirm("this changes how far other sessions can go"))
+            };
+            let list = |k: &str, l: &str, item: ListItem, help: &str| {
+                Field::new(key(k), SubAgents, l, List(item)).help(help)
+            };
+            f.extend([
+                flag("enabled", "Peer sessions", false, "Sessions of yours on this computer may message each other.", "other sessions of yours will be able to ask this one"),
+                flag("initiate", "May ask other sessions", true, "Off: contacting a peer asks you first.", "the agent may contact other sessions"),
+                flag("answer", "Answers other sessions", true, "A read-only responder answers allowed peers.", "allowed peers will get answers about this session"),
+                flag("confirm_replies", "Ask before each reply", false, "You see a reply before it is sent.", "this changes whether you see replies before they are sent"),
+                flag("resume_offline", "Answer for closed sessions", false, "A closed session may be resumed to answer.", "closed sessions may be started to answer, which costs tokens"),
+                list("allow", "Allowed peers", ListItem::Command, "ws:<label>, sess:<name>, repo:<key> or workspace:<path>*. With no list: this workspace and its repository.")
+                    .edit(Edit::Confirm("peers matching this rule will be able to ask your sessions and be asked")),
+                list("deny", "Denied peers", ListItem::Command, "Beats the allowed list.")
+                    .removing("a peer this rule blocked may be allowed again"),
+                int("max_hops", "Longest chain of questions", 2, 16, "Sessions a question may pass through."),
+                Field::new(key("max_cost_usd"), SubAgents, "Cost cap of answering (USD)", Float { min: 0.0, max: 1_000_000.0 })
+                    .def(json!(1.0))
+                    .help("Most one session spends answering peers.")
+                    .edit(Edit::Confirm("this changes what peers may cost you")),
+                int("max_rounds", "Rounds per thread", 6, 1000, "Messages before a thread closes."),
+                int("thread_idle_min", "Close idle threads after (min)", 30, 100_000, "Idle minutes before a thread closes."),
+                int("max_threads", "Open threads", 4, 1000, "Threads open at once."),
+                int("notify_wait_max_s", "Longest wait for a task result (s)", 3600, 604_800, "How long a subscription to a peer's task end waits."),
+                flag("accept_notify", "Share task results", false, "Hands your task result (final text, changed files) to an allowed peer that asked for it.", "allowed peers will receive your task results"),
+                flag("accept_delegation", "Accept delegated work", false, "Allowed delegators may ask this session to DO work.", "other sessions will be able to make this one work for them"),
+                list("delegation_allow", "Who may delegate", ListItem::Command, "Of the allowed peers, those who may ask for work (empty: nobody). A bare sess: rule is ignored.")
+                    .edit(Edit::Confirm("sessions matching this rule will be able to make this one do work")),
+                int("delegation_max_hops", "Longest delegation chain", 2, 16, "2: A to B and one further hop."),
+                int("delegation_max_tool_calls", "Tool calls per delegated task", 40, 100_000, "Limit of one delegated task."),
+                int("delegation_wall_s", "Time per delegated task (s)", 900, 604_800, "Limit of one delegated task."),
+                list("share_commands", "Commands whose output peers see", ListItem::Command, "Bash commands responders may show the output of.")
+                    .edit(Edit::Confirm("the output of this command will be shown to other sessions")),
+            ]);
+        }
+        // ---- CONDUCTOR (user and managed files only)
+        f.extend([
+            Field::new("synt.conductor.model", Execution, "Conductor model", Text)
+                .help("provider/model that steers your sessions. Unset: your default model.")
+                .edit(Edit::Confirm("this model reads your sessions and proposes actions")),
+            Field::new("synt.conductor.max_cost_usd", Execution, "Conductor cost cap per task (USD)", Float { min: 0.01, max: 1_000_000.0 })
+                .help("Unset: no cap in money (the turn limit still applies)."),
+            Field::new("synt.conductor.session_max_cost_usd", Execution, "Conductor cost cap per session (USD)", Float { min: 0.01, max: 1_000_000.0 })
+                .help("Unset: no cap in money."),
+            Field::new("synt.conductor.max_sessions", Execution, "Conductor: sessions at once", Int { min: 1, max: 20 })
+                .def(json!(6))
+                .help("Most sessions the conductor works with."),
+            Field::new("synt.conductor.confirm", Execution, "Conductor: actions that may skip the card", Choices(&["send_message", "interrupt", "create_session"]))
+                .def(json!("all"))
+                .help("None chosen: every action waits for your click. Messages to a worker and closing a session always do.")
+                .edit(Edit::Confirm("chosen actions are marked as eligible to run without your click")),
+        ].map(|x| x.scope(Scope::UserManaged)));
+        // ---- ORCHESTRATOR limits (user and managed files only)
+        {
+            let key = |k: &str| format!("synt.orchestrator.{k}");
+            let int = |k: &str, l: &str, d: Option<u64>, max: u64, help: &str| {
+                let x = Field::new(key(k), Execution, l, Int { min: 1, max }).help(help);
+                match d {
+                    Some(d) => x.def(json!(d)),
+                    None => x,
+                }
+            };
+            let usd = |k: &str, l: &str, max: f64, help: &str| {
+                Field::new(key(k), Execution, l, Float { min: 0.01, max }).help(help)
+            };
+            f.extend(
+                [
+                    int(
+                        "max_parallel_workers",
+                        "Super Agent: parallel workers",
+                        Some(2),
+                        16,
+                        "Workers at once.",
+                    ),
+                    int(
+                        "max_attempts_per_work_item",
+                        "Super Agent: attempts per work item",
+                        Some(3),
+                        10,
+                        "The first one included.",
+                    ),
+                    usd(
+                        "max_cost_usd",
+                        "Super Agent: cost cap per outcome (USD)",
+                        1_000_000.0,
+                        "Unset: you name it in each contract.",
+                    ),
+                    usd(
+                        "attempt.max_cost_usd",
+                        "Super Agent: cost cap per attempt (USD)",
+                        1_000_000.0,
+                        "Unset: no cap of its own.",
+                    ),
+                    int(
+                        "attempt.max_wall_secs",
+                        "Super Agent: time per attempt (s)",
+                        None,
+                        604_800,
+                        "Unset: no cap of its own.",
+                    ),
+                    int(
+                        "worktree_retention_days",
+                        "Super Agent: keep worktrees (days)",
+                        Some(7),
+                        3650,
+                        "Days a finished worktree is kept.",
+                    ),
+                    int(
+                        "decision_expiry_hours",
+                        "Super Agent: decisions expire (hours)",
+                        Some(24),
+                        720,
+                        "An unanswered decision expires.",
+                    ),
+                    int(
+                        "idle_exit_minutes",
+                        "Super Agent: stop when idle (min)",
+                        Some(10),
+                        1440,
+                        "The owner process exits after this.",
+                    ),
+                    Field::new(
+                        key("planner.mode"),
+                        Execution,
+                        "Super Agent: planner",
+                        Enum(&["stub", "model"]),
+                    )
+                    .def(json!("stub"))
+                    .help("stub: a fixed plan. model: a model proposes a plan and you approve it.")
+                    .edit(Edit::Confirm(
+                        "a model planner reads your repository and costs tokens",
+                    )),
+                    Field::new(
+                        key("planner.model"),
+                        Execution,
+                        "Super Agent: planner model",
+                        Text,
+                    )
+                    .help("Unset: your default model.")
+                    .edit(Edit::Confirm("this model reads your repository to plan")),
+                    usd(
+                        "planner.max_cost_usd",
+                        "Super Agent: planning cost cap (USD)",
+                        10.0,
+                        "Most one planning run may cost, at most 10.",
+                    )
+                    .def(json!(1.0)),
+                    int(
+                        "planner.max_items",
+                        "Super Agent: items per plan",
+                        Some(16),
+                        256,
+                        "Longest plan.",
+                    ),
+                ]
+                .map(|x| x.scope(Scope::UserManaged)),
+            );
+        }
+        // ---- NOTIFICATIONS (user and managed files; a managed block replaces yours as a whole)
+        for (k, l) in [
+            ("kind", "Notification kind"),
+            ("command", "Notification command"),
+            ("timeout_secs", "Notification timeout (s)"),
+            ("network", "Notification command may use the network"),
+            ("include_text", "Send the stop reason text"),
+        ] {
+            f.push(
+                Field::new(format!("synt.notify.{k}"), Execution, l, Editor)
+                    .scope(Scope::UserManaged)
+                    .help("Notifications of unattended runs.")
+                    .edit(Edit::Confirm(
+                        "this decides what unattended runs start and tell",
+                    )),
+            );
+        }
+        // ---- WORKTREE
+        f.push(
+            Field::new("synt.worktree.gitPath", Execution, "Git program for worktrees", Program)
+                .scope(Scope::UserManaged)
+                .help("Absolute path of the git the worktree code runs, outside the sandbox. Unset: the git on PATH. Not a file of the workspace.")
+                .edit(Edit::Confirm("Synthesis will run this program with your rights")),
+        );
+        f.push(
+            b("synt.worktree.submodules", Execution, "Check out submodules in worktrees", false)
+                .scope(Scope::UserManaged)
+                .help("Runs git submodule update in a new worktree (https and ssh URLs only). The URLs come from the repository's .gitmodules.")
+                .edit(Edit::Confirm("this fetches from addresses the repository chose")),
         );
         // ---- APPEARANCE
         f.push(
@@ -582,6 +801,14 @@ impl SettingsSchema {
         }
         for x in &mut f {
             x.group = group_of(&x.key, x.section);
+            // every limit of the Super Agent and the conductor decides what runs and is spent
+            if x.edit == Edit::Yes
+                && ["synt.orchestrator.", "synt.conductor."]
+                    .iter()
+                    .any(|p| x.key.starts_with(p))
+            {
+                x.edit = Edit::Confirm("this changes how much the Super Agent may run and spend");
+            }
         }
         SettingsSchema { fields: f }
     }
@@ -626,6 +853,10 @@ pub fn group_of(key: &str, section: Section) -> &'static str {
             "Limits"
         }
         Execution if key.starts_with("synt.verification.") => "Verification",
+        Execution if key.starts_with("synt.notify.") => "Notifications",
+        Execution if key.starts_with("synt.conductor.") => "Conductor",
+        Execution if key.starts_with("synt.orchestrator.") => "Super Agent",
+        Execution if key.starts_with("synt.worktree.") => "Worktree",
         Execution
             if key.starts_with("synt.context.")
                 || key.starts_with("synt.modelInfo.")
@@ -649,6 +880,7 @@ pub fn group_of(key: &str, section: Section) -> &'static str {
         Hooks => "Hooks",
         Mcp if key == "synt.mcp.toolSearch" => "Tool search",
         Mcp => "Servers",
+        SubAgents if key.contains("delegation") => "Delegation",
         SubAgents => "Peers",
         UserPrompt | Skills | Providers => "General",
     }
@@ -688,6 +920,7 @@ pub fn validate_kind(kind: Kind, v: &Value) -> Result<(), String> {
                         ListItem::Rule { .. }
                         | ListItem::Directory
                         | ListItem::EnvName
+                        | ListItem::Command
                         | ListItem::Approval => validate_item(item, s).is_ok(),
                     })
                 })
@@ -710,6 +943,32 @@ pub fn validate_kind(kind: Kind, v: &Value) -> Result<(), String> {
             _ => Err("must be a name of up to 255 characters, not starting with `-`".into()),
         },
         Kind::ReadOnly => Err("is read-only".into()),
+        Kind::Editor => Err("is changed in its own editor".into()),
+        Kind::Choices(opts) => {
+            let auto = || {
+                let o = v.as_object().filter(|o| o.len() == 1)?;
+                let a = o.get("auto")?.as_array()?;
+                a.iter()
+                    .all(|x| x.as_str().is_some_and(|x| opts.contains(&x)))
+                    .then_some(!a.is_empty())
+            };
+            if v == "all" || auto() == Some(true) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "must be \"all\" or {{\"auto\": [some of {}]}}",
+                    opts.join(", ")
+                ))
+            }
+        }
+        Kind::Program => match v.as_str() {
+            Some(s)
+                if std::path::Path::new(s).is_absolute() && std::path::Path::new(s).is_file() =>
+            {
+                Ok(())
+            }
+            _ => Err("not an existing program file given by its absolute path".into()),
+        },
         Kind::Prices => validate_prices(v),
     }
 }
@@ -717,12 +976,19 @@ pub fn validate_kind(kind: Kind, v: &Value) -> Result<(), String> {
 /// Checks one entry a person adds to a list, with the reason a rule or folder is refused.
 pub(crate) fn validate_item(item: ListItem, s: &str) -> Result<(), String> {
     // what is saved is what the confirmation showed: nothing invisible or reordering
-    if matches!(item, ListItem::Rule { .. } | ListItem::Directory)
-        && synthesis_harness::sanitize_for_display(s) != s
+    if matches!(
+        item,
+        ListItem::Rule { .. } | ListItem::Directory | ListItem::Command
+    ) && (s.chars().any(char::is_control) || synthesis_harness::sanitize_for_display(s) != s)
     {
         return Err("it has invisible or control characters".into());
     }
     match item {
+        ListItem::Command => {
+            let ok = !s.trim().is_empty() && s.len() <= 4096;
+            ok.then_some(())
+                .ok_or_else(|| "a line of up to 4096 bytes".into())
+        }
         ListItem::EnvName => {
             let mut c = s.chars();
             let ok = s.len() <= 200

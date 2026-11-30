@@ -19,6 +19,7 @@ use serde_json::{Map, Value};
 use synthesis_browser::profile::{self, DONE_FILE, WAITING_FILE};
 use synthesis_browser::secret::{SecretSpec, Source, origin_allowed, parse_secrets, resolve};
 use synthesis_config::Env;
+use synthesis_config::secrets::Secrets;
 use synthesis_events::Event;
 use synthesis_harness::{
     Approval, ApprovalDecision, ApprovalRequest, Approver, EventSink, Scope, sanitize_for_display,
@@ -41,6 +42,8 @@ pub struct BrowserSettings {
     pub headed: Option<bool>,
     pub approved_profiles: BTreeSet<String>,
     pub approved_secrets: BTreeSet<(String, String)>,
+    /// `synt.browser.path`: the browser to start, an absolute path.
+    pub path: Option<std::path::PathBuf>,
     pub warnings: Vec<String>,
 }
 
@@ -72,6 +75,14 @@ pub fn parse_settings(raw: &Map<String, Value>) -> BrowserSettings {
     s.allow_unsandboxed = raw.get("allow_unsandboxed") == Some(&Value::Bool(true));
     s.allow_with_mcp = raw.get("allow_with_mcp") == Some(&Value::Bool(true));
     s.headed = raw.get("headed").and_then(Value::as_bool);
+    if let Some(v) = raw.get("path") {
+        match v.as_str().map(std::path::PathBuf::from) {
+            Some(p) if p.is_absolute() => s.path = Some(p),
+            _ => s
+                .warnings
+                .push("synt.browser.path must be an absolute path, ignored".into()),
+        }
+    }
     // Pre-approval for runs nobody can answer: named profiles, and (secret, origin) pairs that the
     // secret is already bound to.
     if let Some(a) = raw.get("approved").and_then(Value::as_object) {
@@ -124,19 +135,19 @@ impl BrowserSettings {
     /// Values of the secrets that resolve right now and are long enough to mask by content, for
     /// exact-value masking in events, the transcript and the session database (4-7 characters match whole tokens only). A secret that is
     /// unset now is simply not masked there (its value is masked in page captures when typed).
-    pub fn values(&self, env: &Env) -> Vec<String> {
+    pub fn values(&self, env: &Env, saved: Option<&Secrets>) -> Vec<String> {
         self.secrets
             .iter()
-            .filter_map(|(n, s)| resolve(n, s, env).ok())
+            .filter_map(|(n, s)| resolve(n, s, env, saved).ok())
             .filter(|v| v.chars().count() >= 4)
             .collect()
     }
 
     /// Names of the secrets that resolve to a value under 4 characters: nothing can mask those.
-    pub fn unprotectable(&self, env: &Env) -> Vec<&str> {
+    pub fn unprotectable(&self, env: &Env, saved: Option<&Secrets>) -> Vec<&str> {
         self.secrets
             .iter()
-            .filter(|(n, s)| resolve(n, s, env).is_ok_and(|v| v.chars().count() < 4))
+            .filter(|(n, s)| resolve(n, s, env, saved).is_ok_and(|v| v.chars().count() < 4))
             .map(|(n, _)| n.as_str())
             .collect()
     }
@@ -147,14 +158,19 @@ impl BrowserSettings {
             .values()
             .filter_map(|s| match &s.source {
                 Source::File(p) => Some(p.clone()),
-                Source::Env(_) => None,
+                Source::Env(_) | Source::Saved(_) => None,
             })
             .collect()
     }
 
     /// Whether anything credential-like exists that commands outside the sandbox could read.
     pub fn holds_credentials(&self, home: &Path) -> bool {
-        profile_count(home) > 0 || !self.secret_files().is_empty()
+        profile_count(home) > 0
+            || !self.secret_files().is_empty()
+            || self
+                .secrets
+                .values()
+                .any(|s| matches!(s.source, Source::Saved(_)))
     }
 
     /// `sandboxed`: the agent's commands are confined (`--sandbox enforce` with a working
@@ -174,6 +190,8 @@ impl BrowserSettings {
             profile_domains: self.profile_domains,
             login_timeout: self.login_timeout,
             process_env: Some(env.clone()),
+            saved: Some(Secrets::open(home)),
+            executable: self.path,
             sandboxed,
             allow_unsandboxed: self.allow_unsandboxed,
             mcp_stdio,
@@ -893,6 +911,22 @@ mod tests {
     }
 
     #[test]
+    fn the_browser_path_must_be_absolute_and_a_saved_login_counts_as_a_credential() {
+        let abs = if cfg!(windows) {
+            "C:\\b\\chrome.exe"
+        } else {
+            "/opt/b/chrome"
+        };
+        let s = parse_settings(json!({"path": abs}).as_object().unwrap());
+        assert_eq!(s.path.as_deref(), Some(Path::new(abs)));
+        let s = parse_settings(json!({"path": "chrome"}).as_object().unwrap());
+        assert!(s.path.is_none() && s.warnings.len() == 1);
+        let saved = json!({"secrets": {"a": {"source": "{secret:browser/a}", "origins": ["https://a.com"]}}});
+        let home = tempfile::tempdir().unwrap();
+        assert!(parse_settings(saved.as_object().unwrap()).holds_credentials(home.path()));
+    }
+
+    #[test]
     fn settings_parse_clamp_and_approvals() {
         let raw = json!({
             "secrets": {"ok": {"source": "{env:SYNT_A_PASSWORD}", "origins": ["https://a.com"]}, "bad": {}},
@@ -925,18 +959,21 @@ mod tests {
         );
         assert_eq!(s.warnings.len(), 5, "{:?}", s.warnings);
         let e = Env::from_pairs([("SYNT_A_PASSWORD", "hunter2-xyz")]);
-        assert_eq!(s.values(&e), ["hunter2-xyz"]);
+        assert_eq!(s.values(&e, None), ["hunter2-xyz"]);
         let short = Env::from_pairs([("SYNT_A_PASSWORD", "abc")]);
-        assert!(s.values(&short).is_empty(), "too short to mask by content");
-        assert_eq!(s.unprotectable(&short), ["ok"]);
+        assert!(
+            s.values(&short, None).is_empty(),
+            "too short to mask by content"
+        );
+        assert_eq!(s.unprotectable(&short, None), ["ok"]);
         let four = Env::from_pairs([("SYNT_A_PASSWORD", "abcd")]);
         assert_eq!(
-            s.values(&four),
+            s.values(&four, None),
             ["abcd"],
             "4-7 characters match whole tokens"
         );
-        assert!(s.unprotectable(&four).is_empty());
-        assert!(s.values(&Env::default()).is_empty());
+        assert!(s.unprotectable(&four, None).is_empty());
+        assert!(s.values(&Env::default(), None).is_empty());
         assert!(!parse_settings(&Map::new()).allow_unsandboxed);
     }
 
@@ -973,7 +1010,7 @@ mod tests {
         let s = parse_settings(raw.as_object().unwrap());
         let env = Env::from_pairs([("SYNT_A_PASSWORD", "Zq9-hunter2/S3CRET")]);
         let out = Buf::default();
-        let sink = EventSink::new(out.clone(), "s", s.values(&env));
+        let sink = EventSink::new(out.clone(), "s", s.values(&env, None));
         for text in [
             "typed Zq9-hunter2/S3CRET here",
             "tool output {\"v\":\"Zq9-hunter2/S3CRET\"}",

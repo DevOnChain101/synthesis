@@ -61,6 +61,8 @@ No display: on Linux without `DISPLAY` and `WAYLAND_DISPLAY` (SSH, CI, container
 | Key | Meaning |
 |---|---|
 | `secrets.<name>.source` | `{env:SYNT_X}`: a `SYNT_*` variable whose name contains KEY, TOKEN, SECRET, PASSWORD, CREDENTIAL, AUTH, PRIVATE, SESSION or COOKIE as a segment (so `Env::child_env` never hands it to commands the agent runs). Read from the process environment through `Env` at call time. `{file:/abs/path}`: absolute, a regular file, not a symlink, on unix mode must not allow group/other access (`chmod 600`), at most 4096 bytes, one trailing newline removed. Missing or empty = error naming the source, never the value. |
+| `secrets.<name>.source` (saved) | `{secret:browser/<name>}`, written by the desktop Settings when a value is pasted: the value is in the key store (docs/SECURITY.md "Saved API keys"), bound to this name, these origins and the field kind; any change of them needs the value again. At least 8 characters. |
+| `path` | Absolute path of the browser to start. `SYNT_BROWSER_PATH` wins; a path inside the workspace is ignored with a warning. |
 | `secrets.<name>.origins` | Non-empty list of exact origins (scheme + host + port; https, or http on loopback; no path). |
 | `secrets.<name>.field_kind` | `password` (only into `type=password`), `username` or `totp` (never into `type=password`). Omitted: any text field. |
 | `profiles.<name>.allow_domains` | Extra domains (and subdomains) the headless browser may navigate to on that profile. |

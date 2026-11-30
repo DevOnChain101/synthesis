@@ -234,13 +234,14 @@ fn sensitive_keys_need_confirmation_and_some_are_never_editable() {
     assert!(!f.user().exists());
     st.set_confirmed("synt.shell.user_commands_unsandboxed", json!(true))
         .unwrap();
-    for k in [
-        "hooks",
-        "synt.mcp.servers",
-        "enableAllProjectMcpServers",
-        "synt.browser.secrets",
-        "synt.verification.checks",
-    ] {
+    // written by their own editors, never as one value
+    for k in ["hooks", "synt.verification.checks", "synt.notify.command"] {
+        assert!(
+            matches!(st.set(k, json!([])), Err(SetError::NotEditable { .. })),
+            "{k}"
+        );
+    }
+    for k in ["synt.mcp.servers", "enableAllProjectMcpServers"] {
         assert!(
             matches!(st.set(k, json!([])), Err(SetError::NotEditable { .. })),
             "{k}"
@@ -361,7 +362,7 @@ fn every_key_belongs_to_a_named_group_of_its_tab() {
         let mut uniq = groups.clone();
         uniq.sort();
         uniq.dedup();
-        assert!(uniq.len() <= 7, "{sec:?}: {uniq:?}");
+        assert!(uniq.len() <= 11, "{sec:?}: {uniq:?}");
     }
 }
 

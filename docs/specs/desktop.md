@@ -462,7 +462,7 @@ appearance and has no backend key (the desktop owns it). The sections below are 
 **Crate.** Pure data, no UI dependency. Separate from `synthesis-settings` because it reuses the validators of
 `synthesis-harness` (`AutoCompact`, `ToolSearchMode`, `ShellSettings`), and the harness depends on `synthesis-settings`.
 - `SettingsSchema::new()`: `Field { key (dotted path), section, label, kind (Bool | Enum | Int{min,max} | Float{min,max} |
-  Percent{min,max} (a slider) | List | ReadOnly), default, help, scope (UserOnly | Layered | Tighten), restart, edit (Yes | Confirm(reason) | No(reason)) }`.
+  Percent{min,max} (a slider) | List | Choices | Program | Editor (its own editor, `SettingsStore::commit`) | ReadOnly), default, help, scope (UserOnly | Layered | Tighten), restart, edit (Yes | Confirm(reason) | No(reason)) }`.
 - `SettingsStore::open(&LoadContext, ProjectTrust, managed_path, --settings file)`: `entries` (value in force, `Origin`
   Default/User/Project/Local/Flag/Managed, the USER file's own value, and the layers that hold the key but may not set it, each
   with the reason), plus the loader's `diagnostics` and `errors`.
@@ -491,7 +491,7 @@ also set it. Restart: a running session keeps the old value. Editable = the UI m
 | `synt.budget.max_verify_attempts` | EXECUTION | layered (project if trusted) | yes | yes |
 | `synt.verification.max_attempts` | EXECUTION | layered (project if trusted) | yes | yes |
 | `synt.verification.inferred_only` | EXECUTION | layered (project if trusted) | yes | yes, after confirm: allow_passed lets inferred checks alone mark a task passed |
-| `synt.verification.checks` | EXECUTION | layered (project if trusted) | yes | no: each check is a shell command the verifier runs; edit settings.json by hand |
+| `synt.verification.checks` | EXECUTION | layered (project if trusted) | yes | check editor; every save and removal asks |
 | `synt.context.auto_compact` | EXECUTION | user file only | yes | yes |
 | `synt.context.auto_compact_threshold` | EXECUTION | user file only | yes | yes |
 | `synt.shell.user_commands_model_turn` | EXECUTION | user file only | yes | yes |
@@ -499,12 +499,17 @@ also set it. Restart: a running session keeps the old value. Editable = the UI m
 | `synt.modelInfo.fetch` | EXECUTION | user file only | yes | yes |
 | `synt.compat.write_node_transcripts` | EXECUTION | layered (project if trusted) | yes | yes |
 | `synt.browser.login_timeout_sec` | EXECUTION | user file only | yes | yes |
-| `synt.browser.allow_unsandboxed` | EXECUTION | user file only | yes | no: turns the browser sandbox off; edit settings.json by hand |
-| `synt.browser.secrets` | EXECUTION | user file only | yes | no: references to credentials; edit settings.json by hand ({env:} / {file:} only) |
-| `synt.browser.profiles` | EXECUTION | user file only | yes | no: decides which domains a login may browse; edit settings.json by hand |
-| `synt.browser.approved` | EXECUTION | user file only | yes | no: pre-approves logins for unattended runs; edit settings.json by hand |
-| `synt.pricing` | EXECUTION | user file only | yes | no: a table keyed by provider/model; edit settings.json by hand |
-| `env` | EXECUTION | layered (project if trusted) | yes | no: variables for Bash, hooks and verification; secret-shaped names are refused by the loader, edit settings.json by hand |
+| `synt.browser.allow_unsandboxed`, `.allow_with_mcp` | EXECUTION | user file only | yes | yes, after confirm |
+| `synt.browser.path` | EXECUTION | user file only | yes | absolute program path outside the workspace, after confirm; `SYNT_BROWSER_PATH` wins |
+| `synt.browser.secrets` | EXECUTION | user file only | yes | login editor: pasted value (key store) or `{env:}` / `{file:}` reference, origins, field kind; asks |
+| `synt.browser.profiles` | EXECUTION | user file only | yes | extra domains per profile; saving asks |
+| `synt.browser.approved` | EXECUTION | user file only | yes | per login origin and per profile; adding asks |
+| `synt.pricing` | EXECUTION | user file only | yes | price editor in Models & providers, after confirm |
+| `env` | EXECUTION | layered (project if trusted) | yes | name / value editor; every change asks; secret-shaped names and PATH or loader values pointing into the workspace are refused; a managed variable is locked |
+| `synt.orchestrator.{max_parallel_workers,max_attempts_per_work_item,max_cost_usd,attempt.*,worktree_retention_days,decision_expiry_hours,idle_exit_minutes,planner.*}` | EXECUTION | user and managed | yes | yes; every change and reset asks (also `max_turns`, `max_tokens`) |
+| `synt.conductor.{model,max_cost_usd,session_max_cost_usd,max_sessions,confirm}` | EXECUTION | user and managed | yes | yes; every change and reset asks (`close` and `message_worker` are never offered) |
+| `synt.notify.{kind,command,timeout_secs,network,include_text}` | EXECUTION | user and managed (managed replaces the block) | yes | one form, saved whole after confirm; turning off does not ask |
+| `synt.worktree.{gitPath,submodules}` | EXECUTION | user and managed | yes | yes, after confirm; `gitPath` outside the workspace |
 | `permissions.defaultMode` | GUARDS | layered (project may tighten) | yes | yes, after confirm: a mode other than default changes what runs without asking |
 | `permissions.blockReadsOutsideWorkingDirectories` | GUARDS | user and managed | yes | yes, after confirm: turning this off lets the agent read outside the workspace |
 | `permissions.allow` | GUARDS | layered (project if trusted) | yes | rule editor; adding asks and shows the exact rule |
@@ -512,7 +517,7 @@ also set it. Restart: a running session keeps the old value. Editable = the UI m
 | `permissions.ask` | GUARDS | layered (project may tighten) | yes | rule editor; removing asks |
 | `permissions.additionalDirectories` | GUARDS | layered (project if trusted) | yes | folder list with the system picker; adding asks and shows the resolved path |
 | `autoMode.{environment,allow,soft_deny,hard_deny,classifyAllShell,useAutoModeDuringPlan,model}` | GUARDS | user and managed (a managed `autoMode` object locks all seven) | yes | yes; every change asks |
-| `hooks` | HOOKS | layered (project if trusted) | yes | no: hooks are commands run with your privileges; edit settings.json by hand |
+| `hooks` | HOOKS | layered (project if trusted) | yes | hook editor; add, edit and remove ask with the exact command; other files' hooks are shown only |
 | `disableAllHooks` | HOOKS | layered (project if trusted) | yes | yes, after confirm: this also switches off hooks you rely on as safeguards |
 | `synt.mcp.toolSearch` | MCP | user file only | yes | yes |
 | `synt.mcp.env_passthrough` | MCP | user file only | yes | list of variable names; adding asks |
@@ -520,7 +525,7 @@ also set it. Restart: a running session keeps the old value. Editable = the UI m
 | `enabledMcpjsonServers` | MCP | user and managed | yes | "Approve..." under Project servers (shows the exact definition, saved as `NAME@HASH`); remove to revoke |
 | `enableAllProjectMcpServers` | MCP | layered (project if trusted) | yes | no: the engine does not read it |
 | `disabledMcpjsonServers` | MCP | layered (project may tighten) | yes | yes; removing asks |
-| `synt.peers` | SUB-AGENTS | user file only | yes | no: messaging between sessions (off by default); edit settings.json by hand |
+| `synt.peers.*` (20 keys) | SUB-AGENTS | user file only | yes | one control each; every widening change and every reset asks |
 | `synt.tui.logo` | INTERFACE | user file only | no | yes |
 | `synt.tui.show_thinking` | INTERFACE | user file only | no | yes |
 | `synt.tui.verbose` | INTERFACE | user file only | no | yes |
@@ -535,8 +540,19 @@ also set it. Restart: a running session keeps the old value. Editable = the UI m
 | `synt.tui.copy_on_select` | INTERFACE | user file only | no | yes |
 | `synt.tui.panels.{session,mcp,tools,activity,status,tokens,topology,usage}` | INTERFACE | user file only | no | yes |
 
-Why the "no" keys: hooks and verification checks run commands; browser secrets/profiles/pre-approvals are credential adjacent. A
-managed file that sets a key locks it (`Locked`), except the lists every layer adds to (below).
+A managed file that sets a key locks it (`Locked`), except the lists every layer adds to (below). The remaining "no" key is
+`enableAllProjectMcpServers`, which the engine does not read; `claude.readUserConfig` of `synt.json` is read by nothing and has a
+note under Advanced instead of a switch.
+
+**Editors** (`SettingsStore::question` / `commit`, `settings_view/editors_ui.rs`, `browser_ui.rs`). Hooks, required checks,
+notifications, browser logins, profiles, pre-approvals and `env` are changed one entry at a time in the USER file: the change names
+the entry as it was read (a changed one is refused), keeps unknown keys, and shows the exact text, one item a line, in a box that
+must be read to its end before the confirm button works. Nothing invisible, no credential-shaped word. Hooks, notify arguments,
+`env` PATH and loader values, `gitPath` and `browser.path` refuse files of the workspace (project root, session folder, additional
+directories, links followed). Hook commands are checked as text: variables, substitutions and tools such as `npm` or `make` can
+still reach project code, and the question says so. A pasted login value is saved as `browser/<name>` in the key store, bound to
+the login's origins and field kind, only after the confirm (a second one for the unencrypted file); it is never shown. Removing a
+login deletes its value and approvals; changing its origins needs the value again.
 
 **MCP section** (`settings_view/mcp_ui.rs`, `synthesis_app::mcp_cfg`). Lists the user `synt.json` servers (turn on or off, edit,
 remove with their saved keys), an editor (name, stdio / http / sse, program and one argument per line or URL, plain env or headers,
@@ -601,7 +617,7 @@ and blur are `synt.tui.opacity` / `synt.tui.blur`).
 and a click on the backdrop close it. It is a centred panel over the TUI view (not a view of its own): at most 960 x 720, a
 16 px margin to the window. A left list holds the sections (Models & providers, Permissions, Sandbox & network, Hooks, MCP,
 Memory, Execution, Browser, Super Agent, Sessions & peers, Interface, Appearance, Instructions & skills, Advanced; `nav.rs`;
-the list is one focus stop, Up/Down or Cmd/Ctrl+`[` `]` step through it); Notifications appears with its settings. A search shows
+the list is one focus stop, Up/Down or Cmd/Ctrl+`[` `]` step through it); Notifications sits after Sessions & peers. A search shows
 the matching rows and editors of every section. Advanced has "Open settings.json" / "Open synt.json" (a missing file is started
 empty) and "Reveal folder" (optional; the files are read again when the window is focused; "Open" is only for plain,
 non-executable `.md` / `.json` files that are not links, else the file is revealed), the doctor checks with "Run again",
@@ -610,7 +626,7 @@ and the WSL rows. Each row shows the value, where it comes from
 error of a refused edit, and when it applies: `applies now` (panels, thinking, verbose rows, motion, opacity, blur), `applies to the next
 session` with a banner and a working **Restart session** button (a fresh session in the same folder, which reads the files again), or
 `CLI only` (logo, expanded diffs, queue lines, mouse capture, copy on select: the desktop view has nothing to apply). Keys that
-widen what the agent may do stay read-only with the reason; the only API key and secret fields are in Models & providers (ADR-011 amendment 1). Every write goes through
+widen what the agent may do ask first; secret fields are only in Models & providers, MCP and Browser (ADR-011 amendment 1). Every write goes through
 `SettingsStore` (atomic, USER `settings.json`, every other key kept). While the popup is open the TUI view is not `shown`, so it never
 answers a pending approval (the title bar keeps the red "approval needed", a click on it returns to the TUI view).
 

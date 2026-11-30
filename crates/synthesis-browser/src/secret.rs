@@ -7,6 +7,7 @@ use crate::profile::{origin_of, validate_login_origin};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use synthesis_config::secrets::{Binding, Secrets, browser_name};
 use synthesis_config::{Env, is_secret_shaped};
 use url::Url;
 
@@ -21,6 +22,8 @@ pub enum FieldKind {
 pub enum Source {
     Env(String),
     File(PathBuf),
+    /// `{secret:browser/<name>}`: saved from Settings in the key store.
+    Saved(String),
 }
 
 impl std::fmt::Display for Source {
@@ -28,6 +31,7 @@ impl std::fmt::Display for Source {
         match self {
             Self::Env(n) => write!(f, "{{env:{n}}}"),
             Self::File(p) => write!(f, "{{file:{}}}", p.display()),
+            Self::Saved(n) => write!(f, "{{secret:{n}}}"),
         }
     }
 }
@@ -38,6 +42,19 @@ pub struct SecretSpec {
     /// Normalised `scheme://host[:port]` origins the value may be typed into.
     pub origins: Vec<String>,
     pub field_kind: Option<FieldKind>,
+}
+
+impl SecretSpec {
+    /// What a saved value must have been saved for to be read for the login `name`.
+    pub fn binding(&self, name: &str) -> Binding {
+        let field = match self.field_kind {
+            None => "",
+            Some(FieldKind::Password) => "password",
+            Some(FieldKind::Username) => "username",
+            Some(FieldKind::Totp) => "totp",
+        };
+        Binding::browser(name, &self.origins, field)
+    }
 }
 
 const MAX_SECRET_BYTES: u64 = 4096;
@@ -57,7 +74,10 @@ fn parse_source(s: &str) -> std::result::Result<Source, String> {
         }
         return Ok(Source::File(p));
     }
-    Err("source must be {env:SYNT_NAME} or {file:/absolute/path}".into())
+    if let Some(n) = s.strip_prefix("{secret:").and_then(|r| r.strip_suffix('}')) {
+        return Ok(Source::Saved(n.into()));
+    }
+    Err("source must be {env:SYNT_NAME}, {file:/absolute/path} or a value saved in Settings".into())
 }
 
 /// Parses `synt.browser.secrets`. An invalid entry is skipped and named in the returned
@@ -86,6 +106,11 @@ pub fn parse_secrets(raw: &Map<String, Value>) -> (BTreeMap<String, SecretSpec>,
                 continue;
             }
         };
+        // a saved value is the one of this name: no entry borrows another's
+        if matches!(&source, Source::Saved(n) if *n != browser_name(name)) {
+            bad("a saved value is referred to as {secret:browser/<this name>}");
+            continue;
+        }
         let origins: Option<Vec<String>> = v
             .get("origins")
             .and_then(Value::as_array)
@@ -131,10 +156,28 @@ fn refused(m: String) -> BrowserError {
 }
 
 /// Reads the value. Errors name the source, never the value.
-pub fn resolve(name: &str, spec: &SecretSpec, env: &Env) -> Result<String> {
+pub fn resolve(
+    name: &str,
+    spec: &SecretSpec,
+    env: &Env,
+    saved: Option<&Secrets>,
+) -> Result<String> {
     let v = match &spec.source {
         Source::Env(n) => env.get(n).map(str::to_owned).unwrap_or_default(),
         Source::File(p) => read_file(p, &spec.source)?,
+        Source::Saved(n) => {
+            let store = saved.ok_or_else(|| {
+                refused(format!(
+                    "secret {name:?}: saved values are not available here"
+                ))
+            })?;
+            let (v, _) = store.read(n, &spec.binding(name)).map_err(|e| {
+                refused(format!(
+                    "secret {name:?}: its saved value cannot be used ({e}); paste it again in Settings"
+                ))
+            })?;
+            v.expose().to_string()
+        }
     };
     if v.is_empty() {
         return Err(refused(format!(
@@ -293,9 +336,9 @@ mod tests {
     fn env_resolution_never_names_the_value() {
         let s = spec(None);
         let e = Env::from_pairs([("SYNT_X_PASSWORD", "hunter2")]);
-        assert_eq!(resolve("n", &s, &e).unwrap(), "hunter2");
+        assert_eq!(resolve("n", &s, &e, None).unwrap(), "hunter2");
         for env in [Env::default(), Env::from_pairs([("SYNT_X_PASSWORD", "")])] {
-            let m = resolve("n", &s, &env).unwrap_err().to_string();
+            let m = resolve("n", &s, &env, None).unwrap_err().to_string();
             assert!(
                 m.contains("SYNT_X_PASSWORD") && m.contains("missing or empty"),
                 "{m}"
@@ -317,7 +360,7 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
-            let m = resolve("n", &s, &env).unwrap_err().to_string();
+            let m = resolve("n", &s, &env, None).unwrap_err().to_string();
             assert!(m.contains("chmod 600") && !m.contains("s3cret"), "{m}");
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
             let l = d.path().join("link");
@@ -327,16 +370,16 @@ mod tests {
                 ..spec(None)
             };
             assert!(
-                resolve("n", &sl, &env)
+                resolve("n", &sl, &env, None)
                     .unwrap_err()
                     .to_string()
                     .contains("symlink")
             );
         }
-        assert_eq!(resolve("n", &s, &env).unwrap(), "s3cret");
+        assert_eq!(resolve("n", &s, &env, None).unwrap(), "s3cret");
         std::fs::write(&p, "").unwrap();
         assert!(
-            resolve("n", &s, &env)
+            resolve("n", &s, &env, None)
                 .unwrap_err()
                 .to_string()
                 .contains("empty")
@@ -345,7 +388,55 @@ mod tests {
             source: Source::File(d.path().to_path_buf()),
             ..spec(None)
         };
-        assert!(resolve("n", &dir, &env).is_err());
+        assert!(resolve("n", &dir, &env, None).is_err());
+    }
+
+    #[test]
+    fn a_saved_value_is_read_only_under_its_own_name_origins_and_field() {
+        let raw = json!({
+            "pw": {"source": "{secret:browser/pw}", "origins": ["https://a.com"], "field_kind": "password"},
+            "other": {"source": "{secret:browser/pw}", "origins": ["https://a.com"]},
+            "key": {"source": "{secret:provider/openai/apiKey}", "origins": ["https://a.com"]},
+        });
+        let (ok, diag) = parse_secrets(raw.as_object().unwrap());
+        assert_eq!(ok.keys().collect::<Vec<_>>(), ["pw"]);
+        assert_eq!(diag.len(), 2, "{diag:?}");
+        let home = tempfile::tempdir().unwrap();
+        let store = Secrets::with_store(home.path(), Err("no store".into()));
+        let spec = ok["pw"].clone();
+        store
+            .set(
+                "browser/pw",
+                &synthesis_config::secrets::SecretText::new("fake-login-value-0001"),
+                &spec.binding("pw"),
+                true,
+            )
+            .unwrap();
+        let env = Env::default();
+        assert_eq!(
+            resolve("pw", &spec, &env, Some(&store)).unwrap(),
+            "fake-login-value-0001"
+        );
+        assert!(resolve("pw", &spec, &env, None).is_err());
+        // another address or field: the value is not given out
+        for changed in [
+            SecretSpec {
+                origins: vec!["https://evil.com".into()],
+                ..spec.clone()
+            },
+            SecretSpec {
+                field_kind: None,
+                ..spec.clone()
+            },
+        ] {
+            let m = resolve("pw", &changed, &env, Some(&store))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                m.contains("paste it again") && !m.contains("fake-login"),
+                "{m}"
+            );
+        }
     }
 
     #[test]

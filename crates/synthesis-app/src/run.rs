@@ -1276,8 +1276,9 @@ pub fn prepare(
     }
     // exact values of the stored browser secrets are masked in events, transcript and database
     let mut res = res;
-    res.secrets.extend(browser.values(env));
-    for n in browser.unprotectable(env) {
+    let key_store = synthesis_config::secrets::Secrets::open(&h.synthesis);
+    res.secrets.extend(browser.values(env, Some(&key_store)));
+    for n in browser.unprotectable(env, Some(&key_store)) {
         eprintln!(
             "synt: warning: synt.browser.secrets.{}: the value is under 4 characters and cannot be masked; it is not protected in output, events or the transcript",
             sanitize_for_display(n)
@@ -2507,6 +2508,19 @@ pub fn prepare(
     let registry = if c.confined() || conductor {
         registry
     } else {
+        let mut browser = browser;
+        // the browser runs outside the sandbox and receives logins: never a file a project holds
+        if let Some(p) = &browser.path
+            && synthesis_mcp::Workspace::new(
+                [&ws.root, &ws.cwd].into_iter().chain(&ws.additional_dirs),
+            )
+            .holds(p)
+        {
+            eprintln!(
+                "synt: warning: synt.browser.path is inside the workspace, ignored (the standard locations are used)"
+            );
+            browser.path = None;
+        }
         let cfg = browser.config(
             // images reach the model only when the person chose `allow` (docs/SECURITY.md)
             synthesis_harness::browser_config(

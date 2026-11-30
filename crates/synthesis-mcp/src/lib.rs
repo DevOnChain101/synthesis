@@ -7,6 +7,7 @@ mod manager;
 mod naming;
 mod result;
 mod sse;
+pub use isolate::Workspace;
 pub use reqwest::Url;
 pub use sse::check_remote_url;
 mod ws;
