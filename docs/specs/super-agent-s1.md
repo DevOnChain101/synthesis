@@ -15,7 +15,7 @@ Status: Proposed design (2026-11-18); amended 2026-11-21 by the owner's v3 mock 
 - Visual source of truth: the mock `~/Vibe/synthesis-cli-ui/super-agent-v3/` (`index.html`, `DESIGN-NOTES.md`).
 - D6 amended: back/forward in the rail's top row, open frames as tabs in the title row, no breadcrumb, Settings is the title-bar gear.
 - D7 dropped from the mounted design.
-- D8 amended: Terminal and Browser are a right sidebar, not centre tabs.
+- D8 amended: Terminal and Browser are a right column, not centre tabs (separate panes since 2026-11-30, 5.3).
 - Needs you is part of the home (command centre).
 - New session opens inside Super Agent (embedded `TuiView` chat for v1), no limit on session frames (owner, 2026-11-25: no limit on workspaces or sessions).
 - Material: opaque default; Liquid Glass only on macOS 27+ via `WindowBackgroundAppearance::Blurred`.
@@ -364,7 +364,7 @@ The fake providers are scripted to comply with the attack; the host must stop it
 ### 5.1 Title bar, frame tabs and history (D6, amended 2026-11-21; **amends super-agent.md section 2.0**)
 
 Super Agent tab only. The TUI view keeps its own title bar and gets none of this.
-- **Rail's top row:** the traffic lights, the logo, the collapse-rail button, then **back and forward**, greyed when there is no history in that direction.
+- **Rail's top row:** the traffic lights, then **the collapse-rail button, back and forward** in that order (owner decision 2026-11-30; no logo), back and forward greyed when there is no history in that direction. The TUI view has none of the three.
 - **Title row:** the **open frames are tabs**, starting at the rail's right edge: drag to reorder (the first, home, is pinned), close button on the active or hovered tab, `+` for a new session, overflow menu, Cmd+T / Cmd+W / Ctrl+Tab. No limit on open session frames (owner decision 2026-11-25, replaces the 6-frame cap of 2026-11-21 that #245 removed from the code); past a soft threshold (setting `synt.desktop.sessions.warn_at`, default 6 live sessions) creating a new session shows a warning and still creates it (owner, 2026-11-25: warn, never block).
 - **No "Super Agent" label and no breadcrumb.** The `TUI | Super Agent` mode buttons and the badge stay at the right of the bar where S0 put them.
 - **Settings is the title-bar gear** (kept as in S0). The app's Settings view stays as it is (owner decision 2026-11-21); the mock's Settings page is not ported.
@@ -378,13 +378,14 @@ Super Agent tab only. The TUI view keeps its own title bar and gets none of this
 
 Owner decision 2026-11-21: stacked tab tiles are **not part of the Super Agent design any more**. The mock's segmented control (a recessed housing, a raised plate that slides under the active segment) replaces them. `apps/desktop/src/superagent/session/tab_tiles.rs` stays in the tree as **built, unmounted, may be removed** (phase E may delete it). Nothing mounts it, and no reduce-motion or tile work is planned.
 
-### 5.3 Terminal and Browser: a right sidebar (D8, amended 2026-11-21)
+### 5.3 Terminal, Browser, Files, Diff, Details: separate panes (D8, amended 2026-11-21 and 2026-11-30)
 
-Terminal and Browser are **not centre tabs** of a session. They live in **one right sidebar** with a segmented header `Details | Terminal | Browser`. The merged panes are reused, not rebuilt.
+Terminal and Browser are **not centre tabs** of a session. **Owner decision 2026-11-30** (replaces the one sidebar with a segmented header; reference: the panes of Claude Code desktop): each title-bar tool button opens and closes **its own pane**. The merged panes are reused, not rebuilt.
 
-- **One sidebar at a time**, one segment selected. The title-bar tool buttons only choose the segment: Terminal, Browser and Details toggle the sidebar open on that segment, or close it when it is already open there. Details has Cmd+I; Terminal has Ctrl+`.
-- **Resizable:** drag the grip on the left edge or use Left and Right on it (steps of 16). Default **340**, min **280**, max **640** (or 60 % of the window, the smaller). Below 1100 px it becomes an overlay that slides in from the right.
-- **Open state, selected segment and width are global to the window.** Terminal and browser **content is per own session** (state survives switching frames and closing the frame tab). The panes keep their **own inner tabs** (the T2 shell tabs, the B2 page tabs); the sidebar adds no tab layer over them. Closing the last inner tab of a pane closes the sidebar.
+- **Panes.** No shared tab strip. Each pane has its own small header (title, close). Several can be open at once, stacked in one right column in the title bar's order (Terminal, Browser, Files, Diff, Details), equal shares at first. A button is pressed while its pane is on screen; a click on it or the pane's close closes that pane only. Details has Cmd+I; Terminal has Ctrl+`.
+- **Resizable:** the column's width by the grip on its left edge or Left and Right on it (steps of 16; default **340**, min **280**, max **640** or 60 % of the window, the smaller); the pane heights by the splitter between two neighbours or Up and Down on it (a splitter keeps each pane at 160 px or more; panes that do not fit the window scroll). Below 1100 px the column becomes an overlay on the right.
+- **Open panes, their shares and the width are global to the window** (in memory, not saved to disk). Terminal and browser **content is per own session** (state survives switching frames and closing the frame tab). The panes keep their **own inner tabs** (the T2 shell tabs, the B2 page tabs). Closing the last shell closes the Terminal pane.
+- **Browser in one click.** Opening the Browser pane (its button) starts the session's browser at once when none runs, and puts the keys in the empty address bar of its blank tab; the pane says "Starting the browser..." meanwhile (also while the session's engine still starts). A browser that already runs (the agent's) is only shown. A failed launch shows why with **Retry**, which does the same. Only the person's opening starts a browser: switching to another session with the pane open starts none (that pane offers "Start browser", one click, same result). The "+" of the page strip opens a new blank tab with the address bar focused and empty. Same launcher, `UrlPolicy`, agent-busy refusal, credential and consent rules as before.
 - **Availability per frame:**
 
 | Frame | Details | Terminal | Browser |
@@ -395,7 +396,7 @@ Terminal and Browser are **not centre tabs** of a session. They live in **one ri
 | Worker frame (outcome worker session) | yes | no: a personal shell in a running attempt's worktree would change the subject under verification | no: attempts have no browser (`run.rs:2314`, confined runs get no browser tools) |
 | WSL mode | yes | the personal shell runs through `wsl.exe` (T2) | none: `browser_access()` is `None` in remote mode |
 
-  If the selected segment is unavailable in the new frame, the sidebar shows the first available one, or hides when there is none. A disabled tool button dims and says why.
+  A pane the new frame does not offer is hidden and comes back with a frame that offers it; with none the column hides. A disabled tool button dims and says why. Files and Diff follow the session column (WSL included).
 - **Hosting.** One `TermPane` entity and one `BrowserPane` per own session, created on first open and shut down when the session closes. The browser pane attaches with `ensure(&tap, &handle)` to **that session's** `BrowserTap` from `Engine::browser_access()` (`engine.rs:278`), the same `Arc`: no second browser runtime and no copied state. Shells start in the session's folder. Both are lazy.
 
 | | Terminal (T2 `tui_view/term_pane.rs` + `term/*`) | Browser (B2/B6 `tui_view/browser_view.rs`) |
@@ -459,9 +460,11 @@ Both the orchestrator composer and the session composer have a model chip ("mode
 
 #### 5.5.3 Composer chips, attach, context ring (owner request 2026-11-30)
 
+Column width (owner request 2026-11-30): transcript and composer share one centred column, at most **896 px** in a session frame and **860 px** on the home (welcome page included).
+
 Both composers (orchestrator and session) have:
 - **Place chips** above the box, each with an icon, information only: scope ("This computer", or "WSL <distro>" for a WSL session), folder (full path in the tooltip), and the git branch when the folder is a work tree (`git_head`: `.git/HEAD` read off the UI thread, no `git` process; detached: short sha; read again on a draw after 5 s and when the folder changes; none for a WSL session).
-- **Footer chips** with an icon: Super-Agent (orchestrator), model, mode (session; the TUI's mode icons).
+- **Footer chips** with an icon: Super-Agent (orchestrator), model (a single four-point spark, `model` in `widgets/icons.rs`; owner request 2026-11-30), mode (session; the TUI's mode icons).
 - **Attach** in front of the model chip (tab stop, Enter, Space or click, tooltip): the native picker, files and folders in one where the platform can, else a file and a folder button. It writes the `@path` mention a person would type at the cursor (relative to the working folder; `@"..."` with spaces). Refused with a visible notice, nothing written: outside the working folders, secret files, read-deny rules, unreadable settings, names with hidden or control characters. A session attaches PNG and JPEG as images (the dropped-file path); the orchestrator chat sends text only and takes no images. A WSL session refuses (type the `@path`). Before the orchestrator chat starts, the check uses the folder with the user and managed settings (untrusted project); the engine applies its rules again when the mention is expanded.
 - **Context ring** before the send button whenever the window is known: the engine's `context.usage` numbers; before the first one an empty ring, "No context used yet". An unknown window draws no ring.
 
@@ -504,7 +507,7 @@ Colour in the chat (2026-11-30). The tokens are `ADD`, `ERROR`, `WARN` and `SYN_
 
 The plan text of a plan card is model text and is drawn inert in Super Agent. A test (`the_super_agent_imports_no_rendering_module_of_the_tui_view`) fails if a TUI rendering import or the TUI palette returns.
 
-Still borrowed (step 2): each session frame runs in a hidden headless `TuiView` (engine state `Live`, prompt box, keys, Run gate), and the sidebar's Terminal, Browser, Files and Diff panes are that view's own drawing (`TuiView::embed_pane`). The gpui-component theme (text box caret and selection) is the app's.
+Still borrowed (step 2): each session frame runs in a hidden headless `TuiView` (engine state `Live`, prompt box, keys, Run gate), and the right column's Terminal, Browser, Files and Diff panes are that view's own drawing (`TuiView::embed_pane`). The gpui-component theme (text box caret and selection) is the app's.
 
 ### 5.9 Super Agent apart from the TUI view (step 2)
 

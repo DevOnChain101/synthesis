@@ -230,7 +230,7 @@ one place the chat departs from it, and only inside a message with a fence): eac
 strong; the diff tab's colours) and TEXT (Copy). Classification is pure (`synthesis-view/src/codeblock.rs`, shared by the
 TUI view, the Super Agent session chats and the conductor chat, which has Copy only): a shell label, or an unlabelled block
 whose every line looks like a shell command; an agent's `/slash` command and prose stay text. Run in terminal types the
-command into the person's shell (TUI view: Terminal tab; Super Agent session: the sidebar Terminal segment) only from a
+command into the person's shell (TUI view: Terminal tab; Super Agent session: the Terminal pane) only from a
 real single mouse click, 400 ms after the block was drawn whole, never while the message streams; Run
 always asks for approval (owner decision 2026-11-24, "Run asks for approval, and only then runs"): the first click only
 arms it and turns the button into the approval control ("Approve and run", "Approve and run N lines", "Approve: risky
