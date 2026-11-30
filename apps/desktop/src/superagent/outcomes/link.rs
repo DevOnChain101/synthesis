@@ -19,11 +19,12 @@ use synthesis_core::outcome::ContractKind;
 use synthesis_session::outcome::{CommandState, Surface};
 use synthesis_view::outcomes::{
     AttemptView, BudgetView, CommandReply, CriteriaView, DecisionCard, InspectorContent,
-    InspectorTab, MessageRow, OverviewTab, Queue, Record, is_hex, valid_alt_id,
+    InspectorTab, MessageRow, OverviewTab, Queue, Record, is_hex, ts_ms, valid_alt_id,
 };
 
 use super::form::{DiffView, Review, Submit};
-use super::model::{Detail, Item, QueueData, Screen, Tap};
+use super::model::{Detail, Held, Item, QueueData, Screen, Tap};
+use crate::live::now_ms;
 
 /// How long without a hint before the worker looks again.
 const POLL: Duration = Duration::from_secs(20);
@@ -42,6 +43,132 @@ const MAX_HISTORY: usize = 20;
 const HISTORY_TAIL: usize = 20;
 /// How long a queued answer is followed.
 const SETTLE: Duration = Duration::from_secs(5);
+/// How often a held answer is looked at (which also redraws its countdown).
+const HELD_POLL: Duration = Duration::from_millis(500);
+/// How long the toast says what became of an answer.
+const HELD_SHOWN_MS: i64 = 3_000;
+
+/// The held answers of this link. It outlives a connection: a held answer is followed again after a
+/// reconnect.
+#[derive(Default)]
+pub(super) struct Holds {
+    /// The engine has `approvals_undo`.
+    pub feature: bool,
+    /// What to ask for, from the last queue read (the server's policy; 0: no hold).
+    pub ms: u64,
+    list: Vec<Held>,
+}
+
+impl Holds {
+    /// `r` is the reply to a command just sent: whether it is being held, and then it is followed.
+    fn take(&self, r: &CommandReply, outcome: &str, decision: Option<&str>) -> Option<Held> {
+        if self.ms == 0 || r.state != CommandState::Queued {
+            return None;
+        }
+        let said = r.result.get("held_until").and_then(Value::as_str);
+        Some(Held {
+            outcome: outcome.into(),
+            key: r.idempotency_key.clone(),
+            decision: decision.map(Into::into),
+            until_ms: said
+                .and_then(ts_ms)
+                .unwrap_or_else(|| now_ms() + self.ms as i64),
+            undo: false,
+            note: None,
+            done: None,
+            applied: false,
+        })
+    }
+
+    fn add(&mut self, h: Held, out: &UnboundedSender<Msg>) {
+        self.list.push(h);
+        self.tell(out);
+    }
+
+    fn tell(&self, out: &UnboundedSender<Msg>) {
+        let _ = out.unbounded_send(Msg::Held(self.list.clone()));
+    }
+}
+
+/// What the owner made of a held answer, in words.
+fn held_words(r: &CommandReply, undo: bool) -> String {
+    match r.state {
+        CommandState::Applied if undo => "Too late: it was already applied".into(),
+        CommandState::Applied => "Applied".into(),
+        CommandState::Denied
+            if r.result.get("code").and_then(Value::as_str) == Some("reverted") =>
+        {
+            "Undone: nothing was applied".into()
+        }
+        CommandState::Stale => "Not applied: it changed or expired while it was held".into(),
+        CommandState::AlreadyResolved => "Not applied: it was already answered".into(),
+        _ => {
+            let why = r.result.get("reason").and_then(Value::as_str);
+            format!(
+                "Not applied: {}",
+                synthesis_harness::sanitize_for_display(why.unwrap_or("refused"))
+            )
+        }
+    }
+}
+
+/// Reads the state of every held answer; `true` when one of them was finished. A failed link is `Err`
+/// (the list is kept).
+fn follow<T: Transport>(
+    c: &mut OutcomeClient<T>,
+    holds: &mut Holds,
+    out: &UnboundedSender<Msg>,
+) -> Result<bool, String> {
+    if holds.list.is_empty() {
+        return Ok(false);
+    }
+    let mut finished = false;
+    for h in holds.list.iter_mut().filter(|h| h.done.is_none()) {
+        let words = match soft(c.command_status(&h.outcome, &h.key))? {
+            Ok(r) if r.state == CommandState::Queued => continue,
+            Ok(r) => {
+                h.applied = r.state == CommandState::Applied;
+                held_words(&r, h.undo)
+            }
+            Err(e) => format!("Sent; the state could not be read: {e}"),
+        };
+        h.done = Some((words, now_ms()));
+        finished = true;
+    }
+    // told before the pruning too, so the countdown is redrawn and a final state is seen at least once
+    holds.tell(out);
+    let before = holds.list.len();
+    holds
+        .list
+        .retain(|h| !matches!(h.done, Some((_, at)) if now_ms() >= at + HELD_SHOWN_MS));
+    if holds.list.len() != before {
+        holds.tell(out);
+    }
+    Ok(finished)
+}
+
+/// Undo: the revert is only sent; what became of the answer is what [`follow`] reads.
+fn undo<T: Transport>(
+    c: &mut OutcomeClient<T>,
+    holds: &mut Holds,
+    key: &str,
+    out: &UnboundedSender<Msg>,
+) -> Result<(), String> {
+    let Some(h) = holds
+        .list
+        .iter_mut()
+        .find(|h| h.key == key && h.done.is_none() && !h.undo)
+    else {
+        return Ok(());
+    };
+    let new = uuid::Uuid::new_v4().to_string();
+    match soft(c.revert(&h.outcome, &h.key, &new))? {
+        Ok(_) => (h.undo, h.note) = (true, None),
+        Err(e) => h.note = Some(format!("Could not undo: {e}")),
+    }
+    holds.tell(out);
+    Ok(())
+}
 
 pub enum Req {
     Refresh,
@@ -56,6 +183,10 @@ pub enum Req {
     },
     /// A row's one-tap answer.
     OneTap(Tap),
+    /// Follow an answer another link of this app sent and the owner holds.
+    Track(Held),
+    /// Cancel the held answer of this idempotency key.
+    Undo(String),
     /// Create or revise (the key is the form's: a retry after a lost reply sends the same one).
     Submit(Submit),
     Approve {
@@ -94,6 +225,8 @@ pub enum FormMsg {
     /// The server stored the contract: read it (and its diff) before approving.
     Review(Box<Review>),
     Approved(String),
+    /// The approval was sent and is held: nothing is approved yet.
+    Held(Held),
     /// `HEAD` moved since the form showed its base commit: nothing was created.
     BaseMoved {
         ws: String,
@@ -138,6 +271,8 @@ pub enum Msg {
         content: InspectorContent,
     },
     Answered(String),
+    /// The held answers and what became of them, whenever they are looked at.
+    Held(Vec<Held>),
     /// Sent before the snapshot; `None`: the queue could not be read.
     Queue(Option<Box<QueueData>>),
     Form(FormMsg),
@@ -337,6 +472,7 @@ fn connect_started(
 }
 
 fn run(env: &Env, rx: &Receiver<Req>, out: &UnboundedSender<Msg>) {
+    let mut holds = Holds::default();
     loop {
         match connect(env) {
             Ok(link) => {
@@ -354,7 +490,9 @@ fn run(env: &Env, rx: &Receiver<Req>, out: &UnboundedSender<Msg>) {
                         let _ = out.unbounded_send(Msg::AttemptMessage(has("attempt_message")));
                         let _ = out.unbounded_send(Msg::OneTapFeature(has("approvals_one_tap")));
                         let queue = has("approvals_queue");
-                        match serve(&mut c, rx, out, HINT_WAIT, queue, &|ws| {
+                        holds.feature = has("approvals_undo");
+                        holds.ms = 0;
+                        match serve(&mut c, rx, out, HINT_WAIT, queue, &mut holds, &|ws| {
                             synthesis_view::project::head_commit(std::path::Path::new(ws), env)
                         }) {
                             Ok(()) => return,
@@ -383,6 +521,8 @@ fn run(env: &Env, rx: &Receiver<Req>, out: &UnboundedSender<Msg>) {
         loop {
             match rx.recv() {
                 Ok(Req::Retry) => break,
+                // kept to be followed once the link is back
+                Ok(Req::Track(h)) => holds.list.push(h),
                 // not connected: a migration request is answered, never left waiting
                 Ok(Req::Enable(n)) => {
                     let _ = out.unbounded_send(Msg::Enabled(
@@ -444,6 +584,7 @@ pub(super) fn serve<T: Transport>(
     out: &UnboundedSender<Msg>,
     wait: Duration,
     queue: bool,
+    holds: &mut Holds,
     head: &dyn Fn(&str) -> Result<String, String>,
 ) -> Result<(), String> {
     let mut w = Watch {
@@ -452,8 +593,9 @@ pub(super) fn serve<T: Transport>(
         queue,
         history: HashMap::new(),
     };
-    refresh(c, &mut w, out)?;
+    refresh(c, &mut w, holds, out)?;
     let mut last = Instant::now();
+    let mut looked: Option<Instant> = None;
     // a hint came while the last refetch was too recent: look once the interval is over
     let mut dirty = false;
     loop {
@@ -461,17 +603,17 @@ pub(super) fn serve<T: Transport>(
             match rx.try_recv() {
                 Ok(Req::Retry) => {}
                 Ok(Req::Refresh) => {
-                    refresh(c, &mut w, out)?;
+                    refresh(c, &mut w, holds, out)?;
                     last = Instant::now();
                 }
                 Ok(Req::Select(id)) => {
                     w.selected = Some(id);
-                    refresh(c, &mut w, out)?;
+                    refresh(c, &mut w, holds, out)?;
                     last = Instant::now();
                 }
                 Ok(Req::Inspect(tab)) => {
                     w.tab = tab;
-                    refresh(c, &mut w, out)?;
+                    refresh(c, &mut w, holds, out)?;
                     last = Instant::now();
                 }
                 Ok(Req::Resolve {
@@ -479,20 +621,28 @@ pub(super) fn serve<T: Transport>(
                     card,
                     choice,
                 }) => {
-                    let note = answer(c, &outcome, &card, &choice)?;
+                    let note = answer(c, &outcome, &card, &choice, holds, out)?;
                     let _ = out.unbounded_send(Msg::Answered(note));
-                    refresh(c, &mut w, out)?;
+                    refresh(c, &mut w, holds, out)?;
                     last = Instant::now();
                 }
                 Ok(Req::OneTap(t)) => {
-                    let note = one_tap(c, &t)?;
+                    let note = one_tap(c, &t, holds, out)?;
                     let _ = out.unbounded_send(Msg::Answered(note));
-                    refresh(c, &mut w, out)?;
+                    refresh(c, &mut w, holds, out)?;
                     last = Instant::now();
+                }
+                Ok(Req::Track(h)) => {
+                    holds.add(h, out);
+                    looked = None;
+                }
+                Ok(Req::Undo(key)) => {
+                    undo(c, holds, &key, out)?;
+                    looked = None;
                 }
                 Ok(Req::Submit(s)) => {
                     submit(c, s, &mut w, out, head)?;
-                    refresh(c, &mut w, out)?;
+                    refresh(c, &mut w, holds, out)?;
                     last = Instant::now();
                 }
                 Ok(Req::Approve {
@@ -501,8 +651,8 @@ pub(super) fn serve<T: Transport>(
                     hash,
                     key,
                 }) => {
-                    approve(c, &outcome, version, &hash, &key, out)?;
-                    refresh(c, &mut w, out)?;
+                    approve(c, &outcome, version, &hash, &key, holds, out)?;
+                    refresh(c, &mut w, holds, out)?;
                     last = Instant::now();
                 }
                 Ok(Req::Review(id)) => {
@@ -517,7 +667,7 @@ pub(super) fn serve<T: Transport>(
                 }) => {
                     let result = message(c, &outcome, &item, &text, &key)?;
                     let _ = out.unbounded_send(Msg::Sent { key, result });
-                    refresh(c, &mut w, out)?;
+                    refresh(c, &mut w, holds, out)?;
                     last = Instant::now();
                 }
                 // the store is migrated already (the person's confirm came late): say so, look again
@@ -526,17 +676,21 @@ pub(super) fn serve<T: Transport>(
                         n,
                         Err("already migrated; checking again".into()),
                     ));
-                    refresh(c, &mut w, out)?;
+                    refresh(c, &mut w, holds, out)?;
                     last = Instant::now();
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(()),
             }
         }
+        if looked.is_none_or(|t| t.elapsed() >= HELD_POLL) {
+            looked = Some(Instant::now());
+            dirty |= follow(c, holds, out)?;
+        }
         dirty |= c.next_hint(wait).map_err(|e| e.to_string())?.is_some();
         if (dirty && last.elapsed() >= MIN_REFETCH) || last.elapsed() >= POLL {
             dirty = false;
-            refresh(c, &mut w, out)?;
+            refresh(c, &mut w, holds, out)?;
             last = Instant::now();
         }
     }
@@ -554,6 +708,7 @@ fn soft<T>(r: Result<T, ClientError>) -> Result<Result<T, String>, String> {
 fn refresh<T: Transport>(
     c: &mut OutcomeClient<T>,
     w: &mut Watch,
+    holds: &mut Holds,
     out: &UnboundedSender<Msg>,
 ) -> Result<(), String> {
     let rows = c.outcomes(None).map_err(|e| e.to_string())?;
@@ -573,6 +728,15 @@ fn refresh<T: Transport>(
     }
     if w.queue {
         let data = queue_data(c, w, &items)?;
+        if let Some(d) = &data {
+            // the hold is the server's policy, and only a server that takes it is asked for one
+            holds.ms = if holds.feature {
+                d.queue.undo_seconds * 1000
+            } else {
+                0
+            };
+            c.hold_for(holds.ms);
+        }
         let _ = out.unbounded_send(Msg::Queue(data.map(Box::new)));
     }
     let (mut detail, mut inspector) = (None, None);
@@ -835,6 +999,8 @@ fn answer<T: Transport>(
     outcome: &str,
     card: &DecisionCard,
     choice: &str,
+    holds: &mut Holds,
+    out: &UnboundedSender<Msg>,
 ) -> Result<String, String> {
     let now = match soft(c.decisions(outcome))? {
         Ok(v) => v.into_iter().find(|d| d.id == card.id),
@@ -851,6 +1017,11 @@ fn answer<T: Transport>(
         Ok(r) => r,
         Err(e) => return Ok(format!("Not sent: {e}")),
     };
+    // a held answer is not waited for here: the link stays free for its Undo
+    if let Some(h) = holds.take(&r, outcome, Some(&card.id)) {
+        holds.add(h, out);
+        return Ok(String::new());
+    }
     let end = Instant::now() + SETTLE;
     while r.state == CommandState::Queued && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(150));
@@ -864,7 +1035,12 @@ fn answer<T: Transport>(
 
 /// Sends a row's one-tap answer with the row's own revision and hash: the owner refuses it if anything
 /// moved, so nothing is re-read first.
-fn one_tap<T: Transport>(c: &mut OutcomeClient<T>, t: &Tap) -> Result<String, String> {
+fn one_tap<T: Transport>(
+    c: &mut OutcomeClient<T>,
+    t: &Tap,
+    holds: &mut Holds,
+    out: &UnboundedSender<Msg>,
+) -> Result<String, String> {
     let key = uuid::Uuid::new_v4().to_string();
     let sent = c.one_tap(
         &t.outcome,
@@ -878,6 +1054,10 @@ fn one_tap<T: Transport>(c: &mut OutcomeClient<T>, t: &Tap) -> Result<String, St
         Ok(r) => r,
         Err(e) => return Ok(format!("Not sent: {e}")),
     };
+    if let Some(h) = holds.take(&r, &t.outcome, Some(&t.decision)) {
+        holds.add(h, out);
+        return Ok(String::new());
+    }
     Ok(match settle(c, &t.outcome, r, &key)? {
         Ok(r) => {
             let why = r.result.get("reason").and_then(Value::as_str);
@@ -1080,12 +1260,18 @@ fn approve<T: Transport>(
     version: u32,
     hash: &str,
     key: &str,
+    holds: &Holds,
     out: &UnboundedSender<Msg>,
 ) -> Result<(), String> {
     let r = match c.approve_contract(outcome, version, hash, key) {
         Ok(r) => r,
         Err(e) => return form_fail(out, &e),
     };
+    // held: the window follows it where its Undo is
+    if let Some(h) = holds.take(&r, outcome, None) {
+        let _ = out.unbounded_send(Msg::Form(FormMsg::Held(h)));
+        return Ok(());
+    }
     let m = match settle(c, outcome, r, key)? {
         Err(e) => FormMsg::Failed {
             text: format!("Sent; the state could not be read: {e}"),

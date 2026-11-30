@@ -8,6 +8,7 @@ fn main() {
         "normal",
         "queue",
         "queue-card",
+        "undo",
         "card",
         "empty",
         "loading",

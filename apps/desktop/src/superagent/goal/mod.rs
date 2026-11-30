@@ -34,7 +34,7 @@ use super::chat::model::ARM;
 use super::frames::GoalKind;
 use crate::superagent::outcomes::form::{Form, FormText, Head, Stage, Submit};
 use crate::superagent::outcomes::link::{self, FormMsg, Link, Msg, Req};
-use crate::superagent::outcomes::model::Screen;
+use crate::superagent::outcomes::model::{Held, Screen};
 
 /// What the shell does with the frame.
 pub enum GoalEvent {
@@ -43,6 +43,8 @@ pub enum GoalEvent {
     Close,
     /// The server applied the approval of `outcome`: open it and close the frame.
     Approved { outcome: String, note: String },
+    /// The approval was sent and the owner holds it: it can still be undone.
+    Held(Held),
 }
 
 impl EventEmitter<GoalEvent> for GoalForm {}
@@ -291,6 +293,7 @@ impl GoalForm {
             | Msg::AttemptMessage(_)
             | Msg::OneTapFeature(_)
             | Msg::Sent { .. }
+            | Msg::Held(_)
             | Msg::Queue(_) => {}
         }
         cx.notify();
@@ -304,6 +307,17 @@ impl GoalForm {
                     let outcome = r.outcome.clone();
                     self.dialog = None;
                     cx.emit(GoalEvent::Approved { outcome, note });
+                }
+            }
+            FormMsg::Held(h) => {
+                if self.approving() {
+                    self.dialog = None;
+                    // back to the review with a new key: after an Undo it can be approved again
+                    self.form.failed(
+                        "The approval was sent and is held for a moment: Undo is on the home. It is not approved until it is applied.".into(),
+                        true,
+                    );
+                    cx.emit(GoalEvent::Held(h));
                 }
             }
             FormMsg::Head { ws, result } => self.form.head_known(&ws, result),
@@ -544,6 +558,14 @@ impl GoalForm {
             });
         }
         cx.notify();
+    }
+
+    /// The outcome whose stored contract this form shows for approval.
+    pub(crate) fn reviewing(&self) -> Option<&str> {
+        match &self.form.stage {
+            Stage::Review(r) | Stage::Approving(r) => Some(&r.outcome),
+            _ => None,
+        }
     }
 
     /// An approval is in flight: the frame must not close.

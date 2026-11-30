@@ -128,6 +128,26 @@ pub struct Tap {
     pub choice: String,
 }
 
+/// An answer the owner is holding: Undo cancels it until it is applied (docs/specs/approvals.md 4.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Held {
+    pub outcome: String,
+    /// The idempotency key of the held command (what Undo names).
+    pub key: String,
+    /// The decision it answers; `None`: a contract approval.
+    pub decision: Option<String>,
+    /// When the server says the hold ends.
+    pub until_ms: i64,
+    /// Undo was sent.
+    pub undo: bool,
+    /// Why Undo could not be sent.
+    pub note: Option<String>,
+    /// What became of it, in words, and when that was learnt.
+    pub done: Option<(String, i64)>,
+    /// It was applied.
+    pub applied: bool,
+}
+
 /// What the centre tabs show for the selected outcome. A part the server refused is its error text.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Detail {
@@ -155,6 +175,8 @@ pub struct State {
     pub queue: Option<QueueData>,
     /// The engine takes `mechanism` (`approvals_one_tap`).
     pub one_tap: bool,
+    /// The answers being held (and, for a moment, what became of them), oldest first.
+    pub held: Vec<Held>,
     pub items: Vec<Item>,
     pub selected: Option<String>,
     pub detail: Option<Detail>,
@@ -225,6 +247,7 @@ impl State {
             attempt_message: false,
             queue: None,
             one_tap: false,
+            held: vec![],
             items: vec![],
             selected: None,
             detail: None,

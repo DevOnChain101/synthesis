@@ -59,6 +59,11 @@ pub struct OpenFolder(pub std::path::PathBuf);
 
 impl gpui::EventEmitter<OpenFolder> for OutcomesView {}
 
+/// A held contract approval of this outcome was applied.
+pub struct ContractApplied(pub String);
+
+impl gpui::EventEmitter<ContractApplied> for OutcomesView {}
+
 /// What became of a worker message (`OutcomesView::send_message`): the key is the one it was sent with.
 pub struct MessageSent {
     pub key: String,
@@ -169,6 +174,22 @@ impl OutcomesView {
         }
     }
 
+    /// Follows an answer the owner holds that another link of this app sent (a goal form's approval).
+    pub(crate) fn track(&mut self, h: model::Held, cx: &mut Context<Self>) {
+        self.state.held.push(h.clone());
+        if let Some(l) = &self.link {
+            l.send(Req::Track(h));
+        }
+        cx.notify();
+    }
+
+    /// Undo of the held answer `key`: the server says whether it was still in time.
+    pub(crate) fn undo(&mut self, key: &str) {
+        if let Some(l) = &self.link {
+            l.send(Req::Undo(key.into()));
+        }
+    }
+
     /// Sends an effect the docked decision card made (the same worker path as the Decisions tab's own answer).
     pub fn send_effect(&mut self, e: Effect, cx: &mut Context<Self>) {
         // the reply (`Msg::Answered`) replaces this line: that is how the card sees the answer came back; in
@@ -212,6 +233,19 @@ impl OutcomesView {
                 Msg::AttemptMessage(on) => self.state.attempt_message = on,
                 Msg::OneTapFeature(on) => self.state.one_tap = on,
                 Msg::Sent { key, result } => cx.emit(MessageSent { key, result }),
+                Msg::Held(h) => {
+                    let known = |k: &str| {
+                        let old = self.state.held.iter().find(|o| o.key == k);
+                        old.is_some_and(|o| o.applied)
+                    };
+                    for a in h
+                        .iter()
+                        .filter(|a| a.applied && a.decision.is_none() && !known(&a.key))
+                    {
+                        cx.emit(ContractApplied(a.outcome.clone()));
+                    }
+                    self.state.held = h;
+                }
                 Msg::Queue(q) => self.state.queue = q.map(|q| *q),
                 Msg::Snapshot {
                     items,

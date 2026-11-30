@@ -37,8 +37,8 @@ use std::sync::Arc;
 use futures::StreamExt as _;
 use gpui::Subscription;
 
-use crate::superagent::outcomes::OutcomesView;
 use crate::superagent::outcomes::popup::OpenSession;
+use crate::superagent::outcomes::{ContractApplied, OutcomesView};
 use crate::ui::{TITLEBAR_H, Tip, View};
 use crate::widgets::chrome::icon;
 use chat::{ConductorChat, OpenEnableGuide, OpenSettings};
@@ -173,6 +173,19 @@ impl SuperAgentView {
             // an ask of the orchestrator chat is answered in its modal or card, not in a session
             HomeEvent::OpenSession(id) if id.starts_with(chat::asks::KEY) => {}
             HomeEvent::OpenSession(id) => cx.emit(OpenSession(id.clone())),
+        }));
+        subs.push(cx.subscribe(&outcomes, |v, _, e: &ContractApplied, cx| {
+            let done = v
+                .goals
+                .iter()
+                .find_map(|(k, f, _)| (f.read(cx).reviewing() == Some(e.0.as_str())).then_some(*k));
+            let at = done.and_then(|k| {
+                let f = Frame::NewGoal(k);
+                v.frames.tabs().iter().position(|t| *t == f)
+            });
+            if let Some(i) = at {
+                v.drop_tab(i, cx);
+            }
         }));
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         let port = Arc::new(HostPort::new(tx));
@@ -756,6 +769,12 @@ impl SuperAgentView {
                 .position(|f| *f == Frame::NewGoal(kind));
             match (e, at) {
                 (GoalEvent::Close, Some(i)) => v.close_tab(i, cx),
+                // the home has the Undo; the form stays until the approval is applied
+                (GoalEvent::Held(h), _) => {
+                    v.outcomes.update(cx, |o, cx| o.track(h.clone(), cx));
+                    v.frames.focus(0);
+                    v.changed(cx);
+                }
                 (GoalEvent::Approved { outcome, .. }, at) => {
                     if let Some(i) = at {
                         v.drop_tab(i, cx);

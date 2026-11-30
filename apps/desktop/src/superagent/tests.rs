@@ -540,6 +540,43 @@ fn a_form_with_an_approval_in_flight_keeps_its_frame_and_says_so(cx: &mut TestAp
     assert_eq!(active(v, &sa), Frame::Outcome("o2".into()));
 }
 
+#[gpui::test]
+fn a_held_approval_shows_the_home_and_keeps_the_form_until_it_is_applied(cx: &mut TestAppContext) {
+    use crate::superagent::outcomes::{ContractApplied, link::FormMsg, model::Held, sample};
+    let (sa, v) = open(cx);
+    sa.update(v, |s, cx| s.open(Frame::NewGoal(GoalKind::Writes), cx));
+    v.run_until_parked();
+    let f = goal_form(&sa, v, GoalKind::Writes).unwrap();
+    let review = sample::review(false);
+    let outcome = review.outcome.clone();
+    f.update(v, |f, cx| {
+        f.apply_form(FormMsg::Review(Box::new(review)), cx)
+    });
+    let held = Held {
+        outcome: outcome.clone(),
+        key: "approve-k".into(),
+        decision: None,
+        until_ms: 0,
+        undo: false,
+        note: None,
+        done: None,
+        applied: false,
+    };
+    f.update(v, |_, cx| cx.emit(goal::GoalEvent::Held(held.clone())));
+    v.run_until_parked();
+    assert_eq!(active(v, &sa), Frame::Home, "where the Undo is");
+    let o = sa.read_with(v, |s, _| s.outcomes.clone());
+    assert_eq!(o.read_with(v, |o, _| o.state.held.clone()), [held]);
+    assert!(
+        goal_form(&sa, v, GoalKind::Writes).is_some(),
+        "kept for an Undo"
+    );
+    o.update(v, |_, cx| cx.emit(ContractApplied(outcome)));
+    v.run_until_parked();
+    assert!(goal_form(&sa, v, GoalKind::Writes).is_none());
+    assert_eq!(active(v, &sa), Frame::Home);
+}
+
 // ------------------------------------------------------------------------------------------ the right sidebar (C2)
 
 mod side {
