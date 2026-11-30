@@ -65,7 +65,8 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(600);
 /// Most `outcome.create` replies kept for a retry with the same key (in memory).
 const KEPT_CREATES: usize = 256;
 /// The command kinds an owner applies; anything else does not make an outcome worth owning.
-const KINDS: [&str; 8] = [
+const KINDS: [&str; 9] = [
+    "command.revert",
     "decision.resolve",
     "outcome.contract.approve",
     "outcome.contract.revise",

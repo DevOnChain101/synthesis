@@ -91,7 +91,11 @@ fn every_key_the_loaders_accept_has_a_field() {
         8,
     );
     add("synt.browser.", vec!["screenshots".into()], 1);
-    add("synt.approvals.", vec!["one_tap".into()], 1);
+    add(
+        "synt.approvals.",
+        vec!["one_tap".into(), "undo_seconds".into()],
+        2,
+    );
     let wt = app("wt.rs");
     add("synt.worktree.", literals(&wt, &["w.get("]), 2);
     let verify = app("verify_cfg.rs");

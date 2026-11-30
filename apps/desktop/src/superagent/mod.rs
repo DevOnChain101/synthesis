@@ -37,8 +37,8 @@ use std::sync::Arc;
 use futures::StreamExt as _;
 use gpui::Subscription;
 
-use crate::superagent::outcomes::OutcomesView;
 use crate::superagent::outcomes::popup::OpenSession;
+use crate::superagent::outcomes::{ContractSettled, OutcomesView};
 use crate::ui::{TITLEBAR_H, Tip, View};
 use crate::widgets::chrome::icon;
 use chat::{ConductorChat, OpenEnableGuide, OpenSettings};
@@ -173,6 +173,23 @@ impl SuperAgentView {
             // an ask of the orchestrator chat is answered in its modal or card, not in a session
             HomeEvent::OpenSession(id) if id.starts_with(chat::asks::KEY) => {}
             HomeEvent::OpenSession(id) => cx.emit(OpenSession(id.clone())),
+        }));
+        subs.push(cx.subscribe(&outcomes, |v, _, e: &ContractSettled, cx| {
+            let found = v.goals.iter().find_map(|(k, f, _)| {
+                (f.read(cx).reviewing() == Some(e.outcome.as_str())).then(|| (*k, f.clone()))
+            });
+            let Some((kind, form)) = found else {
+                return;
+            };
+            if !e.applied {
+                // undone or not applied: it can be approved again
+                form.update(cx, |f, cx| f.released(cx));
+                return;
+            }
+            let f = Frame::NewGoal(kind);
+            if let Some(i) = v.frames.tabs().iter().position(|t| *t == f) {
+                v.drop_tab(i, cx);
+            }
         }));
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         let port = Arc::new(HostPort::new(tx));
@@ -756,6 +773,13 @@ impl SuperAgentView {
                 .position(|f| *f == Frame::NewGoal(kind));
             match (e, at) {
                 (GoalEvent::Close, Some(i)) => v.close_tab(i, cx),
+                // the home has the Undo; the form stays until the approval is applied
+                (GoalEvent::Lost(h), _) => v.outcomes.update(cx, |o, cx| o.track(h.clone(), cx)),
+                (GoalEvent::Held(h), _) => {
+                    v.outcomes.update(cx, |o, cx| o.track(h.clone(), cx));
+                    v.frames.focus(0);
+                    v.changed(cx);
+                }
                 (GoalEvent::Approved { outcome, .. }, at) => {
                     if let Some(i) = at {
                         v.drop_tab(i, cx);

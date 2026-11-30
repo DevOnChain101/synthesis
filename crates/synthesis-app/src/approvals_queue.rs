@@ -33,6 +33,8 @@ const LAPSED: time::Duration = time::Duration::hours(24);
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Rating {
     pub one_tap: bool,
+    /// `synt.approvals.undo_seconds`: the hold a surface asks for with an answer.
+    pub undo_seconds: u32,
     /// `synt.orchestrator.max_attempts_per_work_item`.
     pub max_attempts: u32,
 }
@@ -41,6 +43,7 @@ impl Default for Rating {
     fn default() -> Self {
         Self {
             one_tap: false,
+            undo_seconds: 0,
             max_attempts: u32::MAX,
         }
     }
@@ -296,8 +299,8 @@ pub(crate) fn queue(r: &Reader, workspace: Option<&str>, rating: Rating) -> Resu
         .collect();
     Ok(json!({
         "classifier_version": CLASSIFIER_VERSION,
-        // batch and Undo come with slices P3 and P4
-        "policy": {"one_tap": rating.one_tap, "batch_max": 0, "undo_seconds": 0},
+        // batch comes with slice P4
+        "policy": {"one_tap": rating.one_tap, "batch_max": 0, "undo_seconds": rating.undo_seconds},
         // the tiers count the listed rows; `waiting` counts every ask, listed or omitted
         "counts": {"t0": count(&all, Tier::T0), "t1": count(&all, Tier::T1),
                    "t2": count(&all, Tier::T2), "t3": count(&all, Tier::T3),

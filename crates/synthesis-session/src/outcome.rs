@@ -231,6 +231,30 @@ pub struct CommandRecord {
     pub applied_at: Option<String>,
 }
 
+/// The command kinds a person may Undo while they are still queued (docs/specs/approvals.md 4.3).
+pub const REVERTIBLE: [&str; 2] = ["decision.resolve", "outcome.contract.approve"];
+/// Undo: `params.target_key` is the idempotency key of the command it cancels.
+pub const REVERT: &str = "command.revert";
+/// The longest hold a command may ask for before it is applied.
+pub const MAX_HOLD_MS: u64 = 30_000;
+
+impl CommandRecord {
+    /// When the hold this command asked for ends: the store's own insert time plus `hold_ms`, so it
+    /// is the same after a restart and a surface cannot backdate it. `None`: not held.
+    pub fn held_until(&self) -> Option<OffsetDateTime> {
+        let ms = self.params.get("hold_ms")?.as_u64()?.min(MAX_HOLD_MS);
+        if ms == 0 || !REVERTIBLE.contains(&self.kind.as_str()) {
+            return None;
+        }
+        Some(parse_ts(&self.created_at)? + time::Duration::milliseconds(ms as i64))
+    }
+
+    /// [`Self::held_until`] as the store writes times.
+    pub fn held_until_text(&self) -> Option<String> {
+        self.held_until().map(ts)
+    }
+}
+
 /// Effects of the MVP outbox (ADR-016 item 5): local only, idempotent on their own key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutboxKind {
@@ -1400,15 +1424,48 @@ impl Store {
         if c.kind == "decision.resolve" {
             Resolution::from_parts(&params_json, c.expected_revision, String::new())?;
         }
+        if REVERTIBLE.contains(&c.kind.as_str())
+            && let Some(h) = params_json.get("hold_ms")
+            && !h.as_u64().is_some_and(|h| h <= MAX_HOLD_MS)
+        {
+            return Err(Error::Invalid(format!(
+                "hold_out_of_range: hold_ms must be 0 to {MAX_HOLD_MS}"
+            )));
+        }
+        if c.kind == REVERT
+            && !params_json
+                .get("target_key")
+                .and_then(Value::as_str)
+                .is_some_and(|k| valid_command_text(k, 128))
+        {
+            return Err(Error::Invalid(
+                "command.revert needs the target_key of a command".into(),
+            ));
+        }
         let conn = connect(self.home(), false)?;
         need_v5(&conn)?;
         let reader = self.reader()?;
-        // One statement: the quota is counted by the same write that inserts, so concurrent
-        // surfaces cannot slip past it. A retry of a stored key conflicts and inserts nothing.
+        // a held answer is refused while another one for the same decision or contract version waits:
+        // otherwise Undo of the newest would leave the older one to be applied
+        let held = params_json
+            .get("hold_ms")
+            .and_then(Value::as_u64)
+            .is_some_and(|h| h > 0);
+        let target = match c.kind.as_str() {
+            "decision.resolve" => Some("$.decision_id"),
+            "outcome.contract.approve" => Some("$.version"),
+            _ => None,
+        }
+        .filter(|_| held);
+        // One statement: the quota and the other held answers are read by the same write that
+        // inserts, so concurrent surfaces cannot slip past them. A retry of a stored key conflicts
+        // and inserts nothing.
         conn.execute(
             "INSERT INTO outcome_commands(id,outcome_id,idempotency_key,kind,params,expected_revision,from_surface,state,created_at) \
              SELECT ?1,?2,?3,?4,?5,?6,?7,'queued',?8 \
              WHERE (SELECT COUNT(*) FROM outcome_commands WHERE outcome_id=?2 AND state='queued') < ?9 \
+             AND (?10 IS NULL OR NOT EXISTS(SELECT 1 FROM outcome_commands WHERE outcome_id=?2 AND state='queued' \
+                  AND kind=?4 AND json_extract(params,?10)=json_extract(?5,?10))) \
              ON CONFLICT(outcome_id,idempotency_key) DO NOTHING",
             params![
                 new_uuid(),
@@ -1420,9 +1477,23 @@ impl Store {
                 enum_str(&c.from_surface),
                 now(),
                 MAX_QUEUED_COMMANDS,
+                target,
             ],
         )?;
         let Some(rec) = reader.get_command(&c.outcome_id, &c.idempotency_key)? else {
+            if let Some(path) = target {
+                let waits: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM outcome_commands WHERE outcome_id=?1 AND state='queued' \
+                     AND kind=?2 AND json_extract(params,?3)=json_extract(?4,?3))",
+                    params![c.outcome_id.as_str(), c.kind, path, text],
+                    |r| r.get(0),
+                )?;
+                if waits {
+                    return Err(Error::Invalid(
+                        "already_held: an answer to this is already waiting; Undo it or let it apply".into(),
+                    ));
+                }
+            }
             return Err(Error::QuotaExceeded {
                 what: "queued commands",
                 limit: MAX_QUEUED_COMMANDS as u64,
@@ -2119,7 +2190,8 @@ impl OutcomeWriter {
     /// Applies one queued command exactly once. `f` does the work through the transaction and
     /// returns the result state and body; a lost revision race, a stale brief or a moved
     /// binding inside `f` becomes `stale`. A command that is no longer queued is returned as
-    /// stored, with no second effect.
+    /// stored, with no second effect. So is one an Undo waits for: it stays `queued` and only the
+    /// revert may finish it.
     pub fn apply_command(
         &mut self,
         idempotency_key: &str,
@@ -2127,7 +2199,9 @@ impl OutcomeWriter {
     ) -> Result<CommandRecord> {
         let run = self.atomically(|tx| {
             let cmd = tx.command(idempotency_key)?;
-            if cmd.state != CommandState::Queued {
+            // read in the same immediate transaction as the effect: an Undo stored before it wins,
+            // one stored after it is too late
+            if cmd.state != CommandState::Queued || tx.undo_waits(&cmd)? {
                 return Ok(cmd);
             }
             let (state, result) = f(tx, &cmd)?;
@@ -2145,7 +2219,7 @@ impl OutcomeWriter {
         };
         self.atomically(|tx| {
             let cmd = tx.command(idempotency_key)?;
-            if cmd.state != CommandState::Queued {
+            if cmd.state != CommandState::Queued || tx.undo_waits(&cmd)? {
                 return Ok(cmd);
             }
             tx.finish_command(&cmd, CommandState::Stale, stale.clone())
@@ -4598,7 +4672,21 @@ impl OutcomeTx<'_, '_> {
 
     // ---- commands
 
-    fn command(&self, key: &str) -> Result<CommandRecord> {
+    /// A queued `command.revert` names `cmd`.
+    fn undo_waits(&self, cmd: &CommandRecord) -> Result<bool> {
+        if !REVERTIBLE.contains(&cmd.kind.as_str()) {
+            return Ok(false);
+        }
+        Ok(self.et.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM outcome_commands WHERE outcome_id=?1 AND state='queued' \
+             AND kind=?2 AND json_extract(params,'$.target_key')=?3)",
+            params![self.id.as_str(), REVERT, cmd.idempotency_key],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The command of this outcome stored under `key`, as of this transaction.
+    pub fn command(&self, key: &str) -> Result<CommandRecord> {
         self.et
             .tx
             .query_row(

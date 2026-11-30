@@ -4,8 +4,9 @@
 //! banner with Retry (R), nothing at all is the three kinds of "What should we work on?".
 //!
 //! The data is `OutcomesView`'s (read through `data`), an answer goes through `OutcomesView::send_effect`. A T1 row
-//! the server offers one-tap on has a button and the A key (`one_tap` below holds the rules); batch apply and Undo are
-//! gated off (`data::Gates::SHIPPED`).
+//! the server offers one-tap on has a button and the A key (`one_tap` below holds the rules). An answer the owner
+//! holds has a toast with Undo and the U key (`undo`, the same rules); batch apply is gated off
+//! (`data::Gates::SHIPPED`).
 
 pub mod card;
 pub mod data;
@@ -82,6 +83,10 @@ pub struct HomeView {
     armed: HashMap<String, (usize, i64)>,
     /// The one-tap row under the keyboard cursor and since when (the A key's own delay).
     cursor_on: Option<(String, i64)>,
+    /// The held answer the Undo toast offers and since when it has been on screen (a click's delay).
+    undo_shown: Option<(String, i64)>,
+    /// The same since the home has held the keyboard with it (the U key's own delay).
+    undo_keys: Option<(String, i64)>,
     /// Where each row (by its place in `Model::flat`) was painted in this frame.
     placed: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     /// The row to scroll into view when it is next painted.
@@ -108,6 +113,7 @@ pub enum Act {
     Retry,
     Kind(usize),
     OneTap,
+    Undo,
 }
 
 pub fn act(key: &str, error: bool, empty: bool) -> Option<Act> {
@@ -116,6 +122,7 @@ pub fn act(key: &str, error: bool, empty: bool) -> Option<Act> {
         "k" | "up" => Some(Act::Up),
         "enter" => Some(Act::Open),
         "a" => Some(Act::OneTap),
+        "u" => Some(Act::Undo),
         "r" if error => Some(Act::Retry),
         "1" | "2" | "3" if empty => Some(Act::Kind(key.parse::<usize>().unwrap_or(1) - 1)),
         _ => None,
@@ -138,6 +145,8 @@ impl HomeView {
             gates: Gates::SHIPPED,
             armed: HashMap::new(),
             cursor_on: None,
+            undo_shown: None,
+            undo_keys: None,
             placed: Rc::default(),
             reveal: Rc::default(),
             activation: None,
@@ -166,9 +175,8 @@ impl HomeView {
 
     /// The home was shown: the keys come here.
     pub fn shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // what was on screen before does not count: one-tap waits again
-        self.armed.clear();
-        self.cursor_on = None;
+        // what was on screen before does not count: one-tap and Undo wait again
+        self.disarm();
         window.focus(&self.focus, cx);
     }
 
@@ -186,6 +194,13 @@ impl HomeView {
     }
 
     // ------------------------------------------------------------------------------------------ one-tap
+
+    fn disarm(&mut self) {
+        self.armed.clear();
+        self.cursor_on = None;
+        self.undo_shown = None;
+        self.undo_keys = None;
+    }
 
     /// Something else is pending (a card, a dialog or popover, a chat's question, an answer in flight): no
     /// one-tap is drawn or taken.
@@ -254,14 +269,23 @@ impl HomeView {
     /// holds the keyboard.
     fn arm(&mut self, keys: bool, cx: &mut Context<Self>) {
         if self.tap_blocked(cx) {
-            self.armed.clear();
-            self.cursor_on = None;
+            self.disarm();
             return;
         }
         let now = self.now(cx);
+        let m = self.model(cx);
+        let since = |was: Option<(String, i64)>, key: &str| match was {
+            Some((k, since)) if k == key => (k, since),
+            _ => (key.to_string(), now),
+        };
+        let toast = m.toast.as_ref().filter(|t| t.undo);
+        self.undo_shown = toast.map(|t| since(self.undo_shown.take(), &t.key));
+        self.undo_keys = toast
+            .filter(|_| keys)
+            .map(|t| since(self.undo_keys.take(), &t.key));
         let mut seen = HashMap::new();
         let mut cursor = None;
-        for (i, r) in self.model(cx).needs.iter().enumerate() {
+        for (i, r) in m.needs.iter().enumerate() {
             let Some(t) = r.one_tap(self.gates).filter(|_| self.unfolded(i)) else {
                 continue;
             };
@@ -315,6 +339,29 @@ impl HomeView {
         self.tapped = true;
         self.outcomes
             .update(cx, |o, cx| data::answer(o, Effect::OneTap(tap), cx));
+        cx.notify();
+        true
+    }
+
+    /// Undo of the held answer `key` (a real click, or U: `by_key`). The toast must still offer exactly
+    /// that answer, with nothing else pending, and have stood for `ARM_MS`. `false`: not taken. The server
+    /// decides whether it was in time.
+    pub(crate) fn undo(&mut self, key: &str, by_key: bool, cx: &mut Context<Self>) -> bool {
+        if self.tap_blocked(cx) || !self.gates.undo {
+            return false;
+        }
+        let now = self.now(cx);
+        let offered = self.model(cx).toast.is_some_and(|t| t.undo && t.key == key);
+        let armed = if by_key {
+            &self.undo_keys
+        } else {
+            &self.undo_shown
+        };
+        if !offered || !matches!(armed, Some((k, since)) if k == key && now >= since + ARM_MS) {
+            return false;
+        }
+        self.disarm();
+        self.outcomes.update(cx, |o, _| o.undo(key));
         cx.notify();
         true
     }
@@ -391,6 +438,8 @@ impl HomeView {
                 Some(r) if r.kind == crate::approvals::Kind::Tool => {
                     cx.emit(HomeEvent::OpenSession(r.key.clone()))
                 }
+                // an answer is on its way: no second card over it
+                Some(r) if r.held && r.kind == crate::approvals::Kind::Decision => {}
                 // a contract is read and approved in the outcome's own frame
                 Some(r) if r.kind == crate::approvals::Kind::Contract => {
                     cx.emit(HomeEvent::OpenOutcome(r.key.clone()))
@@ -464,7 +513,17 @@ impl HomeView {
         if !landed {
             return;
         }
-        let wanted = |id: &str| open.decision.as_deref().is_none_or(|d| d == id);
+        // a held answer closes its card: the toast (with Undo) takes over
+        let held = |id: &str| {
+            let mut held = st.held.iter().filter(|h| h.done.is_none());
+            held.any(|h| h.decision.as_deref() == Some(id))
+        };
+        if open.popup.as_ref().is_some_and(|p| held(&p.card.id)) {
+            // closed, not moved to the next card: that would cover the toast
+            self.open = None;
+            return;
+        }
+        let wanted = |id: &str| !held(id) && open.decision.as_deref().is_none_or(|d| d == id);
         let found = st.cards().iter().find(|c| c.resolvable() && wanted(&c.id));
         let Some(c) = found.cloned() else {
             self.open = None;
@@ -538,6 +597,10 @@ impl HomeView {
             Some(Act::OneTap) => {
                 let id = self.cursor_on.as_ref().map(|c| c.0.clone());
                 return !ev.is_held && id.is_some_and(|id| self.one_tap(&id, true, cx));
+            }
+            Some(Act::Undo) => {
+                let key = self.undo_keys.as_ref().map(|c| c.0.clone());
+                return !ev.is_held && key.is_some_and(|k| self.undo(&k, true, cx));
             }
             Some(Act::Kind(i)) => self.kind(i, cx),
             Some(Act::Open) | None => return false,
@@ -773,10 +836,9 @@ pub fn render(
     cx: &mut Context<HomeView>,
 ) -> AnyElement {
     if home.activation.is_none() {
-        // the window came or went: what was on screen before does not count, one-tap waits again
+        // the window came or went: what was on screen before does not count, one-tap and Undo wait again
         home.activation = Some(cx.observe_window_activation(window, |v, _, cx| {
-            v.armed.clear();
-            v.cursor_on = None;
+            v.disarm();
             cx.notify();
         }));
     }
@@ -799,6 +861,7 @@ pub fn render(
         home.welcome.menu = false;
     }
     let page = welcome.then(|| home.welcome_page(window, cx));
+    let toast = home.undo_toast(&m, cx);
     let body: Vec<AnyElement> = if m.loading {
         vec![home.skeleton()]
     } else if m.is_empty() {
@@ -886,6 +949,7 @@ pub fn render(
                         ),
                 )
         }))
+        .children(toast)
         .into_any_element()
 }
 

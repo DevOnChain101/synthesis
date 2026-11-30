@@ -470,6 +470,12 @@ impl SettingsSchema {
                 .help("A Needs you row rated low risk (T1) gets a button, and the A key, that sends the answer the orchestrator recommends. Higher tiers always need their card. A managed settings file wins."),
         );
         f.push(
+            Field::new("synt.approvals.undo_seconds", Execution, "Super Agent: Undo window (seconds)", Int { min: 0, max: 30 })
+                .def(json!(10))
+                .scope(Scope::UserManaged)
+                .help("An answer sent from Super Agent is held this long before it is applied, and Undo cancels it meanwhile (default 10, 0 = no hold and no Undo). A managed settings file wins."),
+        );
+        f.push(
             Field::new("synt.orchestrator.max_turns", Execution, "Super Agent: turns per attempt", Int { min: 1, max: 200 })
                 .def(json!(50))
                 .scope(Scope::UserManaged)

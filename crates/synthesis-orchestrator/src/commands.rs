@@ -3,8 +3,11 @@
 //! A surface only inserts a command row; the one writer of the outcome applies it here, exactly
 //! once. Before the commands, the decision driver settles expiry and invalidation, so a resolve
 //! that races either one finds the decision already `expired` or `invalidated` and is `stale`:
-//! an expired decision is never approved. [`apply_lifecycle`] applies `outcome.start|pause|resume|
-//! cancel|ack` the same way; a kind nobody here knows stays `queued`.
+//! an expired decision is never approved. A person's answer may ask to be held for a few seconds
+//! (`hold_ms`): it stays `queued` until then, and `command.revert` (Undo) cancels it. Reverts are
+//! applied first in every cycle, and nothing already applied is ever reverted. [`apply_lifecycle`]
+//! applies `outcome.start|pause|resume|cancel|ack` the same way; a kind nobody here knows stays
+//! `queued`.
 //!
 //! `outcome.contract.revise` (an `edit_scope` answer, B4) stores a revised contract as the next
 //! version, unapproved. Approving it (`outcome.contract.approve`, bound to its hash) is what moves
@@ -17,7 +20,8 @@ use synthesis_core::outcome::{Contract, DecisionState, OutcomeState, WorkItemId}
 use synthesis_events::Record;
 use synthesis_session::Error as StoreError;
 use synthesis_session::outcome::{
-    CommandRecord, CommandState, Effects, NewMessage, OutcomeWriter, Resolution, Sent, Surface,
+    CommandRecord, CommandState, Effects, NewMessage, OutcomeWriter, REVERT, REVERTIBLE,
+    Resolution, Sent, Surface,
 };
 use time::OffsetDateTime;
 
@@ -42,37 +46,59 @@ pub fn apply_queued_with(
 ) -> Result<Vec<CommandRecord>, SchedError> {
     driver.drive(w, now)?;
     let mut done = vec![];
-    for c in w.queued_commands(w.id())? {
-        if !matches!(
-            c.kind.as_str(),
-            "decision.resolve"
-                | "outcome.contract.approve"
-                | "outcome.contract.revise"
-                | "attempt.message"
-        ) {
-            continue;
-        }
-        if let Some(rec) = refuse_unless_allowed(w, &c)? {
-            done.push(rec);
-            continue;
-        }
-        let run = match c.kind.as_str() {
-            "decision.resolve" => resolve(w, &c, driver),
-            "outcome.contract.approve" => approve(w, &c),
-            "outcome.contract.revise" => revise(w, &c),
-            "attempt.message" => message(w, &c),
-            _ => continue,
-        };
-        done.push(match run {
-            Ok(rec) => rec,
-            // the database or the disk failed: stop, the commands stay queued
-            Err(e @ (StoreError::Sqlite(_) | StoreError::Io(_) | StoreError::Locked(_))) => {
-                return Err(e.into());
+    // every Undo first, so an answer it names is cancelled before it could be applied
+    for undo in [true, false] {
+        for c in w.queued_commands(w.id())? {
+            if undo != (c.kind == REVERT)
+                || !matches!(
+                    c.kind.as_str(),
+                    REVERT
+                        | "decision.resolve"
+                        | "outcome.contract.approve"
+                        | "outcome.contract.revise"
+                        | "attempt.message"
+                )
+                || c.held_until().is_some_and(|until| now < until)
+            {
+                continue;
             }
-            // anything else is about this command: refuse it with a generic reason (no row text
-            // or path reaches a surface) and go on with the others
-            Err(_) => deny(w, &c, "the command could not be applied")?,
-        });
+            if let Some(rec) = refuse_unless_allowed(w, &c)? {
+                done.push(rec);
+                continue;
+            }
+            // an answer that waited its hold never lands on an outcome that ended meanwhile
+            if c.held_until().is_some() && w.get_outcome(w.id())?.state.is_terminal() {
+                done.push(finish(
+                    w,
+                    &c,
+                    CommandState::Stale,
+                    json!({"reason": "the outcome ended while the answer was held"}),
+                )?);
+                continue;
+            }
+            let run = match c.kind.as_str() {
+                REVERT => revert(w, &c, driver),
+                "decision.resolve" => resolve(w, &c, driver),
+                "outcome.contract.approve" => approve(w, &c),
+                "outcome.contract.revise" => revise(w, &c),
+                "attempt.message" => message(w, &c),
+                _ => continue,
+            };
+            let rec = match run {
+                Ok(rec) => rec,
+                // the database or the disk failed: stop, the commands stay queued
+                Err(e @ (StoreError::Sqlite(_) | StoreError::Io(_) | StoreError::Locked(_))) => {
+                    return Err(e.into());
+                }
+                // anything else is about this command: refuse it with a generic reason (no row text
+                // or path reaches a surface) and go on with the others
+                Err(_) => deny(w, &c, "the command could not be applied")?,
+            };
+            // an Undo that arrived in this cycle keeps its target queued for the next one
+            if rec.state != CommandState::Queued {
+                done.push(rec);
+            }
+        }
     }
     // a contract that was just rebound: decisions and grants of the old version die now, not on a later tick
     if done
@@ -214,7 +240,7 @@ fn resolve(
         "classifier_version": crate::tier::CLASSIFIER_VERSION,
         "recommended": rated.recommended.map(|(id, _)| id),
         "batch_id": null,
-        "held_until": null,
+        "held_until": c.held_until_text(),
     });
     let run = w.apply_command(&c.idempotency_key, |tx, _| {
         audit_in(tx, c)?;
@@ -245,6 +271,101 @@ fn resolve(
         Err(e) if refused(&e) || matches!(e, StoreError::Tampered(_)) => deny(w, c, e),
         other => other,
     }
+}
+
+/// `command.revert`: cancels an answer that is still queued. One transaction finishes the target
+/// (`denied`, code `reverted`), writes `approval.reverted` and finishes the revert. A target that is
+/// finished already is not touched: `too_late`, or `already_resolved` when an earlier Undo took it.
+fn revert(
+    w: &mut OutcomeWriter,
+    c: &CommandRecord,
+    driver: &DecisionDriver,
+) -> Result<CommandRecord, StoreError> {
+    let key = c.params.get("target_key").and_then(Value::as_str);
+    // keys are scoped to the outcome: another outcome's command is not found here
+    let target = match key {
+        Some(k) => w.get_command(w.id(), k)?,
+        None => None,
+    };
+    let Some(target) = target.filter(|t| REVERTIBLE.contains(&t.kind.as_str())) else {
+        return finish(
+            w,
+            c,
+            CommandState::Denied,
+            json!({"code": "not_revertible",
+                   "reason": "there is no answer of this outcome with that key to undo"}),
+        );
+    };
+    let record = reverted_record(w, c, &target, driver);
+    w.apply_command(&c.idempotency_key, |tx, _| {
+        audit_in(tx, c)?;
+        let t = tx.command(&target.idempotency_key)?;
+        if t.state != CommandState::Queued {
+            let undone = t.result.as_ref().is_some_and(|r| r["code"] == "reverted");
+            return Ok(if undone {
+                (
+                    CommandState::AlreadyResolved,
+                    json!({"code": "already_resolved"}),
+                )
+            } else {
+                (
+                    CommandState::Stale,
+                    json!({"code": "too_late", "target_state": t.state,
+                           "reason": "too late: the answer was no longer waiting"}),
+                )
+            });
+        }
+        tx.finish_command(
+            &t,
+            CommandState::Denied,
+            json!({"code": "reverted", "revert_key": c.idempotency_key,
+                   "reason": "undone before it was applied"}),
+        )?;
+        tx.emit(synthesis_events::outcome::APPROVAL_REVERTED, record.clone())?;
+        Ok((
+            CommandState::Applied,
+            json!({"code": "reverted", "target_key": t.idempotency_key}),
+        ))
+    })
+}
+
+/// The `approval.reverted` payload: ids, codes and hashes only. The tier is what the owner rates the
+/// decision now; a rating that cannot be made never stops an Undo.
+fn reverted_record(
+    w: &OutcomeWriter,
+    c: &CommandRecord,
+    target: &CommandRecord,
+    driver: &DecisionDriver,
+) -> Value {
+    let text = |k: &str| target.params.get(k).cloned().unwrap_or(Value::Null);
+    let mut record = json!({
+        "revert_key": c.idempotency_key,
+        "target_key": target.idempotency_key,
+        "kind": target.kind,
+        "by": Principal::User(c.from_surface).label(),
+        "batch_id": null,
+    });
+    if target.kind == "decision.resolve" {
+        let tier = Resolution::from_command(target).ok().and_then(|r| {
+            let d = w
+                .list_decisions(w.id())
+                .ok()?
+                .into_iter()
+                .find(|d| d.id == r.decision_id)?;
+            let ceiling = driver.max_attempts.min(w.max_attempts_ceiling());
+            let o = w.get_outcome(w.id()).ok()?;
+            Some(crate::tier::assess(w, &o, &d, ceiling).tier.as_str())
+        });
+        record["decision_id"] = text("decision_id");
+        record["items"] = json!([{"decision_id": text("decision_id"),
+                                  "brief_sha256": text("brief_sha256")}]);
+        record["tiers"] = json!(tier.into_iter().collect::<Vec<_>>());
+    } else {
+        record["version"] = text("version");
+        record["hash"] = text("hash");
+        record["tiers"] = json!([crate::tier::Tier::T3.as_str()]);
+    }
+    record
 }
 
 fn approve(w: &mut OutcomeWriter, c: &CommandRecord) -> Result<CommandRecord, StoreError> {

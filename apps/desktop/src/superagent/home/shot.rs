@@ -1,6 +1,6 @@
 //! Development only (feature `shot`): the home alone, on the sample data, inside the panel's frame, offscreen to a PNG.
 //! `cargo run -p synthesis-desktop --features shot --example home_shot -- /dir` writes
-//! `home-{normal,queue,queue-card,card,empty,loading,error}.png` and `home-welcome{,-empty,-models,-picker}.png` (the main thread is needed, so it is an example, not a test).
+//! `home-{normal,queue,queue-card,undo,card,empty,loading,error}.png` and `home-welcome{,-empty,-models,-picker}.png` (the main thread is needed, so it is an example, not a test).
 //! `main.rs` does not know this view: the shell's own `--view super-agent` shot shows the home once it is wired in.
 
 use std::{path::Path, sync::Arc};
@@ -108,7 +108,19 @@ pub fn render(path: &Path, state: &str, (w, h): (f32, f32)) -> Result<(), Err> {
             if state == "normal" || state == "queue" {
                 o.set_waiting_tools(vec![("s1".into(), "Fix the flaky login test".into())], cx);
             }
-            if state.starts_with("queue") {
+            if state == "undo" {
+                o.state.held = vec![crate::superagent::outcomes::model::Held {
+                    outcome: "o_auth".into(),
+                    key: "k".into(),
+                    decision: Some("d_91bc".into()),
+                    until_ms: SAMPLE_NOW + 8_000,
+                    undo: false,
+                    note: None,
+                    done: None,
+                    applied: false,
+                }];
+            }
+            if state.starts_with("queue") || state == "undo" {
                 o.state.queue = Some(crate::superagent::outcomes::sample::queue());
                 o.state.one_tap = true;
             }

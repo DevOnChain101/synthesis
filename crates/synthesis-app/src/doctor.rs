@@ -580,6 +580,14 @@ pub fn rows(env: &Env, cwd: &Path, trusted: bool) -> Vec<Row> {
             Level::Ok,
             format!("approvals: one-tap on low-risk answers is {one_tap}"),
         );
+        let undo = match st.synthesis.approvals.undo_seconds {
+            0 => "off (answers apply at once)".to_string(),
+            n => format!("{n} seconds"),
+        };
+        add(
+            Level::Ok,
+            format!("approvals: Undo window of a Super Agent answer: {undo}"),
+        );
     }
     if st.synthesis.orchestrator.fail_closed {
         add(

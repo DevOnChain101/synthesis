@@ -235,6 +235,7 @@ fn off_by_default_every_method_but_status_is_refused_and_nothing_is_created() {
     }
     features.push("approvals_queue");
     features.push("approvals_one_tap");
+    features.push("approvals_undo");
     assert_eq!(st["features"], json!(features));
     assert!(matches!(c.outcomes(None), Err(ClientError::Refused(e)) if e.contains("off")));
     assert!(
@@ -1548,4 +1549,408 @@ fn ap_one_tap_wire_form_and_unknown_mechanisms_are_refused() {
     // outcome.get names the folder the approve dialog shows
     let o = r.client(Surface::Superagent).outcome(&r.outcome).unwrap();
     assert!(o.repo_root.unwrap().ends_with("repo"));
+}
+
+// ---- Undo (docs/specs/approvals.md P3) -------------------------------------------------------------
+
+const HOLD: u64 = 10_000;
+
+impl Rig {
+    /// The owner's tick at `now`.
+    fn owner_at(&mut self, now: OffsetDateTime) -> Vec<CommandRecord> {
+        apply_queued(self.wm(), now).unwrap()
+    }
+
+    /// When the hold of the command stored under `key` ends.
+    fn held_until(&self, key: &str) -> OffsetDateTime {
+        let rec = self.w().get_command(self.w().id(), key).unwrap().unwrap();
+        rec.held_until().expect("held")
+    }
+
+    fn command(&self, key: &str) -> CommandRecord {
+        self.w().get_command(self.w().id(), key).unwrap().unwrap()
+    }
+
+    /// A pending `ambiguity` decision answered `REST` from Super Agent under `key`, held.
+    fn held_answer(&mut self, key: &str) -> (OutcomeClient<InProc>, String) {
+        self.decide("q", 20, |_| {});
+        let mut c = self.client(Surface::Superagent);
+        c.hold_for(HOLD);
+        let card = self.card(&mut c);
+        let sent = c.resolve(&self.outcome, &card, "REST", key, None).unwrap();
+        assert_eq!(sent.state, CommandState::Queued);
+        assert_eq!(sent.result["code"], "held", "{sent:?}");
+        assert!(sent.result["held_until"].is_string());
+        (c, card.id)
+    }
+
+    fn approvals_of(&self) -> usize {
+        let d = self.w().list_decisions(self.w().id()).unwrap().remove(0);
+        self.w().decision_approvals(&d.id).unwrap().len()
+    }
+
+    fn reverted_events(&self, c: &mut OutcomeClient<InProc>) -> Vec<Value> {
+        let (page, _) = c.approvals_history(&self.outcome, 0).unwrap();
+        page.into_iter()
+            .filter(|e| e["type"] == "approval.reverted")
+            .collect()
+    }
+}
+
+const MS: time::Duration = time::Duration::milliseconds(1);
+
+#[test]
+fn ap_undo_race_a_held_answer_waits_and_is_applied_once_when_the_hold_ends() {
+    let mut r = rig();
+    let (mut c, id) = r.held_answer("a");
+    let until = r.held_until("a");
+    assert!(r.owner_at(OffsetDateTime::now_utc()).is_empty());
+    assert!(r.owner_at(until - MS).is_empty());
+    assert!(r.pending(&id), "nothing was applied during the hold");
+    let done = r.owner_at(until);
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].state, CommandState::Applied, "{done:?}");
+    assert!(r.owner_at(until + MS).is_empty(), "once");
+    assert_eq!(r.approvals_of(), 1);
+    let (page, _) = c.approvals_history(&r.outcome, 0).unwrap();
+    let audit = &page[0]["payload"]["audit"];
+    assert_eq!(
+        audit["held_until"],
+        json!(r.command("a").held_until_text()),
+        "{audit}"
+    );
+}
+
+#[test]
+fn ap_undo_race_a_revert_wins_before_at_and_after_the_hold_until_the_owner_applies() {
+    for offset in [-9_000i64, -1, 0, 1, 60_000] {
+        let mut r = rig();
+        let (mut c, id) = r.held_answer("a");
+        let until = r.held_until("a");
+        let sent = c.revert(&r.outcome, "a", "u").unwrap();
+        assert_eq!(sent.state, CommandState::Queued, "{offset}");
+        let done = r.owner_at(until + time::Duration::milliseconds(offset));
+        assert_eq!(done.len(), 1, "{offset}: {done:?}");
+        let target = r.command("a");
+        assert_eq!(target.state, CommandState::Denied, "{offset}");
+        assert_eq!(target.result.as_ref().unwrap()["code"], "reverted");
+        assert_eq!(target.result.as_ref().unwrap()["revert_key"], "u");
+        assert_eq!(r.command("u").state, CommandState::Applied);
+        assert!(r.owner_at(until + time::Duration::hours(1)).is_empty());
+        assert!(r.pending(&id), "{offset}: no effect");
+        let e = r.reverted_events(&mut c);
+        assert_eq!(e.len(), 1);
+        let p = &e[0]["payload"];
+        assert_eq!(
+            (&p["target_key"], &p["revert_key"], &p["by"], &p["kind"]),
+            (
+                &json!("a"),
+                &json!("u"),
+                &json!("user:superagent"),
+                &json!("decision.resolve")
+            )
+        );
+        assert_eq!(p["items"][0]["decision_id"], json!(id));
+        assert_eq!(p["tiers"], json!(["T2"]));
+        // a second Undo, and a replay of the first, change nothing
+        c.revert(&r.outcome, "a", "u2").unwrap();
+        r.owner_at(until);
+        assert_eq!(r.command("u2").state, CommandState::AlreadyResolved);
+        assert_eq!(
+            c.revert(&r.outcome, "a", "u").unwrap().state,
+            CommandState::Applied
+        );
+        assert!(r.owner_at(until).is_empty());
+        assert_eq!(r.reverted_events(&mut c).len(), 1);
+        // the same answer sent again under the same key is the reverted one, not a new answer
+        let card = r.card(&mut c);
+        let again = c.resolve(&r.outcome, &card, "REST", "a", None).unwrap();
+        assert_eq!(again.result["code"], "reverted");
+        // and a new one works
+        c.hold_for(0);
+        c.resolve(&r.outcome, &card, "RPC", "b", None).unwrap();
+        r.owner_at(until);
+        assert_eq!(r.command("b").state, CommandState::Applied);
+    }
+}
+
+#[test]
+fn ap_undo_race_after_the_effect_it_is_too_late_and_nothing_changes() {
+    let mut r = rig();
+    let (mut c, _) = r.held_answer("a");
+    let until = r.held_until("a");
+    r.owner_at(until);
+    let applied = r.command("a");
+    c.revert(&r.outcome, "a", "u").unwrap();
+    r.owner_at(until + MS);
+    let u = r.command("u");
+    assert_eq!(u.state, CommandState::Stale);
+    assert_eq!(u.result.as_ref().unwrap()["code"], "too_late");
+    assert_eq!(u.result.as_ref().unwrap()["target_state"], "applied");
+    assert_eq!(r.command("a"), applied, "an applied answer never changes");
+    assert_eq!(r.approvals_of(), 1);
+    assert!(r.reverted_events(&mut c).is_empty());
+}
+
+#[test]
+fn ap_undo_waiting_blocks_any_other_finish_of_its_target() {
+    let mut r = rig();
+    let (mut c, _) = r.held_answer("a");
+    c.revert(&r.outcome, "a", "u").unwrap();
+    // an apply that races the revert (it arrived after this cycle read the reverts) is a no-op
+    let got = r
+        .wm()
+        .apply_command("a", |_, _| panic!("a waiting Undo owns the command"))
+        .unwrap();
+    assert_eq!(got.state, CommandState::Queued);
+}
+
+#[test]
+fn ap_revert_other_outcome_unknown_key_and_non_answers_are_refused() {
+    let mut r = rig();
+    let (mut c, id) = r.held_answer("a");
+    c.command("pause", &r.outcome, None, "p").unwrap();
+    for (key, target) in [("u1", "nothing"), ("u2", "p"), ("u3", "u1")] {
+        c.revert(&r.outcome, target, key).unwrap();
+    }
+    r.owner_at(OffsetDateTime::now_utc());
+    for key in ["u1", "u2", "u3"] {
+        let u = r.command(key);
+        assert_eq!(u.state, CommandState::Denied, "{key}");
+        assert_eq!(u.result.unwrap()["code"], "not_revertible");
+    }
+    assert!(r.pending(&id));
+    assert_eq!(r.command("a").state, CommandState::Queued);
+    // the keys are per outcome: another outcome finds nothing to undo under "a"
+    let other = rig();
+    let mut o = other.client(Surface::Superagent);
+    o.revert(&other.outcome, "a", "u").unwrap();
+    let mut other = other;
+    other.owner_at(OffsetDateTime::now_utc());
+    assert_eq!(other.command("u").result.unwrap()["code"], "not_revertible");
+    assert!(r.command("a").state == CommandState::Queued);
+}
+
+#[test]
+fn ap_held_answer_expires_stale() {
+    let mut r = rig();
+    let (_, id) = r.held_answer("a");
+    r.set_clock(later_a_day);
+    r.owner_at(later_a_day());
+    assert_eq!(r.command("a").state, CommandState::Stale);
+    assert!(r.pending_row_gone(&id));
+}
+
+fn later_a_day() -> OffsetDateTime {
+    OffsetDateTime::now_utc() + time::Duration::hours(30)
+}
+
+impl Rig {
+    fn pending_row_gone(&self, id: &str) -> bool {
+        let all = self.w().list_decisions(self.w().id()).unwrap();
+        let d = all.iter().find(|d| d.id.to_string() == id).unwrap();
+        d.row_state == DecisionState::Expired
+            && self.w().decision_approvals(&d.id).unwrap().is_empty()
+    }
+}
+
+#[test]
+fn ap_held_answer_whose_decision_moved_is_stale_or_already_resolved() {
+    // another surface answers at once (the CLI never holds): the held answer finds it resolved
+    let mut r = rig();
+    let (_, _) = r.held_answer("a");
+    let until = r.held_until("a");
+    let mut cli = r.client(Surface::Cli);
+    let card = r.card(&mut cli);
+    let sent = cli.resolve(&r.outcome, &card, "RPC", "cli", None).unwrap();
+    assert!(sent.result.is_null(), "no hold: {sent:?}");
+    r.owner_at(OffsetDateTime::now_utc());
+    assert_eq!(r.command("cli").state, CommandState::Applied);
+    r.owner_at(until);
+    assert_eq!(r.command("a").state, CommandState::AlreadyResolved);
+    assert_eq!(r.approvals_of(), 1);
+}
+
+#[test]
+fn ap_restart_during_the_hold_keeps_it_held_and_applies_it_once() {
+    let mut r = rig();
+    let (_, id) = r.held_answer("a");
+    let until = r.held_until("a");
+    r.set_clock(OffsetDateTime::now_utc);
+    assert!(r.owner_at(until - MS).is_empty());
+    assert!(r.pending(&id));
+    assert_eq!(r.held_until("a"), until, "the hold is the row's");
+    r.set_clock(OffsetDateTime::now_utc);
+    assert_eq!(r.owner_at(until + MS).len(), 1);
+    r.set_clock(OffsetDateTime::now_utc);
+    assert!(r.owner_at(until + MS).is_empty());
+    assert_eq!(r.approvals_of(), 1);
+    // an Undo stored while no owner ran still wins over an answer whose hold is over
+    let mut r = rig();
+    let (mut c, id) = r.held_answer("a");
+    c.revert(&r.outcome, "a", "u").unwrap();
+    r.set_clock(OffsetDateTime::now_utc);
+    r.owner_at(r.held_until("a") + time::Duration::hours(1));
+    assert_eq!(r.command("a").result.unwrap()["code"], "reverted");
+    assert!(r.pending(&id));
+}
+
+#[test]
+fn ap_undo_hold_bounds_and_wire_form() {
+    let r = rig();
+    let mut r = r;
+    r.decide("q", 20, |_| {});
+    let mut c = r.client(Surface::Superagent);
+    let card = r.card(&mut c);
+    c.hold_for(30_001);
+    let e = c.resolve(&r.outcome, &card, "REST", "x", None).unwrap_err();
+    assert!(e.to_string().contains("hold_out_of_range"), "{e}");
+    // the store refuses it too, whoever inserts
+    for bad in [json!(30_001), json!(-1), json!("10"), json!(1.5)] {
+        let got = r.store.enqueue_command(synthesis_session::outcome::NewCommand {
+            outcome_id: r.w().id().clone(),
+            idempotency_key: "y".into(),
+            kind: "decision.resolve".into(),
+            params: json!({"decision_id": card.id, "choice": "REST", "brief_sha256": card.brief_sha256, "hold_ms": bad}),
+            expected_revision: Some(card.revision),
+            from_surface: Surface::Superagent,
+        });
+        assert!(got.is_err(), "{bad}");
+    }
+    let wire: Call = serde_json::from_value(json!({"method": "command.revert", "params":
+        {"outcome": r.outcome, "target_key": "a", "idempotency_key": "u", "surface": "superagent"}}))
+    .unwrap();
+    assert!(wire.is_outcome() && wire.surface() == Some(Surface::Superagent));
+    assert!(
+        Service::read_only(&r.home, true).handle(wire).is_err(),
+        "a read-only link queues no Undo"
+    );
+    // the policy a surface reads: the setting, 0 on a read-only link
+    let mut st = settings(true);
+    st.synthesis.approvals.undo_seconds = 7;
+    let on = rows(Service::new(&r.home, true).with_settings(&st)).0;
+    assert_eq!(on["undo_seconds"], 7);
+    let ro = rows(Service::read_only(&r.home, true).with_settings(&st)).0;
+    assert_eq!(ro["undo_seconds"], 0);
+}
+
+#[test]
+fn ap_a_held_contract_approval_can_be_undone_and_an_applied_one_cannot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = synthesis_core::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let home = base.join("home");
+    let store = Store::open(
+        &home,
+        StoreOptions {
+            schema_target: SCHEMA_VERSION_OUTCOMES,
+            ..StoreOptions::default()
+        },
+    )
+    .unwrap();
+    let ws = WorkspaceContext::open("w", &repo, &repo, &[], base.join("cart"), "pg").unwrap();
+    let mut w = store
+        .create_outcome(NewOutcome {
+            workspace: &ws,
+            base_commit: "c0ffee".into(),
+            contract: &contract(),
+            policy: &OutcomePolicy::new(true, 16, 10, 24),
+        })
+        .unwrap();
+    let rev = w.get_outcome(w.id()).unwrap().revision;
+    w.transition_outcome(
+        rev,
+        OutcomeState::ContractPending,
+        None,
+        &Effects::default(),
+    )
+    .unwrap();
+    let id = w.id().to_string();
+    let hash = w.get_contract(w.id(), 1).unwrap().1;
+    let mut c = OutcomeClient::new(InProc(Service::new(&home, true)), Surface::Superagent);
+    c.hold_for(HOLD);
+    let status = |w: &OutcomeWriter, k: &str| w.get_command(w.id(), k).unwrap().unwrap();
+    c.approve_contract(&id, 1, &hash, "a").unwrap();
+    let e = c.approve_contract(&id, 1, &hash, "twice").unwrap_err();
+    assert!(e.to_string().contains("already_held"), "{e}");
+    assert!(
+        apply_queued(&mut w, OffsetDateTime::now_utc())
+            .unwrap()
+            .is_empty()
+    );
+    c.revert(&id, "a", "u").unwrap();
+    apply_queued(&mut w, OffsetDateTime::now_utc()).unwrap();
+    assert_eq!(status(&w, "a").state, CommandState::Denied);
+    assert!(!w.get_contract(w.id(), 1).unwrap().2, "not approved");
+    let (page, _) = c.approvals_history(&id, 0).unwrap();
+    assert_eq!(page[0]["payload"]["tiers"], json!(["T3"]));
+    assert_eq!(page[0]["payload"]["hash"], json!(hash));
+    c.approve_contract(&id, 1, &hash, "b").unwrap();
+    let until = status(&w, "b").held_until().unwrap();
+    apply_queued(&mut w, until).unwrap();
+    assert!(w.get_contract(w.id(), 1).unwrap().2);
+    c.revert(&id, "b", "u2").unwrap();
+    apply_queued(&mut w, until).unwrap();
+    assert_eq!(status(&w, "u2").result.unwrap()["code"], "too_late");
+    assert!(w.get_contract(w.id(), 1).unwrap().2, "still approved");
+}
+
+#[test]
+fn ap_held_answer_of_a_cancelled_outcome_has_no_effect() {
+    let mut r = rig();
+    let (_, id) = r.held_answer("a");
+    let until = r.held_until("a");
+    let rev = r.w().get_outcome(r.w().id()).unwrap().revision;
+    r.wm()
+        .transition_outcome(
+            rev,
+            OutcomeState::Cancelled,
+            Some("cancelled"),
+            &Effects::default(),
+        )
+        .unwrap();
+    r.owner_at(until);
+    assert_eq!(r.command("a").state, CommandState::Stale);
+    assert_eq!(r.approvals_of(), 0, "{id}");
+}
+
+#[test]
+fn ap_a_second_held_answer_to_the_same_decision_is_refused_until_the_first_is_finished() {
+    let mut r = rig();
+    let (mut c, _) = r.held_answer("a");
+    let card = r.card(&mut c);
+    let e = c
+        .resolve(&r.outcome, &card, "RPC", "b", None)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("already_held"), "{e}");
+    assert!(r.w().get_command(r.w().id(), "b").unwrap().is_none());
+    // the same key again is the stored command, not a second one
+    assert_eq!(
+        c.resolve(&r.outcome, &card, "REST", "a", None)
+            .unwrap()
+            .state,
+        CommandState::Queued
+    );
+    // an unheld answer (the CLI) is not refused
+    let mut cli = r.client(Surface::Cli);
+    cli.resolve(&r.outcome, &card, "RPC", "cli", None).unwrap();
+    // after the Undo the person answers again
+    c.revert(&r.outcome, "a", "u").unwrap();
+    assert!(
+        c.resolve(&r.outcome, &card, "RPC", "b", None).is_err(),
+        "not yet applied"
+    );
+    let mut r = rig();
+    let (mut c, _) = r.held_answer("a");
+    c.revert(&r.outcome, "a", "u").unwrap();
+    r.owner_at(OffsetDateTime::now_utc());
+    let card = r.card(&mut c);
+    assert_eq!(
+        c.resolve(&r.outcome, &card, "RPC", "b", None)
+            .unwrap()
+            .state,
+        CommandState::Queued
+    );
 }

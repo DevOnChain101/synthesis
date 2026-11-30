@@ -8,7 +8,8 @@ use super::card::{more_label, shown_rows, why_not};
 use super::data::{self, Gates, Target};
 use super::*;
 use crate::approvals::{Ages, Popup, decision_rows};
-use crate::superagent::outcomes::model::Tap;
+use crate::superagent::outcomes::link::{Link, Req};
+use crate::superagent::outcomes::model::{Held, Tap};
 use crate::superagent::outcomes::popup::SAMPLE_NOW;
 use crate::superagent::outcomes::sample;
 
@@ -79,6 +80,7 @@ fn the_keyboard_map() {
     assert_eq!(act("k", false, false), Some(Act::Up));
     assert_eq!(act("enter", false, false), Some(Act::Open));
     assert_eq!(act("a", false, false), Some(Act::OneTap));
+    assert_eq!(act("u", false, false), Some(Act::Undo));
     assert_eq!(
         act("r", false, false),
         None,
@@ -933,4 +935,163 @@ fn a_change_of_window_activation_starts_the_delay_again(cx: &mut TestAppContext)
     wait(v, &h, &o, 20_000 + ARM_MS);
     assert!(press(v, &h, "a", Modifiers::default()));
     assert_eq!(sent(v, &o), 1);
+}
+
+fn held(key: &str, decision: &str) -> Held {
+    Held {
+        outcome: "o_auth".into(),
+        key: key.into(),
+        decision: Some(decision.into()),
+        until_ms: SAMPLE_NOW + 10_000,
+        undo: false,
+        note: None,
+        done: None,
+        applied: false,
+    }
+}
+
+fn hold(v: &mut VisualTestContext, h: &Entity<HomeView>, o: &Entity<OutcomesView>, all: Vec<Held>) {
+    o.update(v, |o, cx| {
+        o.state.held = all;
+        cx.notify();
+    });
+    redraw(v, h);
+}
+
+fn undone(rx: &std::sync::mpsc::Receiver<Req>) -> Vec<String> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|r| match r {
+            Req::Undo(k) => Some(k),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_toast_says_what_is_held_and_offers_undo_only_while_it_can_be_sent() {
+    let mut st = sample::state();
+    let say = |st: &crate::superagent::outcomes::model::State, now| {
+        data::build(st, vec![], now).toast.unwrap()
+    };
+    st.held = vec![held("k1", "d_91bc")];
+    let t = say(&st, SAMPLE_NOW);
+    assert!(
+        t.undo && t.text.starts_with("Answer: sent, applies in 10 s"),
+        "{t:?}"
+    );
+    let t = say(&st, SAMPLE_NOW + 11_000);
+    assert!(
+        t.undo && t.text.contains("waiting for Super-Agent"),
+        "{t:?}"
+    );
+    st.held.push(held("k2", "d_7f3a"));
+    st.held[1].decision = None;
+    let t = say(&st, SAMPLE_NOW);
+    assert_eq!(t.key, "k2", "the newest");
+    assert!(t.text.starts_with("Contract approval") && t.text.ends_with("1 more held"));
+    st.held[1].undo = true;
+    assert!(!say(&st, SAMPLE_NOW).undo, "once");
+    for h in &mut st.held {
+        h.done = Some(("Undone: nothing was applied".into(), SAMPLE_NOW));
+    }
+    let t = say(&st, SAMPLE_NOW);
+    assert!(!t.undo && t.text.contains("Undone"), "{t:?}");
+    st.held = vec![held("k1", "d_91bc")];
+    st.screen = Screen::Unreachable("gone".into());
+    let t = say(&st, SAMPLE_NOW);
+    assert!(
+        !t.undo && t.text.contains("waiting for Super-Agent"),
+        "{t:?}"
+    );
+    st.screen = Screen::Ready;
+    st.items[0].row.goal = "x".repeat(500);
+    assert!(say(&st, SAMPLE_NOW).text.chars().count() < 100, "cut");
+    st.held.clear();
+    assert!(data::build(&st, vec![], SAMPLE_NOW).toast.is_none());
+}
+
+#[gpui::test]
+fn u_and_the_button_follow_the_one_tap_rules(cx: &mut TestAppContext) {
+    let (h, o, v) = tap_home(cx);
+    let (link, rx) = Link::fake();
+    o.update(v, |o, _| o.set_link(link));
+    let none = Modifiers::default;
+    assert!(v.debug_bounds("home-toast").is_none());
+    assert!(!press(v, &h, "u", none()), "nothing is held");
+    hold(v, &h, &o, vec![held("k1", "d_91bc")]);
+    assert!(v.debug_bounds("home-toast").is_some());
+    assert!(v.debug_bounds("home-held").is_some(), "the row says so");
+    assert!(v.debug_bounds("home-one-tap").is_none(), "no second answer");
+    // the delay
+    assert!(!press(v, &h, "u", none()));
+    click(v, "home-undo");
+    assert_eq!(undone(&rx), Vec::<String>::new());
+    // a card over it: no button, no key, and the delay starts over
+    h.update(v, |h, cx| {
+        h.review_decision("o_auth", Some("d_7f3a".into()), cx)
+    });
+    wait(v, &h, &o, 2_000);
+    assert!(v.debug_bounds("home-toast").is_some());
+    assert!(v.debug_bounds("home-undo").is_none());
+    press(v, &h, "u", none());
+    assert!(press(v, &h, "escape", none()));
+    redraw(v, &h);
+    assert!(!press(v, &h, "u", none()), "just back");
+    assert_eq!(undone(&rx), Vec::<String>::new());
+    // a newer answer is a new toast
+    wait(v, &h, &o, 3_000);
+    hold(v, &h, &o, vec![held("k1", "d_91bc"), held("k2", "d_7f3a")]);
+    assert!(!press(v, &h, "u", none()), "the new one waits");
+    // the window went and came
+    v.update(|window, _| window.activate_window());
+    v.run_until_parked();
+    wait(v, &h, &o, 4_000);
+    v.deactivate_window();
+    v.run_until_parked();
+    v.update(|window, _| window.activate_window());
+    v.run_until_parked();
+    assert!(!press(v, &h, "u", none()));
+    wait(v, &h, &o, 4_000 + ARM_MS);
+    // a held key does nothing
+    let ev = KeyDownEvent {
+        keystroke: Keystroke {
+            modifiers: none(),
+            key: "u".into(),
+            key_char: None,
+        },
+        is_held: true,
+        prefer_character_input: false,
+    };
+    assert!(!h.update(v, |h, cx| h.on_key(&ev, cx)));
+    assert!(press(v, &h, "u", none()));
+    assert_eq!(undone(&rx), ["k2"]);
+    wait(v, &h, &o, 10_000);
+    click(v, "home-undo");
+    assert_eq!(undone(&rx), ["k2"], "the click after the same delay");
+}
+
+#[gpui::test]
+fn a_card_whose_answer_is_held_closes(cx: &mut TestAppContext) {
+    let (h, o, v) = tap_home(cx);
+    h.update(v, |h, cx| {
+        h.review_decision("o_auth", Some("d_7f3a".into()), cx)
+    });
+    redraw(v, &h);
+    assert!(v.debug_bounds("home-card").is_some());
+    hold(v, &h, &o, vec![held("k1", "d_7f3a")]);
+    assert!(v.debug_bounds("home-card").is_none());
+    // a card opened by outcome alone closes too: it does not move on over the toast
+    hold(v, &h, &o, vec![]);
+    h.update(v, |h, cx| h.review("o_auth", cx));
+    redraw(v, &h);
+    let first = h.read_with(v, |h, _| {
+        h.open
+            .as_ref()
+            .and_then(|o| o.popup.as_ref())
+            .map(|p| p.card.id.clone())
+    });
+    hold(v, &h, &o, vec![held("k2", &first.expect("a card"))]);
+    assert!(v.debug_bounds("home-card").is_none());
+    wait(v, &h, &o, ARM_MS);
+    assert!(v.debug_bounds("home-undo").is_some(), "Undo is there");
 }

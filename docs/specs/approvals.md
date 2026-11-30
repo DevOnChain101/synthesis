@@ -1,6 +1,6 @@
 # Spec: Approvals A1/A4 (risk tiers, Needs you queue, one-tap, batch, Undo, auto-decide, blocks-wN)
 
-Status: Proposed (2026-11-26); P1 and P2 built (sections 15 and 16 record where the code differs from the first draft). Implementation spec for backlog item F ("Approvals A1/A4") and the owner direction of 2026-11-26 ("allow several approval mechanisms").
+Status: Proposed (2026-11-26); P1, P2 and P3 built (sections 15 to 17 record where the code differs from the first draft). Implementation spec for backlog item F ("Approvals A1/A4") and the owner direction of 2026-11-26 ("allow several approval mechanisms").
 Builds on `docs/specs/approvals-concept.md` (the concept; its tier idea, threat list and classifier rules stay) and replaces its delivery rows A1, A4 (the mechanism part) and A6 with the slices of section 12. The concept's A2 (brief fields), A3 (non-blocking asks inside an attempt), A4-provisional (T1 `assumption_review` with checkpoints) and A7 (deferred asks in own sessions) are NOT in this spec; section 14 says how they plug in later.
 Owner principle: HANDOFF 7bl (2026-11-18); owner Q1 2026-11-18 (HANDOFF 7bq); home decision D10 2026-11-21 (`super-agent-s1.md` 5.5); 2026-11-26 "several mechanisms".
 Related: ADR-016, ADR-019, ADR-021 (protocol, `needs_you`, brief rules), `docs/specs/super-agent-s1.md` 5.5 and 6, `docs/specs/permissions.md`, `docs/specs/conductor.md` 3.2, `docs/specs/config.md` 6.1, `docs/specs/events.md` 7.
@@ -597,3 +597,35 @@ Nothing runs on `auto_eligible` today (`Confirm::Auto` only marks it). Before an
 | 7.4 `outcome.get.repo_root` | also on `outcome.list` rows (one builder). Against an orchestrator that does not send it, the Super Agent cannot approve: update `synt` |
 | 11 `ap-forged-recommended-denied` | covered by the owner test: a one-tap with any other choice is `denied` |
 
+
+## 17. P3 as built (where the code differs from the draft)
+
+| Draft | Code |
+|---|---|
+| 4.3 reverts first | also: while a revert is queued, `apply_command` finishes nothing else under its target key (same immediate transaction as the effect), so a revert stored between the owner's revert pass and the apply still wins in the next cycle |
+| 4.3 Apply: "exactly as today" | one addition: a held answer or approval whose outcome is terminal (cancelled, ...) when the hold ends is `stale`. Without a hold the old behaviour is unchanged |
+| 5.2 `approval.reverted` | `tiers[]` is the owner's rating at revert time (T3 for a contract); a rating that cannot be made leaves it empty and never stops the Undo. A contract record carries `version` and `hash` instead of `items`; `batch_id` is null until P4 |
+| 6.2 target kinds include `decision.resolve_many` | not in the list until P4 adds the kind |
+| 6.3 `held` | `command.status` computes it on read from the row; nothing stores it |
+| 9 settings read by `outcome_policy.rs` | `synthesis-settings`, like `one_tap`; a managed unknown key still switches one-tap off and gives the default window |
+| 9 Desktop Settings group (P5) | only the generic settings row for `undo_seconds`, beside `one_tap` |
+| 7.1 toast | at the foot of the home, outside the scrolled column; one line: what, state, goal (cut at 48 characters), "N more held". The newest held answer only; U undoes that one |
+| 7.1, 7.2 Undo and U | the same rules as A: no card, picker, dialog, menu, chat ask or answer in flight; U needs the home to hold the keyboard and the toast to have offered that answer for `ARM_MS`; a click needs a real click and the same delay; a change of window activation starts both again; a held key does nothing |
+| A row with a held answer | "Answer held" in place of Review, no one-tap, and its open card closes. A contract row still opens its outcome |
+| 7.4 the approve dialog gains the hold | after Approve the goal form returns to its review (new idempotency key), the home is shown with the toast, and the form's tab closes when the approval is applied. After an Undo the person can approve again from that tab. If the tab was closed, the desktop has no other way to approve a stored draft (as before P3): `synt outcome approve` |
+| 4.8 link lost | the held list outlives a reconnect and the toast says "sent, waiting for Super-Agent"; Undo is offered only while the link is up |
+| 10 `run/orch.log` lines per held and reverted command | not added: the audit is the chained events (`command.finished`, `approval.reverted`) |
+| 11 E2E with a scripted provider | not written; the owner function is covered by `ap-undo-*` tests in `outcome_proto.rs` |
+
+After the security review of #310:
+
+| Rule | Code |
+|---|---|
+| one held answer per target | a held `decision.resolve` or `outcome.contract.approve` is refused (`already_held`, at the call) while a queued command of the same kind names the same decision, or contract version, of the outcome. Checked in the insert statement itself. A retry of the stored key and an unheld command (the CLI) are not refused. After an Undo the next answer is accepted once the owner has applied the revert |
+| unknown policy | a surface that sees `approvals_undo` and has not read the policy holds the default 10 s; only a policy read as 0 sends no hold; a retry of a key asks for the same hold |
+| lost reply | the desktop follows a held command whose reply was lost (so Undo is offered); a status read that fails keeps it pending, and only "no such command" ends it as "Not sent" |
+| approve while held | the goal form's Approve is disabled until the held approval is applied or ends without approving |
+
+Notes: a command held by a surface and still queued when the owner is down applies on the next start, and Undo cannot be sent meanwhile. The hold and `already_held` protect a person from their own mistake; neither is a security boundary against a holder of `run/orch.key`, which can send an unheld answer or revert another's.
+
+Known limits: an older `synt` started on a store with a queued held answer applies it at once and leaves a queued `command.revert` unapplied. The hold uses the host's wall clock: set back, a held answer waits longer (it can still be undone); set forward, the window is shorter. A held answer whose decision expires inside the window is `stale`, although the person answered in time.

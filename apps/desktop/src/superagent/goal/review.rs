@@ -260,8 +260,18 @@ pub(super) fn page(f: &GoalForm, window: &Window, cx: &mut Context<GoalForm>) ->
                 .child(
                     kit::button(
                         "sa-goal-review-approve",
-                        if approving { "Approving..." } else { "Approve contract..." },
-                        if r.approvable() && !approving { ButtonKind::Primary } else { ButtonKind::Disabled },
+                        if approving {
+                            "Approving..."
+                        } else if f.held {
+                            "Approval held"
+                        } else {
+                            "Approve contract..."
+                        },
+                        if r.approvable() && !approving && !f.held {
+                            ButtonKind::Primary
+                        } else {
+                            ButtonKind::Disabled
+                        },
                         f.stops.review_approve.is_focused(window),
                         Some(Box::new(cx.listener(|v, e: &gpui::ClickEvent, window, cx| {
                             if !e.is_keyboard() {

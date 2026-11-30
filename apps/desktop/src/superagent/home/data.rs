@@ -11,10 +11,10 @@ use crate::approvals::{self, Kind, Row};
 use crate::live::now_ms;
 use crate::superagent::kit::Status;
 use crate::superagent::outcomes::OutcomesView;
-use crate::superagent::outcomes::model::{Effect, Item, Screen, State, Tap};
+use crate::superagent::outcomes::model::{Effect, Held, Item, Screen, State, Tap};
 
-/// The mechanisms of docs/specs/approvals.md this build draws: one-tap (P2). Batch apply (P4) and Undo (P3) come
-/// later; nothing draws them while their gate is false.
+/// The mechanisms of docs/specs/approvals.md this build draws: one-tap (P2) and Undo (P3). Batch apply (P4)
+/// comes later; nothing draws it while its gate is false.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Gates {
     pub one_tap: bool,
@@ -26,7 +26,7 @@ impl Gates {
     pub const SHIPPED: Self = Self {
         one_tap: true,
         batch: false,
-        undo: false,
+        undo: true,
     };
 }
 
@@ -53,6 +53,8 @@ pub struct NeedRow {
     pub expires_ms: Option<i64>,
     /// "snoozed until 14:30".
     pub snoozed: Option<String>,
+    /// An answer to it is being held: no second one is offered.
+    pub held: bool,
 }
 
 impl NeedRow {
@@ -67,6 +69,61 @@ impl NeedRow {
     pub fn id(&self) -> &str {
         self.decision.as_deref().unwrap_or(&self.key)
     }
+}
+
+/// Characters of the goal the toast names.
+const TOAST_GOAL: usize = 48;
+
+/// The Undo toast: the newest held answer, else what became of the newest finished one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Toast {
+    /// The held command (what Undo names, and what the arming delay is about).
+    pub key: String,
+    pub text: String,
+    /// Undo can be sent for it.
+    pub undo: bool,
+}
+
+fn toast(st: &State, now: i64) -> Option<Toast> {
+    let pending: Vec<&Held> = st.held.iter().filter(|h| h.done.is_none()).collect();
+    let newest = pending.last().copied().or_else(|| {
+        st.held
+            .iter()
+            .max_by_key(|h| h.done.as_ref().map_or(0, |d| d.1))
+    })?;
+    let goal = st
+        .items
+        .iter()
+        .find(|i| i.row.id == newest.outcome)
+        .map_or(newest.outcome.as_str(), |i| i.row.goal.as_str());
+    // one line: a long goal must not push Undo out of the window
+    let goal = match goal.char_indices().nth(TOAST_GOAL) {
+        Some((at, _)) => format!("{}\u{2026}", &goal[..at]),
+        None => goal.to_string(),
+    };
+    let what = match newest.decision {
+        Some(_) => "Answer",
+        None => "Contract approval",
+    };
+    let up = st.screen == Screen::Ready;
+    let left = (newest.until_ms - now + 999) / 1000;
+    let state = match (&newest.done, &newest.note) {
+        (Some((words, _)), _) => words.clone(),
+        _ if !up => "sent, waiting for Super-Agent".into(),
+        (_, Some(note)) => note.clone(),
+        _ if newest.undo => "undoing...".into(),
+        _ if left > 0 => format!("sent, applies in {left} s"),
+        _ => "sent, waiting for Super-Agent".into(),
+    };
+    let mut text = format!("{what}: {state} \u{b7} {goal}");
+    if pending.len() > 1 {
+        text = format!("{text} \u{b7} {} more held", pending.len() - 1);
+    }
+    Some(Toast {
+        key: newest.key.clone(),
+        text,
+        undo: up && newest.done.is_none() && !newest.undo,
+    })
 }
 
 /// A row that asks nothing: a lapsed decision, or a recorded answer.
@@ -120,6 +177,7 @@ pub struct Model {
     pub answered: Vec<LogRow>,
     pub running: Vec<RunRow>,
     pub finished: Vec<FinRow>,
+    pub toast: Option<Toast>,
 }
 
 impl Model {
@@ -201,6 +259,7 @@ pub fn build(st: &State, rows: Vec<Row>, now: i64) -> Model {
         loading: st.screen == Screen::Loading,
         banner,
         retry: retry.unwrap_or(false),
+        toast: toast(st, now),
         ..Model::default()
     };
     m.needs = rows
@@ -213,6 +272,13 @@ pub fn build(st: &State, rows: Vec<Row>, now: i64) -> Model {
                 .find(|i| i.row.id == r.key)
                 .map_or(0, |i| i.row.needs_you.decisions_pending);
             let ask = r.ask.as_ref();
+            let held = st.held.iter().any(|h| {
+                h.done.is_none()
+                    && match &h.decision {
+                        Some(d) => decision.as_ref() == Some(d),
+                        None => r.kind == Kind::Contract && h.outcome == r.key,
+                    }
+            });
             NeedRow {
                 detail: match (r.kind, ask) {
                     (Kind::Tool, _) => "Tool permission".into(),
@@ -239,7 +305,7 @@ pub fn build(st: &State, rows: Vec<Row>, now: i64) -> Model {
                     .map(|a| a.tier)
                     .or_else(|| (r.kind == Kind::Tool && st.queue.is_some()).then_some(Tier::T2)),
                 tap: ask
-                    .filter(|a| st.one_tap && a.one_tap && a.source == Source::Decision)
+                    .filter(|a| !held && st.one_tap && a.one_tap && a.source == Source::Decision)
                     .and_then(|a| {
                         Some(Tap {
                             outcome: a.outcome.clone(),
@@ -251,6 +317,7 @@ pub fn build(st: &State, rows: Vec<Row>, now: i64) -> Model {
                     }),
                 expires_ms: ask.and_then(|a| a.expires_ms),
                 snoozed: None,
+                held,
                 title: r.subject,
                 key: r.key,
                 kind: r.kind,

@@ -48,6 +48,14 @@ struct Fake {
     msgs: Rc<RefCell<Vec<Value>>>,
     /// The control session's inbox events (`events.subscribe` adds them) and the acked `seq` of attempt `at4`.
     inbox: bool,
+    /// `approvals.queue.policy.undo_seconds`.
+    undo: u64,
+    /// `approvals.queue` is refused.
+    no_queue: bool,
+    /// The reply to `outcome.contract.approve` is lost (the link fails after it arrived).
+    lose_approve: bool,
+    /// What `command.status` says of a held answer: `(state, result code)`.
+    held: Rc<RefCell<Option<(&'static str, &'static str)>>>,
 }
 
 impl Transport for Fake {
@@ -112,6 +120,9 @@ impl Transport for Fake {
             }
             "outcome.contract.revise" | "outcome.contract.approve" => {
                 self.sent.borrow_mut().push((m.clone(), p.clone()));
+                if self.lose_approve && m.ends_with("approve") {
+                    return Err(ClientError::Io("the orchestrator closed the link".into()));
+                }
                 let (state, result) = if m.ends_with("revise") {
                     (
                         *self.revise.borrow(),
@@ -122,6 +133,14 @@ impl Transport for Fake {
                 };
                 let state = if state.is_empty() { "applied" } else { state };
                 json!({"idempotency_key": p["idempotency_key"], "kind": m, "state": state, "result": result})
+            }
+            "command.status" if self.held.borrow().is_some_and(|h| h.0 == "error") => {
+                let why = self.held.borrow().unwrap().1;
+                return Err(ClientError::Refused(why.into()));
+            }
+            "command.status" if self.held.borrow().is_some() => {
+                let (state, code) = self.held.borrow().unwrap_or(("queued", ""));
+                json!({"idempotency_key": p["idempotency_key"], "kind": "decision.resolve", "state": state, "result": {"code": code}})
             }
             "command.status" => {
                 let (a, r) = (*self.approve.borrow(), *self.revise.borrow());
@@ -187,7 +206,16 @@ impl Transport for Fake {
                 }
                 w
             }
-            "approvals.queue" => json!({"rows": []}),
+            "approvals.queue" if self.no_queue => {
+                return Err(ClientError::Refused("busy".into()));
+            }
+            "approvals.queue" => {
+                json!({"rows": [], "policy": {"undo_seconds": self.undo}})
+            }
+            "command.revert" => {
+                self.sent.borrow_mut().push((m.clone(), p.clone()));
+                json!({"idempotency_key": p["idempotency_key"], "kind": m, "state": "queued"})
+            }
             "approvals.history" => {
                 let first = p["outcome"] == "o_auth" && p["after_event_id"] == 0;
                 json!({"records": if first { vec![json!({"event_id": 3, "ts": "2026-11-17T07:00:00Z",
@@ -198,7 +226,12 @@ impl Transport for Fake {
             "attempt.diff" => sample::diff(),
             "decision.resolve" => {
                 self.resolved.borrow_mut().push(p.clone());
-                json!({"idempotency_key": p["idempotency_key"], "kind": "decision.resolve", "state": "applied"})
+                if p["hold_ms"].is_u64() {
+                    json!({"idempotency_key": p["idempotency_key"], "kind": "decision.resolve", "state": "queued",
+                           "result": {"code": "held", "held_until": "2030-01-01T00:00:10.000Z"}})
+                } else {
+                    json!({"idempotency_key": p["idempotency_key"], "kind": "decision.resolve", "state": "applied"})
+                }
             }
             other => return Err(ClientError::Refused(format!("no {other}"))),
         })
@@ -223,7 +256,15 @@ fn run(f: &Fake, reqs: Vec<Req>) -> Vec<Msg> {
     }
     drop(tx);
     let (out, mut orx) = unbounded();
-    let r = serve(&mut client(f), &rx, &out, Duration::ZERO, false, &ok_head);
+    let r = serve(
+        &mut client(f),
+        &rx,
+        &out,
+        Duration::ZERO,
+        false,
+        &mut Holds::default(),
+        &ok_head,
+    );
     assert_eq!(r, Ok(()));
     drop(out);
     std::iter::from_fn(|| orx.try_recv().ok()).collect()
@@ -390,6 +431,7 @@ fn a_failed_link_ends_the_loop_with_its_text() {
         &out,
         Duration::ZERO,
         false,
+        &mut Holds::default(),
         &ok_head,
     );
     assert_eq!(r, Err("the orchestrator closed the link".into()));
@@ -402,7 +444,16 @@ fn a_flood_of_hints_is_one_refetch_not_one_per_hint() {
     let (tx, rx) = channel::<Req>();
     *f.end.borrow_mut() = Some(tx);
     let (out, _orx) = unbounded();
-    serve(&mut client(&f), &rx, &out, Duration::ZERO, false, &ok_head).unwrap();
+    serve(
+        &mut client(&f),
+        &rx,
+        &out,
+        Duration::ZERO,
+        false,
+        &mut Holds::default(),
+        &ok_head,
+    )
+    .unwrap();
     let lists = f
         .log
         .borrow()
@@ -532,7 +583,15 @@ fn a_create_whose_reply_was_lost_is_retried_with_the_same_key_and_makes_one_draf
     tx.send(create("create-k1")).unwrap();
     drop(tx);
     let (out, mut orx) = unbounded();
-    let r = serve(&mut client(&f), &rx, &out, Duration::ZERO, false, &ok_head);
+    let r = serve(
+        &mut client(&f),
+        &rx,
+        &out,
+        Duration::ZERO,
+        false,
+        &mut Holds::default(),
+        &ok_head,
+    );
     assert!(r.is_err(), "the link failure ends the worker with its text");
     drop(out);
     let first: Vec<Msg> = std::iter::from_fn(|| orx.try_recv().ok()).collect();
@@ -582,6 +641,7 @@ fn a_refused_create_is_a_spent_key_and_the_workers_keep_going() {
             &out,
             Duration::ZERO,
             false,
+            &mut Holds::default(),
             &ok_head,
         ),
         Ok(())
@@ -762,7 +822,15 @@ fn a_base_commit_that_moved_stops_the_create_and_shows_the_new_one() {
     let (out, mut orx) = unbounded();
     let moved = |_: &str| Ok("b".repeat(40));
     assert_eq!(
-        serve(&mut client(&f), &rx, &out, Duration::ZERO, false, &moved),
+        serve(
+            &mut client(&f),
+            &rx,
+            &out,
+            Duration::ZERO,
+            false,
+            &mut Holds::default(),
+            &moved
+        ),
         Ok(())
     );
     drop(out);
@@ -783,7 +851,16 @@ fn a_base_commit_that_moved_stops_the_create_and_shows_the_new_one() {
     drop(tx);
     let (out, mut orx) = unbounded();
     let bad = |_: &str| Err("is not the top folder".to_string());
-    serve(&mut client(&f), &rx, &out, Duration::ZERO, false, &bad).unwrap();
+    serve(
+        &mut client(&f),
+        &rx,
+        &out,
+        Duration::ZERO,
+        false,
+        &mut Holds::default(),
+        &bad,
+    )
+    .unwrap();
     drop(out);
     let msgs: Vec<Msg> = std::iter::from_fn(|| orx.try_recv().ok()).collect();
     assert!(f.drafts.borrow().is_empty());
@@ -1054,7 +1131,15 @@ fn a_read_only_create_reads_no_head_and_sends_an_empty_base_commit() {
     // the folder is not a git repository: reading HEAD would fail, and must not be asked
     let no_git = |_: &str| -> Result<String, String> { Err("not a git repository".into()) };
     assert_eq!(
-        serve(&mut client(&f), &rx, &out, Duration::ZERO, false, &no_git),
+        serve(
+            &mut client(&f),
+            &rx,
+            &out,
+            Duration::ZERO,
+            false,
+            &mut Holds::default(),
+            &no_git
+        ),
         Ok(())
     );
     drop(out);
@@ -1212,7 +1297,16 @@ fn the_queue_is_read_only_when_the_engine_has_it_and_history_resumes_at_its_curs
     tx.send(Req::Refresh).unwrap();
     drop(tx);
     let (out, mut orx) = unbounded();
-    serve(&mut client(&f), &rx, &out, Duration::ZERO, true, &ok_head).unwrap();
+    serve(
+        &mut client(&f),
+        &rx,
+        &out,
+        Duration::ZERO,
+        true,
+        &mut Holds::default(),
+        &ok_head,
+    )
+    .unwrap();
     drop(out);
     let reads: Vec<_> = std::iter::from_fn(|| orx.try_recv().ok())
         .filter_map(|m| match m {
@@ -1241,4 +1335,267 @@ fn the_review_shows_the_stored_folder_and_cannot_be_approved_without_one() {
         assert_eq!(r.folder.as_deref(), (!no_folder).then_some("/work/app"));
         assert_eq!(r.approvable(), !no_folder);
     }
+}
+
+fn held_msgs(m: &[Msg]) -> Vec<&Vec<Held>> {
+    m.iter()
+        .filter_map(|m| match m {
+            Msg::Held(h) => Some(h),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_answer_is_held_only_for_a_server_with_undo_and_is_then_followed_not_waited_for() {
+    let f = Fake { undo: 10, ..fake() };
+    let card = || {
+        let cards = client(&f).decisions("o_auth").unwrap();
+        Req::Resolve {
+            outcome: "o_auth".into(),
+            card: Box::new(cards[0].clone()),
+            choice: "approve_with_w5".into(),
+        }
+    };
+    for (feature, hold) in [(false, None), (true, Some(10_000))] {
+        f.resolved.borrow_mut().clear();
+        *f.held.borrow_mut() = Some(("queued", "held"));
+        let (tx, rx) = channel();
+        tx.send(card()).unwrap();
+        drop(tx);
+        let (out, mut orx) = unbounded();
+        let mut holds = Holds {
+            feature,
+            ..Holds::default()
+        };
+        serve(
+            &mut client(&f),
+            &rx,
+            &out,
+            Duration::ZERO,
+            true,
+            &mut holds,
+            &ok_head,
+        )
+        .unwrap();
+        drop(out);
+        let msgs: Vec<Msg> = std::iter::from_fn(|| orx.try_recv().ok()).collect();
+        assert_eq!(f.resolved.borrow()[0]["hold_ms"].as_u64(), hold);
+        assert_eq!(holds.list.len(), usize::from(feature));
+        assert_eq!(held_msgs(&msgs).len(), usize::from(feature));
+        assert!(
+            !f.log
+                .borrow()
+                .iter()
+                .any(|m| m == "command.status" && !feature)
+        );
+    }
+}
+
+#[test]
+fn undo_names_the_held_key_once_and_the_answers_own_state_says_what_became_of_it() {
+    let f = fake();
+    let mut c = client(&f);
+    let (out, _rx) = unbounded();
+    for (state, code, asked, words) in [
+        (
+            "denied",
+            "reverted",
+            true,
+            "Undone: this answer was not applied",
+        ),
+        ("applied", "", true, "Too late: it was already applied"),
+        ("applied", "", false, "Applied"),
+        (
+            "stale",
+            "",
+            false,
+            "Not applied: it changed or expired while it was held",
+        ),
+        (
+            "already_resolved",
+            "",
+            false,
+            "Not applied: it was already answered",
+        ),
+    ] {
+        f.sent.borrow_mut().clear();
+        c.hold_for(10_000);
+        let mut holds = Holds {
+            feature: true,
+            ..Holds::default()
+        };
+        let cards = c.decisions("o_auth").unwrap();
+        *f.held.borrow_mut() = Some(("queued", "held"));
+        answer(
+            &mut c,
+            "o_auth",
+            &cards[0],
+            "approve_with_w5",
+            &mut holds,
+            &out,
+        )
+        .unwrap();
+        let key = holds.list[0].key.clone();
+        assert_eq!(follow(&mut c, &mut holds, &out), Ok(false), "still held");
+        if asked {
+            undo(&mut c, &mut holds, &key, &out).unwrap();
+            undo(&mut c, &mut holds, &key, &out).unwrap();
+            let sent = f.sent.borrow();
+            assert_eq!(sent.len(), 1, "one revert");
+            assert_eq!(sent[0].1["target_key"], json!(key));
+            assert_ne!(sent[0].1["idempotency_key"], json!(key));
+        }
+        *f.held.borrow_mut() = Some((state, code));
+        assert_eq!(follow(&mut c, &mut holds, &out), Ok(true));
+        assert_eq!(holds.list[0].done.as_ref().unwrap().0, words);
+        assert_eq!(holds.list[0].applied, state == "applied");
+    }
+}
+
+#[test]
+fn a_held_approval_is_handed_to_the_window_and_nothing_says_approved() {
+    let f = fake();
+    *f.approve.borrow_mut() = "queued";
+    let mut c = client(&f);
+    c.hold_for(10_000);
+    let mut holds = Holds {
+        feature: true,
+        ..Holds::default()
+    };
+    let (out, mut orx) = unbounded();
+    approve(
+        &mut c,
+        "o_auth",
+        2,
+        sample::HASH_V2,
+        "approve-k1",
+        &mut holds,
+        &out,
+    )
+    .unwrap();
+    assert_eq!(f.sent.borrow()[0].1["hold_ms"], 10_000);
+    let m = orx.try_recv().unwrap();
+    let Msg::Form(FormMsg::Held(h)) = m else {
+        panic!("not the held message")
+    };
+    assert_eq!((h.key.as_str(), h.decision), ("approve-k1", None));
+    assert!(!f.log.borrow().iter().any(|m| m == "command.status"));
+}
+
+#[test]
+fn an_unread_policy_still_holds_and_only_a_policy_of_0_does_not() {
+    let approve = || Req::Approve {
+        outcome: "o_auth".into(),
+        version: 2,
+        hash: sample::HASH_V2.into(),
+        key: "approve-k1".into(),
+    };
+    // (the queue cannot be read, the policy's seconds, the hold sent)
+    for (no_queue, undo, hold) in [
+        (true, 0, Some(10_000)),
+        (false, 0, None),
+        (false, 20, Some(20_000)),
+    ] {
+        let f = Fake {
+            no_queue,
+            undo,
+            ..fake()
+        };
+        *f.approve.borrow_mut() = "queued";
+        let (tx, rx) = channel();
+        tx.send(approve()).unwrap();
+        drop(tx);
+        let (out, mut orx) = unbounded();
+        let mut holds = Holds {
+            feature: true,
+            ..Holds::default()
+        };
+        serve(
+            &mut client(&f),
+            &rx,
+            &out,
+            Duration::ZERO,
+            true,
+            &mut holds,
+            &ok_head,
+        )
+        .unwrap();
+        drop(out);
+        assert_eq!(
+            f.sent.borrow()[0].1["hold_ms"].as_u64(),
+            hold,
+            "{no_queue} {undo}"
+        );
+        let msgs: Vec<Msg> = std::iter::from_fn(|| orx.try_recv().ok()).collect();
+        assert_eq!(
+            forms(&msgs).iter().any(|m| matches!(m, FormMsg::Held(_))),
+            hold.is_some()
+        );
+        // a retry of the key asks for the same hold, whatever the policy says by then
+        holds.policy_ms = Some(5_000);
+        let (out, _orx) = unbounded();
+        approve_again(&f, &mut holds, &out);
+        assert_eq!(f.sent.borrow()[1].1["hold_ms"].as_u64(), hold);
+    }
+}
+
+fn approve_again(f: &Fake, holds: &mut Holds, out: &UnboundedSender<Msg>) {
+    approve(
+        &mut client(f),
+        "o_auth",
+        2,
+        sample::HASH_V2,
+        "approve-k1",
+        holds,
+        out,
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_lost_reply_is_still_followed_and_a_status_error_keeps_it_pending() {
+    let f = Fake {
+        lose_approve: true,
+        ..fake()
+    };
+    let mut holds = Holds {
+        feature: true,
+        ..Holds::default()
+    };
+    let (out, mut orx) = unbounded();
+    let lost = approve(
+        &mut client(&f),
+        "o_auth",
+        2,
+        sample::HASH_V2,
+        "approve-k1",
+        &mut holds,
+        &out,
+    );
+    assert!(lost.is_err(), "the link ended");
+    drop(out);
+    let msgs: Vec<Msg> = std::iter::from_fn(|| orx.try_recv().ok()).collect();
+    let fm = forms(&msgs);
+    let [FormMsg::Lost(h), FormMsg::Failed { spent: false, .. }] = fm.as_slice() else {
+        panic!("not told to follow it")
+    };
+    let mut c = client(&f);
+    let (out, _orx) = unbounded();
+    holds.add(h.clone(), &out);
+    *f.held.borrow_mut() = Some(("error", "the store is busy"));
+    assert_eq!(follow(&mut c, &mut holds, &out), Ok(false));
+    assert!(holds.list[0].done.is_none(), "still looked for");
+    undo(&mut c, &mut holds, "approve-k1", &out).unwrap();
+    assert!(holds.list[0].undo, "its Undo works");
+    *f.held.borrow_mut() = Some(("error", "no such command"));
+    assert_eq!(follow(&mut c, &mut holds, &out), Ok(true));
+    assert!(
+        holds.list[0]
+            .done
+            .as_ref()
+            .unwrap()
+            .0
+            .starts_with("Not sent")
+    );
 }

@@ -33,6 +33,7 @@ fn open(
         cx.subscribe(&cx.entity(), move |_, _, e: &GoalEvent, _| {
             s3.borrow_mut().push(match e {
                 GoalEvent::Close => "close".into(),
+                GoalEvent::Held(h) | GoalEvent::Lost(h) => format!("held {}", h.outcome),
                 GoalEvent::Approved { outcome, .. } => format!("approved {outcome}"),
             })
         })

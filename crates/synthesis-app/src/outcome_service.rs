@@ -17,7 +17,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use synthesis_core::outcome::{DecisionId, DecisionState, OutcomeId, OutcomeState, WorkItemId};
-use synthesis_session::outcome::{CommandRecord, DecisionRecord, NewCommand, check_message_text};
+use synthesis_session::outcome::{
+    CommandRecord, CommandState, DecisionRecord, MAX_HOLD_MS, NewCommand, REVERT,
+    check_message_text,
+};
 use synthesis_session::{
     Reader, SCHEMA_VERSION_OUTCOMES, SCHEMA_VERSION_SUPPORTED, Store, StoreOptions,
 };
@@ -100,6 +103,7 @@ impl Service {
     pub fn with_settings(mut self, st: &synthesis_settings::Settings) -> Self {
         self.rating = Rating {
             one_tap: st.synthesis.approvals.one_tap,
+            undo_seconds: st.synthesis.approvals.undo_seconds,
             max_attempts: st.synthesis.orchestrator.max_attempts_per_work_item,
         };
         self
@@ -324,6 +328,9 @@ impl Service {
                 // a link that cannot queue an answer offers no way to send one
                 let mut rating = self.rating;
                 rating.one_tap &= self.may_queue;
+                if !self.may_queue {
+                    rating.undo_seconds = 0;
+                }
                 approvals_queue::queue(&r, workspace.as_deref(), rating)
             }
             Call::ApprovalsHistory {
@@ -385,11 +392,23 @@ impl Service {
                 id,
                 version,
                 hash,
+                hold_ms,
                 cmd,
             } => self.queue(
                 &id,
                 "outcome.contract.approve",
-                json!({"version": version, "hash": hash}),
+                held(json!({"version": version, "hash": hash}), hold_ms)?,
+                None,
+                &cmd,
+            ),
+            Call::CommandRevert {
+                outcome,
+                target_key,
+                cmd,
+            } => self.queue(
+                &outcome,
+                REVERT,
+                json!({"target_key": target_key}),
                 None,
                 &cmd,
             ),
@@ -418,6 +437,7 @@ impl Service {
                 brief_sha256,
                 note,
                 mechanism,
+                hold_ms,
                 cmd,
             } => {
                 if note.as_ref().is_some_and(|n| n.len() > MAX_NOTE) {
@@ -434,7 +454,7 @@ impl Service {
                 self.queue(
                     &outcome,
                     "decision.resolve",
-                    params,
+                    held(params, hold_ms)?,
                     Some(expected_revision),
                     &cmd,
                 )
@@ -525,9 +545,30 @@ fn owned(r: &Reader, outcome: &OutcomeId, item: &WorkItemId) -> Result<(), Strin
         .ok_or_else(|| format!("no work item {item} in this outcome"))
 }
 
+/// `params` with the hold a surface asked for (none or 0: applied on the owner's next tick).
+fn held(mut params: Value, hold_ms: Option<u64>) -> Result<Value, String> {
+    if let Some(h) = hold_ms.filter(|h| *h > 0) {
+        if h > MAX_HOLD_MS {
+            return Err(format!(
+                "hold_out_of_range: hold_ms must be 0 to {MAX_HOLD_MS}"
+            ));
+        }
+        params["hold_ms"] = json!(h);
+    }
+    Ok(params)
+}
+
 fn command_json(c: &CommandRecord) -> Value {
+    let holding = c.state == CommandState::Queued
+        && c.held_until()
+            .is_some_and(|u| u > time::OffsetDateTime::now_utc());
+    let result = if holding {
+        Some(json!({"code": "held", "held_until": c.held_until_text()}))
+    } else {
+        c.result.clone()
+    };
     json!({"command_id": c.id, "idempotency_key": c.idempotency_key, "kind": c.kind,
-           "state": c.state, "result": c.result})
+           "state": c.state, "result": result})
 }
 
 fn outcome_json(

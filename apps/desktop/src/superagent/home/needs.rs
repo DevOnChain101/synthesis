@@ -5,7 +5,7 @@
 
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    Styled as _, px,
+    Styled as _, div, px,
 };
 
 use super::data::{Model, NeedRow};
@@ -101,7 +101,42 @@ impl HomeView {
     /// What became of the last one-tap sent from here.
     fn tap_note(&self, cx: &Context<Self>) -> Option<String> {
         let o = self.outcomes.read(cx);
-        o.state.ask.notice.clone().filter(|_| self.tapped)
+        // a held answer says nothing here: the Undo toast does
+        let note = o.state.ask.notice.clone();
+        note.filter(|n| self.tapped && !n.is_empty())
+    }
+
+    /// The Undo toast at the foot of the home. Its button is drawn only while it may be used.
+    pub(super) fn undo_toast(&self, m: &Model, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let toast = m.toast.clone()?;
+        let offered = toast.undo && self.gates.undo && !self.tap_blocked(cx);
+        let action = offered.then(|| {
+            let key = toast.key.clone();
+            kit::button(
+                "home-undo",
+                "Undo",
+                ButtonKind::Ghost,
+                false,
+                Some(Box::new(cx.listener(move |v, e, _, cx| {
+                    if real(e) {
+                        v.undo(&key, false, cx);
+                    }
+                }))),
+            )
+            .child(kit::keycap("home-undo-key", "U".to_string()))
+            .into_any_element()
+        });
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .justify_center()
+                .px(px(t::S5))
+                .pt(px(t::S2))
+                .pb(px(t::S4))
+                .child(kit::toast("home-toast", toast.text, action))
+                .into_any_element(),
+        )
     }
 
     fn need_row(&self, i: usize, r: &NeedRow, reading: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -138,7 +173,12 @@ impl HomeView {
                 .into_any_element(),
             );
         }
-        trailing.push(if reading {
+        trailing.push(if r.held && r.kind == Kind::Decision {
+            kit::text(t::T2, t::W_REGULAR, t::TEXT)
+                .debug_selector(|| "home-held".to_string())
+                .child("Answer held")
+                .into_any_element()
+        } else if reading {
             kit::text(t::T2, t::W_REGULAR, t::TEXT)
                 .child("Reading the brief...")
                 .into_any_element()

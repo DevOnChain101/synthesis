@@ -58,10 +58,12 @@ pub enum Action {
     /// The person's line to a work item's worker (S1 4.6): a person only, never the conductor,
     /// a worker or the read-only engine.
     MessageWorker,
+    /// Undo of an answer that is still queued (docs/specs/approvals.md 4.3): a person only.
+    Revert,
 }
 
 impl Action {
-    pub const ALL: [Action; 14] = [
+    pub const ALL: [Action; 15] = [
         Action::CreateOutcome,
         Action::Enable,
         Action::ApproveContract,
@@ -76,6 +78,7 @@ impl Action {
         Action::Notify,
         Action::SpawnPlanner,
         Action::MessageWorker,
+        Action::Revert,
     ];
 
     /// The command kind (or call name) of the action.
@@ -95,6 +98,7 @@ impl Action {
             Action::Notify => "notify",
             Action::SpawnPlanner => "planner.spawn",
             Action::MessageWorker => "attempt.message",
+            Action::Revert => "command.revert",
         }
     }
 
