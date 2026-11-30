@@ -609,6 +609,9 @@ pub struct BrowserPane {
     pub focus: Option<FocusHandle>,
     /// `focus` is held (read each frame): the accent border and the footer follow it.
     pub captured: bool,
+    /// An owner asked for a browser on one click ([`Self::drive_open`]): `Some(false)` the launch is due,
+    /// `Some(true)` it runs.
+    pub opening: Option<bool>,
 }
 
 impl Default for BrowserPane {
@@ -629,6 +632,7 @@ impl Default for BrowserPane {
             inputs: Arc::default(),
             focus: None,
             captured: false,
+            opening: None,
         }
     }
 }
@@ -728,6 +732,30 @@ impl BrowserPane {
             };
             let _ = wake.try_send(());
         });
+    }
+
+    /// One click to a usable tab: while `opening`, launches the browser unless one `runs`, and once the new one is
+    /// attached gives its blank tab's address bar the focus. A browser that already ran is only shown; a failed
+    /// launch ends the request (the pane shows why, with Retry).
+    pub fn drive_open(
+        &mut self,
+        handle: &Handle,
+        runs: bool,
+        start: impl FnOnce() -> BoxFuture<'static, Result<(), String>>,
+    ) {
+        match self.opening {
+            Some(false) if runs || self.is_attached() => self.opening = None,
+            Some(false) => {
+                self.launch_with(handle, start());
+                self.opening = Some(true);
+            }
+            Some(true) if self.is_attached() => {
+                self.opening = None;
+                lock(&self.shared).focus_bar = true;
+            }
+            Some(true) if matches!(self.launch_state(), Launch::Failed(_)) => self.opening = None,
+            _ => {}
+        }
     }
 
     /// Follows the session's browser: attached once the agent has launched it, dropped when it is gone.
@@ -1113,7 +1141,13 @@ impl TuiView {
     /// Per frame: follows the agent's browser, starts or stops the view with the tab, keeps the URL bar.
     pub(super) fn browser_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let want =
-            self.shown && self.active && self.pane_tab() == ChatTab::Browser && !self.previewing();
+            self.shown && self.active && self.pane_on(ChatTab::Browser) && !self.previewing();
+        let embedded = self.embed.is_some();
+        let keys = self.keys_now(window, cx);
+        if let Some(ask) = &mut self.bar_ask {
+            ask.get_or_insert_with(|| keys.clone());
+        }
+        let free = self.keys_free();
         if let Some((tap, h)) = self
             .live
             .as_ref()
@@ -1121,6 +1155,10 @@ impl TuiView {
             .and_then(|e| e.browser_access())
         {
             self.ts.bv.ensure(&tap, &h);
+            let runs = tap.view().is_some();
+            self.ts
+                .bv
+                .drive_open(&h, runs, || Box::pin(async move { tap.start().await }));
         }
         let bp = &mut self.ts.bv;
         bp.sync(want);
@@ -1128,7 +1166,8 @@ impl TuiView {
         if let Some(old) = bp.take_stale() {
             let _ = window.drop_image(old);
         }
-        if !bp.is_attached() {
+        // an embedded view is drawn only by its owner: it has to hear that a launch ended
+        if !embedded && !bp.is_attached() {
             return;
         }
         if let Some(mut rx) = bp.wake_rx.take() {
@@ -1141,7 +1180,7 @@ impl TuiView {
             })
             .detach();
         }
-        if !want {
+        if !want || !bp.is_attached() {
             return;
         }
         let page = bp.snapshot().2;
@@ -1163,9 +1202,16 @@ impl TuiView {
             .detach();
             bp.bar = Some(bar);
         }
+        // an embedded view's new tab comes late: its bar gets the keys only if they have not moved since the click
         if bp.take_focus_bar()
             && let Some(b) = &bp.bar
+            && (!embedded || (self.bar_ask.take().flatten() == Some(keys) && free))
         {
+            if embedded {
+                // a new tab is ready to type into, not holding the old page's address
+                bp.bar_url.clear();
+                b.update(cx, |s, cx| s.set_value("", window, cx));
+            }
             window.focus(&b.read(cx).focus_handle(cx), cx);
         }
         let focus = bp.focus.get_or_insert_with(|| cx.focus_handle());
@@ -1242,7 +1288,7 @@ impl TuiView {
         {
             return None;
         }
-        if !self.shown || self.pane_tab() != ChatTab::Browser || !self.ts.bv.is_attached() {
+        if !self.shown || !self.pane_on(ChatTab::Browser) || !self.ts.bv.is_attached() {
             // the tab or view was left with the page still holding the keys: the prompt takes them back
             self.focus_prompt(window, cx);
             return None;
@@ -1260,7 +1306,7 @@ impl TuiView {
                 Some(true)
             }
             PageKey::NewTab => {
-                self.browser_new_tab(cx);
+                self.browser_new_tab(window, cx);
                 Some(true)
             }
             PageKey::CloseTab => {
@@ -1287,14 +1333,17 @@ impl TuiView {
     }
 
     /// A blank tab; the address bar takes the focus once the browser has really opened it (`take_focus_bar`).
-    fn browser_new_tab(&mut self, cx: &mut Context<Self>) {
+    fn browser_new_tab(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.embed.is_some() {
+            self.bar_ask = Some(Some(self.keys_now(window, cx)));
+        }
         self.ts.bv.act(Act::NewTab);
         cx.notify();
     }
 
     /// The URL bar holds the keys: the window-wide key hook leaves them alone.
     pub(super) fn bar_focused(&self, window: &Window, cx: &gpui::App) -> bool {
-        self.pane_tab() == ChatTab::Browser
+        self.pane_on(ChatTab::Browser)
             && self
                 .ts
                 .bv
@@ -1311,6 +1360,10 @@ impl TuiView {
             .and_then(|l| l.live.engine.as_ref())
             .and_then(|e| e.browser_access());
         let launch = self.ts.bv.launch_state();
+        let embedded = self.embed.is_some();
+        let failed = matches!(launch, Launch::Failed(_));
+        // the owner's click already asked for the browser: no "start one" step in between
+        let opening = embedded && (self.ts.bv.opening.is_some() || launch == Launch::Starting);
         let mut row = div()
             .flex()
             .items_center()
@@ -1318,15 +1371,23 @@ impl TuiView {
             .text_size(px(12.5))
             .text_color(dim());
         row = match access {
+            _ if opening => row.child(
+                div()
+                    .debug_selector(|| "bv-opening".to_string())
+                    .child("Starting the browser..."),
+            ),
             None => row.child(
                 "No browser here: the Browser tab cannot start one while the session runs in WSL or remotely.",
             ),
             Some((tap, h)) => {
                 let busy = launch == Launch::Starting;
-                row.child("No browser is running. Start one to browse, or ask the agent to open a page.")
+                row.when(!(embedded && failed), |d| {
+                    d.child("No browser is running. Start one to browse, or ask the agent to open a page.")
+                })
                     .child(
                         div()
                             .id("bv-start")
+                            .debug_selector(|| "bv-start".to_string())
                             .px(px(10.))
                             .h(px(26.))
                             .flex()
@@ -1338,16 +1399,25 @@ impl TuiView {
                             .when(!busy, |d| {
                                 d.cursor_pointer()
                                     .hover(|d| d.bg(with_alpha(hsla(t::TEXT_STRONG), 0.08)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let tap = tap.clone();
-                                        this.ts.bv.launch_with(
-                                            &h,
-                                            Box::pin(async move { tap.start().await }),
-                                        );
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if this.embed.is_some() {
+                                            this.ts.bv.opening = Some(false);
+                                            this.bar_ask = Some(Some(this.keys_now(window, cx)));
+                                        } else {
+                                            let tap = tap.clone();
+                                            this.ts.bv.launch_with(
+                                                &h,
+                                                Box::pin(async move { tap.start().await }),
+                                            );
+                                        }
                                         cx.notify();
                                     }))
                             })
-                            .child(if busy { "Starting..." } else { "Start browser" }),
+                            .child(match (busy, embedded && failed) {
+                                (true, _) => "Starting...",
+                                (_, true) => "Retry",
+                                _ => "Start browser",
+                            }),
                     )
             }
         };
@@ -1476,7 +1546,10 @@ impl TuiView {
                             .rounded(px(5.))
                             .cursor_pointer()
                             .hover(|d| d.bg(with_alpha(hsla(t::TEXT_STRONG), 0.08)))
-                            .on_click(cx.listener(|this, _, _, cx| this.browser_new_tab(cx)))
+                            .debug_selector(|| "bv-new-tab".to_string())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.browser_new_tab(window, cx)),
+                            )
                             .child(icon("plus", 14., dim())),
                     ),
             );
@@ -2701,5 +2774,46 @@ mod tests {
                 .unwrap_err()
                 .contains("cannot start")
         );
+    }
+
+    /// The one-click open: launches once, only when no browser runs, and gives the new one's address bar the focus;
+    /// a running browser is left alone and a failed launch ends the request.
+    #[test]
+    fn drive_open_launches_once_and_focuses_only_a_browser_it_started() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let h = rt.handle();
+        let never = || -> BoxFuture<'static, Result<(), String>> { panic!("no launch here") };
+        let mut bp = BrowserPane::default();
+        bp.drive_open(h, false, never);
+        assert_eq!(bp.opening, None, "nothing was asked");
+        bp.opening = Some(false);
+        bp.drive_open(h, true, never);
+        assert_eq!(bp.opening, None, "one runs already");
+        assert!(!bp.take_focus_bar());
+        bp.opening = Some(false);
+        bp.drive_open(h, false, || Box::pin(std::future::pending()));
+        assert_eq!(bp.opening, Some(true));
+        assert_eq!(bp.launch_state(), Launch::Starting);
+        bp.drive_open(h, false, never);
+        bp.test_page("blank", h);
+        bp.drive_open(h, true, never);
+        assert_eq!(bp.opening, None);
+        assert!(bp.take_focus_bar());
+        let mut bp = BrowserPane::default();
+        bp.opening = Some(false);
+        bp.drive_open(h, false, || Box::pin(async { Err("no chrome".into()) }));
+        for _ in 0..500 {
+            if matches!(bp.launch_state(), Launch::Failed(_)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        bp.drive_open(h, false, never);
+        assert_eq!(bp.opening, None);
+        assert!(!bp.take_focus_bar());
     }
 }

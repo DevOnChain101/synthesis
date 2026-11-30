@@ -25,13 +25,15 @@ pub mod tabstrip;
 pub mod tokens;
 
 use gpui::{
-    AnyElement, AnyView, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
-    ScrollHandle, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, prelude::*,
-    px,
+    AnyElement, AnyView, App, Bounds, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels,
+    Render, ScrollHandle, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::*, px,
 };
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use futures::StreamExt as _;
@@ -112,11 +114,15 @@ pub struct SuperAgentView {
     /// One per open `Frame::Outcome` and `Frame::Worker` (C3); a worker's draft goes to `frames` when its tab closes.
     outcome_frames: Vec<(String, Entity<OutcomeFrame>, Subscription)>,
     worker_frames: Vec<((String, String), Entity<WorkerFrame>, Subscription)>,
-    /// The right sidebar (C2): open state, segment and width are the window's.
+    /// The right column (C2): the open panes, their heights and the width are the window's.
     pub(crate) side: sidebar::Side,
-    /// The sidebar's grip holds the keys (Left and Right resize); the pointer is dragging it.
+    /// The column's grip holds the keys (Left and Right resize); the pointer is dragging it.
     grip_focus: FocusHandle,
     grip_drag: bool,
+    /// The same for the splitter under each pane (Up and Down), and where each pane was drawn.
+    split_focus: [FocusHandle; 5],
+    split_drag: Option<sidebar::Segment>,
+    pane_bounds: Rc<RefCell<[Bounds<Pixels>; 5]>>,
     _subs: Vec<Subscription>,
 }
 
@@ -234,6 +240,9 @@ impl SuperAgentView {
             side: sidebar::Side::default(),
             grip_focus: cx.focus_handle(),
             grip_drag: false,
+            split_focus: std::array::from_fn(|_| cx.focus_handle()),
+            split_drag: None,
+            pane_bounds: Rc::default(),
             _subs: subs,
             outcomes,
             frames: Frames::default(),
@@ -947,6 +956,9 @@ impl SuperAgentView {
             );
             return true;
         }
+        if bare && self.split_key(key, window, cx) {
+            return true;
+        }
         // before the Cmd/Ctrl chords: on Windows and Linux Ctrl is the secondary key, and Ctrl+Tab is not one of them
         if m.control && !m.alt && !m.platform && key == "tab" {
             self.frames.cycle(if m.shift { -1 } else { 1 });
@@ -1176,7 +1188,8 @@ impl Render for SuperAgentView {
         });
         let modals = self.outcomes.update(cx, |o, cx| o.modals(cx));
         let picker = self.picker_overlay(cx);
-        let side = self.sidebar(window, cx);
+        let modal = ask_modal.is_some() || !modals.is_empty() || picker.is_some();
+        let side = self.sidebar(modal, window, cx);
         let overlay = f32::from(window.viewport_size().width) < sidebar::OVERLAY_BELOW;
         let (side_row, side_over) = if overlay { (None, side) } else { (side, None) };
         div()
@@ -1192,10 +1205,13 @@ impl Render for SuperAgentView {
                 if v.grip_drag {
                     v.drag_side(e.position.x.into(), window, cx);
                 }
+                if let Some(above) = v.split_drag {
+                    v.drag_split(above, e.position.y.into(), cx);
+                }
             }))
             .on_mouse_up(
                 gpui::MouseButton::Left,
-                cx.listener(|v, _, _, _| v.grip_drag = false),
+                cx.listener(|v, _, _, _| (v.grip_drag, v.split_drag) = (false, None)),
             )
             .size_full()
             .flex()

@@ -39,6 +39,9 @@ use crate::superagent::outcomes::model::{Effect, Screen, Tap};
 use crate::widgets::chrome::OnClick;
 use data::{Gates, Model, Target};
 
+/// Widest the home grows: the welcome page and the orchestrator chat's transcript and composer share it.
+const COLUMN_W: f32 = 860.;
+
 /// How long "Snooze" puts a row off (never past its expiry).
 const SNOOZE_MS: i64 = 3_600_000;
 
@@ -841,7 +844,7 @@ pub fn render(
                         .flex_none()
                         .my_auto()
                         .w_full()
-                        .max_w(px(728.))
+                        .max_w(px(COLUMN_W))
                         .mx_auto()
                         .px(px(t::S5 + t::S4))
                         .py(px(t::S4))
@@ -853,7 +856,7 @@ pub fn render(
                 .debug_selector(|| "home-conversation".to_string())
                 .flex_none()
                 .w_full()
-                .max_w(px(728.))
+                .max_w(px(COLUMN_W))
                 .mx_auto()
                 .px(px(t::S5))
                 .pt(px(t::S2))
@@ -870,7 +873,7 @@ pub fn render(
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(728.))
+                        .max_w(px(COLUMN_W))
                         .mx_auto()
                         .px(px(t::S5))
                         .py(px(t::S6))

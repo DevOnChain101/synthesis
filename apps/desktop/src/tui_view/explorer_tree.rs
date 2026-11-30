@@ -721,7 +721,7 @@ impl TuiView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<bool> {
-        if self.pane_tab() != super::ChatTab::Files {
+        if !self.pane_on(super::ChatTab::Files) {
             return None;
         }
         let f = self.tree.find.as_mut()?;

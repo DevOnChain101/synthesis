@@ -3,7 +3,7 @@
 //! folder. Only the front frame, while the window is active, takes the keys.
 //!
 //! Wiring the owner (`SuperAgentView`, `Shell`) adds: `open` when a session folder arrives, `sync` whenever the
-//! frames or the visible view change, `render_frame`/`info`/`needs_total`/`pane`/`set_side` where it draws.
+//! frames or the visible view change, `render_frame`/`info`/`needs_total`/`pane`/`set_sides` where it draws.
 
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _,
@@ -442,19 +442,26 @@ impl SessionHost {
         }
     }
 
-    /// Which pane of session `id` the sidebar shows (`None`: none).
-    pub fn set_side(&mut self, id: &str, side: Option<ChatTab>, cx: &mut Context<Self>) {
-        if let Some(v) = self.view(id) {
-            v.update(cx, |t, cx| t.embed_side(side, cx));
+    /// Which panes of which session the right column shows: `front` gets them, every other session none (its shells
+    /// keep running, its browser stops casting).
+    pub fn set_sides(&mut self, front: Option<(&str, &[ChatTab])>, cx: &mut Context<Self>) {
+        for (id, v) in &self.views {
+            let sides = front.filter(|(f, _)| f == id).map_or(&[][..], |(_, k)| k);
+            v.update(cx, |t, cx| t.embed_sides(sides, cx));
         }
     }
 
-    /// Which pane of which session the sidebar shows: `front` gets it, every other session none (its shells keep
-    /// running, its browser stops casting).
-    pub fn set_sides(&mut self, front: Option<(&str, ChatTab)>, cx: &mut Context<Self>) {
-        for (id, v) in &self.views {
-            let side = front.filter(|(f, _)| f == id).map(|(_, k)| k);
-            v.update(cx, |t, cx| t.embed_side(side, cx));
+    /// The person opened the Terminal pane of session `id`: it starts a shell unless one is open.
+    pub fn open_terminal(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(v) = self.view(id) {
+            v.update(cx, |t, cx| t.embed_open_terminal(cx));
+        }
+    }
+
+    /// The person opened the Browser pane of session `id`: it starts a browser unless one runs.
+    pub fn open_browser(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(v) = self.view(id) {
+            v.update(cx, |t, cx| t.embed_open_browser(cx));
         }
     }
 
@@ -469,10 +476,17 @@ impl SessionHost {
         self.view(id).is_some_and(|v| v.read(cx).embed_remote())
     }
 
-    /// The Terminal or Browser pane of session `id`, for the right sidebar.
-    pub fn pane(&mut self, id: &str, kind: ChatTab, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The pane `kind` of session `id`, for the right column.
+    pub fn pane(
+        &mut self,
+        id: &str,
+        kind: ChatTab,
+        modal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let v = self.view(id)?.clone();
-        Some(v.update(cx, |t, cx| t.embed_pane(kind, cx)))
+        Some(v.update(cx, |t, cx| t.embed_pane(kind, modal, window, cx)))
     }
 }
 
@@ -516,6 +530,11 @@ pub(crate) mod tests {
             env: synthesis_config::Env::from_pairs([
                 ("HOME", home.to_str().unwrap()),
                 ("SYNT_HOME", home.to_str().unwrap()),
+                // a Browser pane opened by a test never starts the machine's Chrome: the launch fails
+                (
+                    "SYNT_BROWSER_PATH",
+                    base.join("no-chrome").to_str().unwrap(),
+                ),
             ]),
             args: Args::try_parse_from([
                 "synthesis-desktop",

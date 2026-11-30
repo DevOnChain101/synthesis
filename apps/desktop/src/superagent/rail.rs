@@ -1,6 +1,6 @@
-//! The rail: a full-height column. Its first row (the title row's height) is the traffic-light space; back, forward
-//! and the sidebar toggle are drawn over the title row (no logo); then New, the Super-Agent item with the Needs you count, the Outcomes and the
-//! Sessions. One tab stop with a roving cursor (Up, Down, Home, End, Enter); Cmd+B collapses it to icons.
+//! The rail: a full-height column. Its first row (the title row's height) is the traffic-light space; the sidebar
+//! toggle, back and forward are drawn over the title row (no logo); then New, the Super-Agent item with the Needs
+//! you count, the Outcomes and the Sessions. One tab stop with a roving cursor (Up, Down, Home, End, Enter); Cmd+B collapses it to icons.
 
 use gpui::{
     Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -306,7 +306,8 @@ impl SuperAgentView {
             }))
     }
 
-    /// Back, forward and the sidebar toggle: one place in both rail states, in the title row after the traffic lights.
+    /// The sidebar toggle, back and forward (the owner's order): one place in both rail states, in the title row
+    /// after the traffic lights.
     pub(super) fn nav_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mac = cfg!(target_os = "macos");
         let (back, fwd) = (self.can_nav(true, cx), self.can_nav(false, cx));
@@ -319,6 +320,14 @@ impl SuperAgentView {
             .flex()
             .items_center()
             .gap(px(t::S1))
+            .child(ib(
+                "sa-rail-toggle",
+                "rail",
+                format!("Sidebar  ({}B)", if mac { "\u{2318}" } else { "Ctrl+" }),
+                (32., 32.),
+                (true, false),
+                cx.listener(|v, _, w, cx| v.toggle_rail(w, cx)),
+            ))
             .child(ib(
                 "sa-back",
                 "nav-back",
@@ -334,14 +343,6 @@ impl SuperAgentView {
                 (32., 32.),
                 (fwd, false),
                 cx.listener(|v, _, _, cx| v.nav(false, cx)),
-            ))
-            .child(ib(
-                "sa-rail-toggle",
-                "rail",
-                format!("Sidebar  ({}B)", if mac { "\u{2318}" } else { "Ctrl+" }),
-                (32., 32.),
-                (true, false),
-                cx.listener(|v, _, w, cx| v.toggle_rail(w, cx)),
             ))
     }
 

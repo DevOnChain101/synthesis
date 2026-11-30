@@ -83,6 +83,10 @@ pub fn body(name: &str) -> Option<&'static str> {
         "cpu" => {
             r#"<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>"#
         }
+        // the Super Agent's model chip: one provider-neutral spark (the Super Agent mark is two, straight-edged)
+        "model" => {
+            r#"<path d="M12 3c.7 5.2 3.8 8.3 9 9-5.2.7-8.3 3.8-9 9-.7-5.2-3.8-8.3-9-9 5.2-.7 8.3-3.8 9-9z"/>"#
+        }
         // the design's chrome (`index.html` `#chrome`)
         "tui" => r#"<path d="M4 6h16M4 12h10M4 18h16"/><circle cx="19" cy="12" r="1.6"/>"#,
         "super-agent" => {
@@ -135,6 +139,7 @@ pub fn for_lucide(name: &str) -> Option<&'static str> {
         "file" => "file",
         "pencil-check" => "editok",
         "cpu" => "cpu",
+        "model" => "model",
         "clock" => "clock",
         "refresh" => "refresh",
         "monitor" => "monitor",
@@ -210,6 +215,7 @@ mod tests {
             "clock",
             "mouse-pointer",
             "monitor",
+            "model",
         ] {
             assert!(body(for_lucide(n).unwrap()).is_some(), "{n}");
         }

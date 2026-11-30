@@ -28,6 +28,7 @@ use super::panels::{OnClick, dim, icon, strong, text};
 use super::{ChatTab, TuiView, WantPane};
 use crate::live::NoticeKind;
 use crate::theme::hsla;
+use crate::widgets::chrome::with_alpha;
 use crate::widgets::codeblock::icon_btn;
 use crate::widgets::panes::{self, note};
 
@@ -251,7 +252,7 @@ impl TuiView {
             return;
         }
         let changes = lu.live.view.panes.files.len();
-        if self.pane_tab() == ChatTab::Diff
+        if self.pane_on(ChatTab::Diff)
             && !self.ts.diff_init
             && let Some(f) = lu.live.view.panes.files.last()
         {
@@ -259,11 +260,11 @@ impl TuiView {
             self.ts.diff_open.insert(p);
             self.ts.diff_init = true;
         }
-        if self.pane_tab() == ChatTab::Terminal {
+        if self.pane_on(ChatTab::Terminal) {
             self.term_tick(cx);
         }
         let Some(lu) = &self.live else { return };
-        if self.pane_tab() == ChatTab::Terminal {
+        if self.pane_on(ChatTab::Terminal) {
             let c = &lu.live.view.panes.commands;
             let sig = (
                 c.len(),
@@ -274,10 +275,10 @@ impl TuiView {
             );
             if sig != self.ts.term_sig {
                 self.ts.term_sig = sig;
-                self.pane_scroll.scroll_to_bottom();
+                self.log_scroll().scroll_to_bottom();
             }
         }
-        if self.pane_tab() == ChatTab::Files {
+        if self.pane_on(ChatTab::Files) {
             // the plain listing of an untrusted folder gives way to the git one once it is trusted
             let stale = self.tree.for_cwd != lu.live.cwd
                 || self.tree.at_changes != changes
@@ -292,7 +293,7 @@ impl TuiView {
     /// window repaints every frame meanwhile.
     pub(super) fn pointer_animating(&self) -> bool {
         let Some(lu) = &self.live else { return false };
-        self.pane_tab() == ChatTab::Browser
+        self.pane_on(ChatTab::Browser)
             && lu.cfg.tui.motion
             && lu.live.view.panes.pointer.as_ref().is_some_and(|p| {
                 p.ts.is_some_and(|ts| {
@@ -557,7 +558,7 @@ impl TuiView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.pane_tab() != ChatTab::Files
+        if !self.pane_on(ChatTab::Files)
             || !self
                 .files_focus
                 .as_ref()
@@ -632,8 +633,8 @@ impl TuiView {
         (n > 0).then(|| n.to_string())
     }
 
-    /// The body of a tab other than chat.
-    pub(super) fn pane(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// The body of tab `tab` (not the chat).
+    pub(super) fn pane(&self, tab: ChatTab, cx: &mut Context<Self>) -> gpui::AnyElement {
         let empty;
         let live = match &self.live {
             Some(l) => &l.live,
@@ -642,7 +643,6 @@ impl TuiView {
                 &empty
             }
         };
-        let tab = self.pane_tab();
         let tz = self.live.as_ref().map_or(0, |l| l.cfg.tz_min);
         if self.previewing() && tab != ChatTab::Chat {
             return div()
@@ -748,13 +748,16 @@ impl TuiView {
         live: &crate::live::Live,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let body = if p.read(cx).agent {
+        let none = self.embed.is_some() && p.read(cx).tabs().is_empty();
+        let body = if none && !p.read(cx).agent {
+            self.term_offer(cx)
+        } else if p.read(cx).agent {
             div()
                 .id(("pane", self.ts.tab as usize))
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
-                .track_scroll(&self.pane_scroll)
+                .track_scroll(self.log_scroll())
                 .child(self.agent_log(live, cx))
                 .into_any_element()
         } else {
@@ -777,6 +780,40 @@ impl TuiView {
             .flex_col()
             .child(self.term_strip(p, cx))
             .child(body)
+            .into_any_element()
+    }
+
+    /// An embedded view with no shell: one click starts it (none starts by itself).
+    fn term_offer(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if self.term_ask.is_some() {
+            return div()
+                .debug_selector(|| "term-pending".to_string())
+                .child(note("The shell starts when the session is ready."))
+                .into_any_element();
+        }
+        div()
+            .flex()
+            .child(
+                div()
+                    .id("term-start")
+                    .debug_selector(|| "term-start".to_string())
+                    .px(px(10.))
+                    .h(px(26.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(hsla(t::BORDER))
+                    .text_size(px(12.5))
+                    .text_color(strong())
+                    .cursor_pointer()
+                    .hover(|d| d.bg(with_alpha(hsla(t::TEXT_STRONG), 0.08)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.term_ask = Some(Some(this.keys_now(window, cx)));
+                        cx.notify();
+                    }))
+                    .child("Start shell"),
+            )
             .into_any_element()
     }
 

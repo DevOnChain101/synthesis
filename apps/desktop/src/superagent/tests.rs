@@ -590,19 +590,35 @@ mod side {
         (f, sa, v)
     }
 
-    fn tabs(sa: &Entity<SuperAgentView>, v: &mut VisualTestContext) -> Vec<ChatTab> {
+    /// The panes each hosted view thinks are on screen.
+    fn panes(sa: &Entity<SuperAgentView>, v: &mut VisualTestContext) -> Vec<Vec<ChatTab>> {
         sa.read_with(v, |s, cx| {
             s.host
                 .read(cx)
                 .views()
                 .iter()
-                .map(|t| t.read(cx).pane_tab())
+                .map(|t| {
+                    let t = t.read(cx);
+                    ChatTab::ALL
+                        .into_iter()
+                        .filter(|k| *k != ChatTab::Chat && t.pane_on(*k))
+                        .collect()
+                })
                 .collect()
         })
     }
 
-    fn shown(sa: &Entity<SuperAgentView>, v: &mut VisualTestContext) -> Option<Segment> {
+    fn shown(sa: &Entity<SuperAgentView>, v: &mut VisualTestContext) -> Vec<Segment> {
         sa.read_with(v, |s, cx| s.side_shown(cx))
+    }
+
+    fn toggle(sa: &Entity<SuperAgentView>, v: &mut VisualTestContext, s: Segment) {
+        sa.update(v, |v, cx| v.toggle_side(s, cx));
+        v.run_until_parked();
+    }
+
+    fn height(v: &mut VisualTestContext, sel: &'static str) -> f32 {
+        v.debug_bounds(sel).unwrap().size.height.into()
     }
 
     fn finish(
@@ -625,60 +641,390 @@ mod side {
     }
 
     #[gpui::test]
-    fn open_state_and_width_are_the_windows_and_the_panes_are_each_sessions(
+    fn open_panes_and_width_are_the_windows_and_the_panes_are_each_sessions(
         cx: &mut TestAppContext,
     ) {
         let (f, sa, v) = two(cx);
-        assert_eq!(shown(&sa, v), None);
+        assert!(shown(&sa, v).is_empty());
         assert!(press(v, &sa, "`", ctrl()));
-        assert_eq!(shown(&sa, v), Some(Segment::Terminal));
+        assert_eq!(shown(&sa, v), [Segment::Terminal]);
         // only the front session (s2) gets the pane and with it the keys
-        assert_eq!(tabs(&sa, v), [ChatTab::Chat, ChatTab::Terminal]);
+        assert_eq!(panes(&sa, v), [vec![], vec![ChatTab::Terminal]]);
         sa.update(v, |s, _| s.side.set_width(500., 1400.));
-        // another session frame: the same open state, segment and width; the other session's pane
+        // another session frame: the same open panes and width; the other session's panes
         sa.update(v, |s, cx| s.focus_tab(1, cx));
         v.run_until_parked();
-        assert_eq!(tabs(&sa, v), [ChatTab::Terminal, ChatTab::Chat]);
-        assert_eq!(
-            sa.read_with(v, |s, _| (s.side.open, s.side.width)),
-            (true, 500.)
-        );
+        assert_eq!(panes(&sa, v), [vec![ChatTab::Terminal], vec![]]);
+        assert_eq!(sa.read_with(v, |s, _| s.side.width), 500.);
         // s2's shells are kept while its pane is hidden
         let kept = sa.read_with(v, |s, cx| {
             s.host.read(cx).views()[1].read(cx).term.is_some()
         });
         assert!(kept);
-        // the home has no sidebar: nothing shows and no pane takes a key
+        // the home has no panes: nothing shows and no pane takes a key
         sa.update(v, |s, cx| s.focus_tab(0, cx));
         v.run_until_parked();
-        assert_eq!(shown(&sa, v), None);
-        assert_eq!(tabs(&sa, v), [ChatTab::Chat, ChatTab::Chat]);
+        assert!(shown(&sa, v).is_empty());
+        assert_eq!(panes(&sa, v), [vec![], Vec::<ChatTab>::new()]);
         assert!(v.debug_bounds("sa-side").is_none());
         // back in a session: it is there again (a global choice)
         sa.update(v, |s, cx| s.focus_tab(2, cx));
         v.run_until_parked();
-        assert_eq!(shown(&sa, v), Some(Segment::Terminal));
-        assert!(v.debug_bounds("sa-side").is_some());
-        // Browser, then Details (no pane for the Details segment), then the same icon closes
-        sa.update(v, |s, cx| s.toggle_side(Segment::Browser, cx));
-        assert_eq!(tabs(&sa, v), [ChatTab::Chat, ChatTab::Browser]);
-        sa.update(v, |s, cx| s.toggle_side(Segment::Details, cx));
-        assert_eq!(tabs(&sa, v), [ChatTab::Chat, ChatTab::Chat]);
-        v.run_until_parked();
-        assert!(v.debug_bounds("sa-details").is_some());
-        sa.update(v, |s, cx| s.toggle_side(Segment::Details, cx));
-        assert_eq!(shown(&sa, v), None);
+        assert_eq!(shown(&sa, v), [Segment::Terminal]);
+        assert!(v.debug_bounds("sa-pane-terminal").is_some());
         // the view is hidden (the TUI view on screen): no pane takes a key
-        sa.update(v, |s, cx| s.toggle_side(Segment::Terminal, cx));
         sa.update(v, |s, cx| s.set_visible(false, cx));
-        assert_eq!(tabs(&sa, v), [ChatTab::Chat, ChatTab::Chat]);
+        assert_eq!(panes(&sa, v), [vec![], Vec::<ChatTab>::new()]);
         sa.update(v, |s, cx| s.set_visible(true, cx));
-        assert_eq!(tabs(&sa, v), [ChatTab::Chat, ChatTab::Terminal]);
+        assert_eq!(panes(&sa, v), [vec![], vec![ChatTab::Terminal]]);
         // closing the session frame ends its panes with it
         sa.update(v, |s, cx| s.close_tab(2, cx));
         v.run_until_parked();
         assert_eq!(sa.read_with(v, |s, cx| s.host.read(cx).ids()), ["s1"]);
         finish(&f, &sa, v);
+    }
+
+    #[gpui::test]
+    fn each_button_toggles_its_own_pane_and_the_open_ones_stack_with_splitters(
+        cx: &mut TestAppContext,
+    ) {
+        let (f, sa, v) = two(cx);
+        let click = |v: &mut VisualTestContext, sel: &'static str| {
+            let c = v.debug_bounds(sel).unwrap().center();
+            v.simulate_click(c, Modifiers::default());
+            v.run_until_parked();
+        };
+        click(v, "sa-dock-details");
+        click(v, "sa-dock-terminal");
+        click(v, "sa-dock-diff");
+        assert_eq!(
+            shown(&sa, v),
+            [Segment::Terminal, Segment::Diff, Segment::Details]
+        );
+        assert_eq!(
+            panes(&sa, v)[1],
+            [ChatTab::Diff, ChatTab::Terminal],
+            "both of the session's panes are on"
+        );
+        let [t, d, i] = ["sa-pane-terminal", "sa-pane-diff", "sa-pane-details"]
+            .map(|s| v.debug_bounds(s).unwrap());
+        assert!(t.bottom() < d.top() && d.bottom() < i.top(), "stacked");
+        assert!(
+            (height(v, "sa-pane-terminal") - height(v, "sa-pane-details")).abs() < 1.,
+            "equal shares at first"
+        );
+        assert!(v.debug_bounds("sa-split-terminal").is_some());
+        assert!(
+            v.debug_bounds("sa-split-details").is_none(),
+            "none under the last"
+        );
+        // the pointer: the splitter under the terminal moves height between its two neighbours only
+        let (before, rest) = (height(v, "sa-pane-terminal"), height(v, "sa-pane-details"));
+        let want = f32::from(t.top()) + before + 40.;
+        sa.update(v, |s, cx| s.drag_split(Segment::Terminal, want, cx));
+        v.run_until_parked();
+        assert!((height(v, "sa-pane-terminal") - before - 40.).abs() < 1.5);
+        assert!((height(v, "sa-pane-diff") - (before - 40.)).abs() < 1.5);
+        assert!((height(v, "sa-pane-details") - rest).abs() < 1.5);
+        // never under the minimum
+        sa.update(v, |s, cx| s.drag_split(Segment::Terminal, 0., cx));
+        v.run_until_parked();
+        assert!((height(v, "sa-pane-terminal") - crate::superagent::sidebar::MIN_H).abs() < 1.5);
+        // the keys: Down on the focused splitter grows the pane above by a step
+        sa.update_in(v, |s, w, cx| {
+            let h = s.split_focus[Segment::Terminal as usize].clone();
+            w.focus(&h, cx)
+        });
+        assert!(press(v, &sa, "down", none()));
+        v.run_until_parked();
+        assert!(
+            (height(v, "sa-pane-terminal") - crate::superagent::sidebar::MIN_H - 16.).abs() < 1.5
+        );
+        // a pane's own close button, then its title-bar button, each close that pane only
+        click(v, "sa-pane-x-diff");
+        assert_eq!(shown(&sa, v), [Segment::Terminal, Segment::Details]);
+        click(v, "sa-dock-terminal");
+        assert_eq!(shown(&sa, v), [Segment::Details]);
+        assert!(panes(&sa, v)[1].is_empty());
+        // alone it takes the whole column
+        assert!((height(v, "sa-pane-details") - height(v, "sa-side")).abs() < 1.);
+        // a narrow window floats the column under the title row: its buttons stay reachable
+        v.simulate_resize(size(px(1000.), px(800.)));
+        v.run_until_parked();
+        assert!(v.debug_bounds("sa-side").unwrap().top() >= px(TITLE_ROW_H));
+        click(v, "sa-dock-terminal");
+        assert_eq!(shown(&sa, v), [Segment::Terminal, Segment::Details]);
+        finish(&f, &sa, v);
+    }
+
+    /// One click on Browser asks for a browser at once (no "start one" step); a launch that fails shows why with
+    /// Retry. The test environment names a Chrome that does not exist, so none is ever started.
+    #[gpui::test]
+    fn one_click_on_browser_starts_it_and_a_failed_launch_offers_retry(cx: &mut TestAppContext) {
+        let (f, sa, v) = two(cx);
+        let front = sa.read_with(v, |s, cx| s.host.read(cx).views()[1].clone());
+        // the engine of the session builds on its own thread
+        wait(v, |v| front.read_with(v, |t, _| t.test_browser_access()));
+        let b = v.debug_bounds("sa-dock-browser").unwrap();
+        v.simulate_click(b.center(), Modifiers::default());
+        wait(v, |v| {
+            sa.update(v, |_, cx| cx.notify());
+            front.read_with(v, |t, _| t.test_browser_failed())
+        });
+        sa.update(v, |_, cx| cx.notify());
+        v.run_until_parked();
+        assert!(v.debug_bounds("sa-pane-browser").is_some());
+        assert!(v.debug_bounds("bv-start").is_some(), "Retry");
+        assert!(v.debug_bounds("bv-opening").is_none());
+        // the same click path again asks again
+        toggle(&sa, v, Segment::Browser);
+        assert!(shown(&sa, v).is_empty());
+        toggle(&sa, v, Segment::Browser);
+        wait(v, |v| {
+            sa.update(v, |_, cx| cx.notify());
+            front.read_with(v, |t, _| t.test_browser_failed())
+        });
+        drop(front);
+        finish(&f, &sa, v);
+    }
+
+    /// The browser the click started: its blank tab's address bar has the keys. A browser already running (the
+    /// agent's) is only shown.
+    #[gpui::test]
+    fn a_browser_started_by_the_click_has_its_address_bar_focused(cx: &mut TestAppContext) {
+        let (f, sa, v) = two(cx);
+        let front = sa.read_with(v, |s, cx| s.host.read(cx).views()[1].clone());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        toggle(&sa, v, Segment::Browser);
+        // the launch ran and the new browser is there
+        front.update(v, |t, cx| {
+            t.test_browser_launched();
+            t.test_browser_page("blank", rt.handle());
+            cx.notify();
+        });
+        wait(v, |v| {
+            // a test window is never the active one, which is what makes a hosted view show its browser
+            front.update(v, |t, _| t.active = true);
+            sa.update(v, |_, cx| cx.notify());
+            front
+                .update_in(v, |t, w, cx| t.test_browser_bar(w, cx))
+                .is_some()
+        });
+        let bar = front.update_in(v, |t, w, cx| t.test_browser_bar(w, cx));
+        assert_eq!(bar, Some((true, String::new())), "focused and empty");
+        drop(front);
+        finish(&f, &sa, v);
+    }
+
+    fn composer_focused(t: &Entity<crate::tui_view::TuiView>, v: &mut VisualTestContext) -> bool {
+        use gpui::Focusable as _;
+        let p = t.read_with(v, |t, _| t.embed_prompt()).unwrap();
+        p.update_in(v, |p, w, cx| p.focus_handle(cx).is_focused(w))
+    }
+
+    fn focus_composer(t: &Entity<crate::tui_view::TuiView>, v: &mut VisualTestContext) {
+        let p = t.read_with(v, |t, _| t.embed_prompt()).unwrap();
+        p.update_in(v, |p, w, cx| p.focus(w, cx));
+        v.run_until_parked();
+    }
+
+    fn shells(t: &Entity<crate::tui_view::TuiView>, v: &mut VisualTestContext) -> usize {
+        t.read_with(v, |t, cx| {
+            t.term.as_ref().map_or(0, |p| p.read(cx).tabs().len())
+        })
+    }
+
+    /// Redraws a few times: what a draw starts, and the focus it moves, have then happened.
+    fn draw(sa: &Entity<SuperAgentView>, v: &mut VisualTestContext) {
+        for _ in 0..5 {
+            sa.update(v, |_, cx| cx.notify());
+            v.run_until_parked();
+        }
+    }
+
+    /// Security: the window-wide Terminal pane must not start a shell in a session the person merely visits, and
+    /// what they type into the chat never reaches a shell.
+    #[gpui::test]
+    fn a_visited_session_starts_no_shell_and_the_composer_keeps_the_keys(cx: &mut TestAppContext) {
+        let (f, sa, v) = two_without_shells(cx);
+        let views = sa.read_with(v, |s, cx| s.host.read(cx).views());
+        let engine = views[1].update(v, |t, _| t.test_hold_engine()).unwrap();
+        sa.update(v, |s, cx| s.focus_tab(1, cx));
+        views[0].update(v, |t, cx| t.test_term_feed(b"$ ", cx));
+        toggle(&sa, v, Segment::Terminal);
+        // the other session, still starting, with the pane open
+        sa.update(v, |s, cx| s.focus_tab(2, cx));
+        draw(&sa, v);
+        focus_composer(&views[1], v);
+        views[1].update(v, |t, cx| t.test_release_engine(engine, cx));
+        draw(&sa, v);
+        assert!(composer_focused(&views[1], v), "the focus was taken");
+        v.simulate_input("rm -rf x");
+        let p = views[1].read_with(v, |t, _| t.embed_prompt()).unwrap();
+        assert_eq!(p.read_with(v, |p, _| p.value().to_string()), "rm -rf x");
+        assert_eq!(shells(&views[1], v), 0, "a visit starts no shell");
+        drop(views);
+        finish(&f, &sa, v);
+    }
+
+    /// The keys as a click on a title-bar button leaves them: on the view, not on the composer.
+    fn focus_view(sa: &Entity<SuperAgentView>, v: &mut VisualTestContext) {
+        sa.update_in(v, |s, w, cx| w.focus(&s.focus.clone(), cx));
+        v.run_until_parked();
+    }
+
+    fn shell_focused(t: &Entity<crate::tui_view::TuiView>, v: &mut VisualTestContext) -> bool {
+        let p = t.read_with(v, |t, _| t.term.clone()).unwrap();
+        p.update_in(v, |p, w, _| p.is_focused(w))
+    }
+
+    /// A click starts the shell and gives it the keys; on a session still starting it gets them only if they are
+    /// still where the click left them, and never over a pending question.
+    #[gpui::test]
+    fn a_late_shell_takes_the_keys_only_if_they_have_not_moved(cx: &mut TestAppContext) {
+        let (f, sa, v) = two_without_shells(cx);
+        let front = sa.read_with(v, |s, cx| s.host.read(cx).views()[1].clone());
+        // 0: the person moved to the composer, 1: a question came up, 2: the shortcut was pressed in the composer
+        // and they typed on, 3: nothing happened
+        for case in 0..4 {
+            let engine = front.update(v, |t, _| t.test_hold_engine()).unwrap();
+            if case == 2 {
+                focus_composer(&front, v);
+            } else {
+                focus_view(&sa, v);
+            }
+            toggle(&sa, v, Segment::Terminal);
+            draw(&sa, v);
+            assert!(v.debug_bounds("term-pending").is_some());
+            assert_eq!(shells(&front, v), 0);
+            match case {
+                0 => focus_composer(&front, v),
+                1 => front.update(v, |t, cx| t.push_test_question(cx)),
+                2 => v.simulate_input("ls"),
+                _ => {}
+            }
+            front.update(v, |t, cx| t.test_release_engine(engine, cx));
+            draw(&sa, v);
+            assert_eq!(shells(&front, v), 1, "case {case}");
+            assert_eq!(shell_focused(&front, v), case == 3, "case {case}");
+            front.update(v, |t, cx| {
+                t.test_drop_questions(cx);
+                t.test_term_close_all(cx)
+            });
+            draw(&sa, v);
+            assert!(shown(&sa, v).is_empty());
+        }
+        drop(front);
+        finish(&f, &sa, v);
+    }
+
+    /// A session visited with the Terminal pane open offers "Start shell": one click starts it with the keys.
+    #[gpui::test]
+    fn a_visited_session_offers_start_shell_and_one_click_starts_it(cx: &mut TestAppContext) {
+        let (f, sa, v) = two_without_shells(cx);
+        let views = sa.read_with(v, |s, cx| s.host.read(cx).views());
+        sa.update(v, |s, cx| s.focus_tab(1, cx));
+        toggle(&sa, v, Segment::Terminal);
+        draw(&sa, v);
+        assert_eq!(shells(&views[0], v), 1);
+        assert!(shell_focused(&views[0], v), "the click's own shell");
+        sa.update(v, |s, cx| s.focus_tab(2, cx));
+        draw(&sa, v);
+        assert_eq!(shells(&views[1], v), 0);
+        let b = v.debug_bounds("term-start").unwrap();
+        v.simulate_click(b.center(), Modifiers::default());
+        draw(&sa, v);
+        assert_eq!(shells(&views[1], v), 1);
+        assert!(shell_focused(&views[1], v));
+        drop(views);
+        finish(&f, &sa, v);
+    }
+
+    /// The new tab's address bar takes the keys only where the click left them, with nothing pending.
+    #[gpui::test]
+    fn a_late_browser_never_takes_the_keys_back(cx: &mut TestAppContext) {
+        let (f, sa, v) = two_without_shells(cx);
+        let front = sa.read_with(v, |s, cx| s.host.read(cx).views()[1].clone());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        // 0: the person moved to the composer, 1: a question came up
+        for case in 0..2 {
+            focus_view(&sa, v);
+            toggle(&sa, v, Segment::Browser);
+            draw(&sa, v);
+            match case {
+                0 => focus_composer(&front, v),
+                _ => front.update(v, |t, cx| t.push_test_question(cx)),
+            }
+            front.update(v, |t, cx| {
+                t.test_browser_launched();
+                t.test_browser_page("blank", rt.handle());
+                cx.notify();
+            });
+            wait(v, |v| {
+                front.update(v, |t, _| t.active = true);
+                sa.update(v, |_, cx| cx.notify());
+                front
+                    .update_in(v, |t, w, cx| t.test_browser_bar(w, cx))
+                    .is_some()
+            });
+            draw(&sa, v);
+            let bar = front.update_in(v, |t, w, cx| t.test_browser_bar(w, cx));
+            assert!(!bar.unwrap().0, "case {case}: the bar took the keys");
+            front.update(v, |t, cx| {
+                t.test_drop_questions(cx);
+                t.test_browser_gone()
+            });
+            toggle(&sa, v, Segment::Browser);
+        }
+        drop(front);
+        finish(&f, &sa, v);
+    }
+
+    /// [`two`] with no shell yet in either session; both engines are up.
+    fn two_without_shells(
+        cx: &mut TestAppContext,
+    ) -> (
+        super::super::session::host::tests::Fx,
+        Entity<SuperAgentView>,
+        &mut VisualTestContext,
+    ) {
+        cx.executor().allow_parking();
+        let (f, cfg) = super::super::session::host::tests::fx(2);
+        let (sa, v) = open_live(cx, cfg);
+        for i in 0..2 {
+            let req = SessionStart {
+                first_message: "hi".into(),
+                folder: Some(f.base.join(format!("f{i}")).to_string_lossy().into_owned()),
+                model: None,
+                title: None,
+            };
+            start(&sa, v, &req).unwrap();
+        }
+        let views = sa.read_with(v, |s, cx| s.host.read(cx).views());
+        for t in views {
+            wait(v, |v| t.read_with(v, |t, _| t.test_browser_access()));
+        }
+        (f, sa, v)
+    }
+
+    /// Draws and waits (the engine and the browser run on their own threads) until `done`.
+    fn wait(v: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
+        for _ in 0..500 {
+            v.run_until_parked();
+            if done(v) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("timed out");
     }
 
     /// `/files` and `/diff` in a session frame open that segment of the sidebar and put the view's pane there.
@@ -695,8 +1041,8 @@ mod side {
             let view = front(&sa, v);
             view.update(v, |t, cx| t.show_tab(tab, None, cx));
             v.run_until_parked();
-            assert_eq!(shown(&sa, v), Some(seg));
-            assert_eq!(tabs(&sa, v), [ChatTab::Chat, tab]);
+            assert!(shown(&sa, v).contains(&seg));
+            assert!(panes(&sa, v)[1].contains(&tab));
             // the centre of an embedded frame stays on the chat
             assert_eq!(view.read_with(v, |t, _| t.ts.tab), ChatTab::Chat);
         }
@@ -826,18 +1172,19 @@ mod side {
         ] {
             let b = v.debug_bounds(id).unwrap();
             v.simulate_click(b.center(), Modifiers::default());
-            assert_eq!(shown(&sa, v), Some(seg));
+            assert!(shown(&sa, v).contains(&seg));
         }
-        // a click on the Browser icon opens the sidebar on Browser
+        // a click on the Browser icon adds the Browser pane
         let b = v.debug_bounds("sa-dock-browser").unwrap();
         v.simulate_click(b.center(), Modifiers::default());
-        assert_eq!(shown(&sa, v), Some(Segment::Browser));
+        assert!(shown(&sa, v).contains(&Segment::Browser));
+        toggle(&sa, v, Segment::Details);
         // an outcome frame offers Details only: Terminal does nothing and says why
         sa.update(v, |s, cx| s.open(Frame::Outcome("o1".into()), cx));
         v.run_until_parked();
-        assert_eq!(shown(&sa, v), Some(Segment::Details));
-        sa.update(v, |s, cx| s.toggle_side(Segment::Terminal, cx));
-        assert_eq!(sa.read_with(v, |s, _| s.side.seg), Segment::Browser);
+        assert_eq!(shown(&sa, v), [Segment::Details]);
+        toggle(&sa, v, Segment::Terminal);
+        assert!(!sa.read_with(v, |s, _| s.side.is_open(Segment::Terminal)));
         assert!(
             sa.read_with(v, |s, _| s.notice.clone())
                 .unwrap()
@@ -846,43 +1193,43 @@ mod side {
         // the home: nothing at all, the icons are dimmed (no click target) and say why
         sa.update(v, |s, cx| s.focus_tab(0, cx));
         v.run_until_parked();
-        sa.update(v, |s, cx| s.toggle_side(Segment::Files, cx));
-        assert_eq!(shown(&sa, v), None);
-        assert!(
-            sa.read_with(v, |s, _| s.notice.clone())
-                .unwrap()
-                .contains("Files")
-        );
-        sa.update(v, |s, cx| s.toggle_side(Segment::Details, cx));
-        assert_eq!(shown(&sa, v), None);
-        assert!(
-            sa.read_with(v, |s, _| s.notice.clone())
-                .unwrap()
-                .contains("Details")
-        );
+        for seg in [Segment::Files, Segment::Details] {
+            toggle(&sa, v, seg);
+            assert!(shown(&sa, v).is_empty());
+            assert!(
+                sa.read_with(v, |s, _| s.notice.clone())
+                    .unwrap()
+                    .contains(seg.label())
+            );
+        }
         finish(&f, &sa, v);
     }
 
     #[gpui::test]
-    fn closing_the_last_shell_closes_the_sidebar_and_reopening_starts_a_new_one(
+    fn closing_the_last_shell_closes_its_pane_only_and_reopening_starts_a_new_one(
         cx: &mut TestAppContext,
     ) {
         let (f, sa, v) = two(cx);
-        sa.update(v, |s, cx| s.toggle_side(Segment::Terminal, cx));
+        toggle(&sa, v, Segment::Details);
+        toggle(&sa, v, Segment::Terminal);
         let front = sa.read_with(v, |s, cx| s.host.read(cx).views()[1].clone());
         front.update(v, |t, cx| t.test_term_feed(b"zsh$ ", cx));
         v.run_until_parked();
-        assert_eq!(shown(&sa, v), Some(Segment::Terminal));
+        assert_eq!(shown(&sa, v), [Segment::Terminal, Segment::Details]);
         front.update(v, |t, cx| t.test_term_close_all(cx));
         v.run_until_parked();
-        assert!(!sa.read_with(v, |s, _| s.side.open));
-        assert_eq!(tabs(&sa, v), [ChatTab::Chat, ChatTab::Chat]);
+        assert_eq!(shown(&sa, v), [Segment::Details]);
+        assert!(panes(&sa, v)[1].is_empty());
         // the next open of Terminal starts a shell again (a Failed or Starting tab at least), never an empty pane
-        sa.update(v, |s, cx| s.toggle_side(Segment::Terminal, cx));
-        v.run_until_parked();
+        toggle(&sa, v, Segment::Terminal);
+        // (once its engine is up)
+        wait(v, |v| {
+            sa.update(v, |_, cx| cx.notify());
+            shells(&front, v) > 0
+        });
         let n = front.read_with(v, |t, cx| t.term.as_ref().unwrap().read(cx).tabs().len());
         assert_eq!(n, 1);
-        assert!(sa.read_with(v, |s, _| s.side.open));
+        assert_eq!(shown(&sa, v).len(), 2);
         drop(front);
         finish(&f, &sa, v);
     }
@@ -1043,7 +1390,12 @@ mod side {
     #[test]
     fn side_is_a_plain_window_state_with_the_spec_defaults() {
         let d = Side::default();
-        assert_eq!((d.open, d.seg, d.width), (false, Segment::Details, 340.));
+        assert_eq!(d.width, 340.);
+        assert!(
+            crate::superagent::sidebar::ALL
+                .iter()
+                .all(|s| !d.is_open(*s))
+        );
     }
 }
 
