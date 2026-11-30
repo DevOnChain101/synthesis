@@ -105,6 +105,8 @@ pub struct SuperAgentView {
     synt_home: Option<PathBuf>,
     /// The enable dialog was open at the last look: its closing is when the setting may have changed.
     had_guide: bool,
+    /// An overlay of this view was drawn over the frames: no hosted session is on screen for keys (`cover`).
+    covered: bool,
     /// The live app's environment and folder (`None`: the sample): what a new goal form starts with.
     conductor: Option<(synthesis_config::Env, PathBuf)>,
     /// One form per open `Frame::NewGoal`; dropping it (with its frame) ends its link.
@@ -197,6 +199,8 @@ impl SuperAgentView {
                 v.home.update(cx, |h, cx| h.set_chat_rows(rows, cx));
                 let asks = chat.read(cx).waiting_asks();
                 outcomes.update(cx, |o, cx| o.set_chat_asks(asks, cx));
+                // its modal is drawn here: draw before the next key, whatever is in front
+                cx.notify();
             }));
             subs.push(cx.subscribe(&chat, |_, _, _: &OpenSettings, cx| {
                 cx.emit(SwitchView(View::Settings))
@@ -227,6 +231,7 @@ impl SuperAgentView {
             next_session: 1,
             synt_home,
             had_guide: false,
+            covered: false,
             conductor,
             goals: Vec::new(),
             outcome_frames: Vec::new(),
@@ -298,8 +303,30 @@ impl SuperAgentView {
     }
 
     fn sync_host(&mut self, cx: &mut Context<Self>) {
-        let (frames, visible) = (&self.frames, self.visible);
-        self.host.update(cx, |h, cx| h.sync(frames, visible, cx));
+        let (frames, on_screen) = (&self.frames, self.visible && !self.covered);
+        self.host.update(cx, |h, cx| h.sync(frames, on_screen, cx));
+    }
+
+    /// An overlay (the kind picker, the enable dialog, the orchestrator's ask) came or went. A session below it
+    /// is not shown, so it takes no key, paste or drop, a pending approval least of all. The keys come to this
+    /// view, which hands them to the overlay; when it goes the session's dialog starts over (nothing chosen, its
+    /// delay running again). A new overlay of this view has to be counted by the caller in `render`.
+    fn cover(&mut self, covered: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.covered == covered {
+            return;
+        }
+        self.covered = covered;
+        self.sync_host(cx);
+        if covered {
+            window.focus(&self.focus, cx);
+            return;
+        }
+        self.refocus = true;
+        if let Frame::Session(id) = self.frames.active()
+            && let Some(view) = self.host.read(cx).view_of(id)
+        {
+            view.update(cx, |t, _| t.embed_drop_popovers());
+        }
     }
 
     /// The outcomes view changed: the enable dialog just closed is when the setting may be on now.
@@ -935,6 +962,10 @@ impl SuperAgentView {
         {
             return true;
         }
+        // the orchestrator's ask modal (the overlay left here): every plain key is its own
+        if self.covered && !(m.control || m.alt || m.platform) {
+            return true;
+        }
         if bare && self.grip_focus.is_focused(window) && matches!(key, "left" | "right") {
             self.resize_side(
                 if key == "left" {
@@ -1135,7 +1166,20 @@ impl Render for SuperAgentView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let collapsed = self.collapsed(window);
         let focus = self.focus_mode;
-        if std::mem::take(&mut self.refocus) && self.visible {
+        self.close_side_if_empty(cx);
+        let target = self.run_target(cx);
+        let ask_modal = self.chat.clone().and_then(|c| {
+            c.update(cx, |c, cx| {
+                c.set_run_target(target);
+                c.modal(cx)
+            })
+        });
+        let modals = self.outcomes.update(cx, |o, cx| o.modals(cx));
+        let picker = self.picker_overlay(cx);
+        // before the frame is drawn
+        let covered = picker.is_some() || !modals.is_empty() || ask_modal.is_some();
+        self.cover(covered, window, cx);
+        if std::mem::take(&mut self.refocus) && self.visible && !self.covered {
             match self.frames.active() {
                 Frame::Home => self.home.update(cx, |h, cx| h.shown(window, cx)),
                 // a hosted chat takes its own focus; the others keep the keys on this view
@@ -1166,16 +1210,6 @@ impl Render for SuperAgentView {
                 _ => window.focus(&self.focus, cx),
             }
         }
-        self.close_side_if_empty(cx);
-        let target = self.run_target(cx);
-        let ask_modal = self.chat.clone().and_then(|c| {
-            c.update(cx, |c, cx| {
-                c.set_run_target(target);
-                c.modal(cx)
-            })
-        });
-        let modals = self.outcomes.update(cx, |o, cx| o.modals(cx));
-        let picker = self.picker_overlay(cx);
         let side = self.sidebar(window, cx);
         let overlay = f32::from(window.viewport_size().width) < sidebar::OVERLAY_BELOW;
         let (side_row, side_over) = if overlay { (None, side) } else { (side, None) };
