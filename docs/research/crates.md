@@ -22,7 +22,10 @@ Source: researcher agent (crates.io/docs.rs/README via web). Versions marked ✔
 | FS watch | notify | 8.2.1 | 1.85 | adopt | |
 | Search | ignore | 0.4.x | 1.88 | adopt | |
 | Schema | schemars | 1.2.3 | 1.74 | adopt | |
-| Credentials | keyring | 4.2.0 ✔ | 1.88 | not needed | ADR-011: users manage keys via env vars; no keychain |
+| Credentials | keyring-core | 1.1.0 | 1.85 | used (synthesis-secrets) | ADR-011 amendment 1; MIT/Apache-2.0; its `mock` store in tests. The `keyring` wrapper is not used |
+| Credentials, macOS | apple-native-keyring-store (`keychain`) | 1.0.3 | 1.85 | used | `protected` needs a provisioning profile |
+| Credentials, Windows | windows-native-keyring-store (no default features) | 1.1.0 | 1.88 | used | blob limit 2560 bytes |
+| Credentials, Linux | zbus-secret-service-keyring-store (`rt-async-io-crypto-rust`) | 1.0.1 | 1.88 | used | pure Rust, over secret-service 5.2 |
 | Clipboard | arboard | 3.7.0 | 1.71 | adopt w/ caveats | Wayland and Windows UTF-16 unverified |
 | Git | git2 | 0.21.0 | – | defer | shell out to `git` for worktrees initially |
 | LSP | async-lsp | 0.2.4 | 1.66 | defer | 0.x churn |

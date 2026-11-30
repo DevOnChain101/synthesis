@@ -291,6 +291,12 @@ keychain. Store calls are blocking; inside tokio they run on `spawn_blocking`.
   dropped).
 - No CLI writer in this spec (Q1). `synt auth status` and `synt doctor` read only.
 
+**As built (slice 1, after security review, 2026-11-30).** This replaces what 3.1, 3.4, 3.5, 3.7 and the diagram say otherwise:
+the desktop app runs local sessions in-process and therefore reads and writes the store itself (the bundled `synt` is not the only
+reader); there is no `secret.reveal` method (the local app reveals in-process, the WSL view shows the last four characters only);
+`secret.set` carries the provider form and stores nothing unless it can be saved; an agent command that starts `synt engine` is
+denied in every mode; every saved key is registered with the session redactor.
+
 ### 3.5 Masking, reveal, memory
 
 - Field: `gpui-base` input with `masked(true)` (`crates/gpui-base/src/input/base/mod.rs:62`); copy and cut are already disabled

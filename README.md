@@ -19,7 +19,7 @@ Windows (PowerShell 7+): `irm https://github.com/DevOnChain101/synthesis/release
 
 ## Quick start
 
-Synthesis uses API keys only (ADR-011): no subscription login, no keychain, nothing written to disk. Keys come from `SYNT_*` environment variables (no other variable prefix is read; other names only via an explicit `{env:NAME}` reference in your provider config).
+Synthesis uses API keys only (ADR-011): no subscription login. A key pasted into the desktop Settings is saved in the system credential store (or, only if you agree, an owner-only file); otherwise nothing is stored. Keys come from `SYNT_*` environment variables (no other variable prefix is read; other names only via an explicit `{env:NAME}` reference in your provider config).
 
 ```sh
 export SYNT_API_KEY=...             # see docs/specs/config.md for the full list

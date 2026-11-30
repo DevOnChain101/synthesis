@@ -5,6 +5,7 @@
 //! `synthesis-settings-ui` (docs/specs/desktop.md section 6). `model` holds all the logic and is tested without
 //! a window; this file only paints it.
 
+mod keys;
 pub mod model;
 #[cfg(feature = "shot")]
 pub mod shot;
@@ -22,6 +23,7 @@ use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use synthesis_app::provider_cfg::{Confirm, Draft as ProviderDraft, url_warning};
 use synthesis_cli_ui_render::theme as t;
 use synthesis_config::Protocol;
+use synthesis_config::secrets::{api_key_name, reference};
 use synthesis_settings_ui::{Kind, Origin, Section};
 
 use crate::theme::hsla;
@@ -243,6 +245,8 @@ pub struct SettingsView {
     /// test that ran.
     prov_test_pending: Option<(String, String, String)>,
     prov_sent: Option<(String, String)>,
+    /// The masked key fields, the saved key of the edited provider and what is revealed or asked.
+    keys: keys::Keys,
     notice: Option<String>,
     scroll: ScrollHandle,
     /// The tab strip's own scrolling (it never wraps).
@@ -274,7 +278,7 @@ const PROV_LABELS: [(&str, &str); 3] = [
     ("Name", "my-gateway"),
     ("Base URL", "https://llm.example.com/v1"),
     (
-        "API key: environment variable name or file path",
+        "API key reference: environment variable name or file path",
         "SYNT_GATEWAY_KEY",
     ),
 ];
@@ -410,6 +414,14 @@ impl SettingsView {
                     .auto_grow(2, 6)
             })
         };
+        let keys = keys::Keys::new(window, cx);
+        // a revealed key does not stay on a window the person left
+        subs.push(cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.keys.hide();
+                cx.notify();
+            }
+        }));
         let prov_headers = area(PROV_HEADERS_HINT, window, cx);
         let prov_models = area(PROV_MODELS_HINT, window, cx);
         SettingsView {
@@ -430,6 +442,7 @@ impl SettingsView {
             prov_accepted: None,
             prov_test_pending: None,
             prov_sent: None,
+            keys,
             notice: None,
             scroll: ScrollHandle::new(),
             tab_scroll: ScrollHandle::new(),
@@ -520,6 +533,8 @@ impl SettingsView {
 
     /// The window and the sliders follow the file, not a preview.
     pub(crate) fn show_persisted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.keys.hide();
+        cx.notify();
         let t = self.tui_now();
         for sl in self.sliders.values() {
             let v = f32::from(t.opacity);
@@ -528,9 +543,16 @@ impl SettingsView {
         cx.emit(Applied(t));
     }
 
-    /// Closes the popup; a drag that was never released does not stay on the window.
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// However Settings is left: nothing stays revealed or typed in a key field, and a drag that was
+    /// never released does not stay on the window.
+    pub(crate) fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.keys.wipe(window, cx);
         self.show_persisted(window, cx);
+    }
+
+    /// Closes the popup.
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave(window, cx);
         cx.emit(Close);
     }
 
@@ -563,6 +585,10 @@ impl SettingsView {
 
     /// Esc: the open confirmation first, then the popup.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.keys.consent.take().is_some() {
+            cx.notify();
+            return;
+        }
         match self.model.as_mut().filter(|m| m.pending.is_some()) {
             Some(m) => m.cancel(),
             None => self.close(window, cx),
@@ -699,6 +725,7 @@ impl SettingsView {
         self.prov_error = None;
         self.prov_confirm = None;
         self.prov_accepted = None;
+        self.keys.reset_custom(window, cx);
         for i in &self.prov_in {
             i.update(cx, |s, cx| s.set_value("", window, cx));
         }
@@ -709,6 +736,11 @@ impl SettingsView {
     }
 
     fn prov_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_custom(keys::After::default(), window, cx);
+    }
+
+    /// Saves the custom provider form; a pasted key goes to the key store first.
+    fn save_custom(&mut self, after: keys::After, window: &mut Window, cx: &mut Context<Self>) {
         let v = |i: usize, cx: &mut Context<Self>| self.prov_in[i].read(cx).value().to_string();
         let editing = self.prov_editing.clone();
         let draft = ProviderDraft {
@@ -720,8 +752,17 @@ impl SettingsView {
             models: self.prov_models.read(cx).value().to_string(),
             confirmed: String::new(),
         };
-        let Some(m) = &mut self.model else { return };
+        let typed = self.keys.typed(keys::Slot::Custom, cx);
         let mut draft = draft;
+        if typed.is_some() {
+            draft.api_key = reference(&api_key_name(draft.id.trim()));
+        } else if draft.api_key.trim().is_empty()
+            && let Some(saved) = &self.keys.saved
+        {
+            // kept as it is: refused by the engine when the address or protocol changed
+            draft.api_key = reference(saved);
+        }
+        let Some(m) = &mut self.model else { return };
         // a reference that is not a SYNT_* variable (or any file) is sent to the host: ask first, again
         // whenever the reference or the host differs from what was accepted
         match m.provider_confirmation(&draft) {
@@ -734,31 +775,66 @@ impl SettingsView {
             Ok(Some(c)) if self.prov_accepted.as_deref() != Some(c.token.as_str()) => {
                 self.prov_error = None;
                 self.prov_confirm = Some(c);
+                self.keys.after_confirm = after;
                 cx.notify();
                 return;
             }
             Ok(Some(c)) => draft.confirmed = c.token,
             Ok(None) => {}
         }
-        match m.save_provider(&draft, editing.is_some()) {
-            Ok(()) => {
-                self.notice = Some(format!(
-                    "Saved provider {}. Its models are in the model picker of new sessions (TUI and Agent tabs); a session that is open keeps what it loaded.",
-                    draft.id.trim()
-                ));
-                self.prov_clear(window, cx);
-            }
-            Err(e) => {
-                self.prov_error = Some(e);
-                cx.notify();
-            }
+        let editing = editing.is_some();
+        match typed {
+            Some(value) => self.store_key(
+                keys::Save {
+                    slot: keys::Slot::Custom,
+                    draft,
+                    editing,
+                    value,
+                    after,
+                },
+                false,
+                window,
+                cx,
+            ),
+            None => self.write_provider(keys::Slot::Custom, &draft, editing, after, window, cx),
         }
+    }
+
+    /// Writes the provider to `synt.json` (its key, if any, is already stored).
+    fn write_provider(
+        &mut self,
+        slot: keys::Slot,
+        draft: &ProviderDraft,
+        editing: bool,
+        after: keys::After,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(m) = &mut self.model else { return };
+        match m.save_provider(draft, editing) {
+            Ok(()) => {
+                let id = draft.id.trim().to_string();
+                self.notice = Some(format!(
+                    "Saved provider {id}. Its models are in the model picker of new sessions (TUI and Agent tabs); a session that is open keeps what it loaded."
+                ));
+                match slot {
+                    keys::Slot::Custom => self.prov_clear(window, cx),
+                    keys::Slot::Builtin(i) => self.keys.reset_builtin(i, window, cx),
+                }
+                if after.test {
+                    self.prov_test(&id, cx);
+                }
+            }
+            Err(e) => self.keys.fail(slot, e, &mut self.prov_error),
+        }
+        cx.notify();
     }
 
     /// "Confirm and save": the person read what is sent and where.
     fn prov_accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prov_accepted = self.prov_confirm.take().map(|c| c.token);
-        self.prov_save(window, cx);
+        let after = std::mem::take(&mut self.keys.after_confirm);
+        self.save_custom(after, window, cx);
     }
 
     fn prov_edit(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -770,8 +846,21 @@ impl SettingsView {
                 self.prov_confirm = None;
                 self.prov_accepted = None;
                 self.prov_protocol = d.protocol;
-                for (i, text) in [&d.id, &d.base_url, &d.api_key].into_iter().enumerate() {
-                    self.prov_in[i].update(cx, |s, cx| s.set_value(text.as_str(), window, cx));
+                self.keys.reset_custom(window, cx);
+                // a saved key is not text of the reference field: the card shows it masked
+                let saved = (d.api_key == reference(&api_key_name(id))).then(|| api_key_name(id));
+                let reference_text = if saved.is_some() {
+                    ""
+                } else {
+                    d.api_key.as_str()
+                };
+                self.keys.use_ref = !reference_text.is_empty();
+                self.keys.saved = saved;
+                for (i, text) in [d.id.as_str(), &d.base_url, reference_text]
+                    .into_iter()
+                    .enumerate()
+                {
+                    self.prov_in[i].update(cx, |s, cx| s.set_value(text, window, cx));
                 }
                 self.prov_headers
                     .update(cx, |s, cx| s.set_value(d.headers.as_str(), window, cx));
@@ -1495,9 +1584,63 @@ impl SettingsView {
         c.child(notes).into_any_element()
     }
 
+    /// What Test connection of `id` is waiting for, sent and answered.
+    fn test_lines(&self, m: &Model, id: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut out: Vec<gpui::Div> = vec![];
+        if let Some((pid, text, hash)) = &self.prov_test_pending
+            && pid == id
+        {
+            let hash = hash.clone();
+            let go = id.to_string();
+            let no = id.to_string();
+            out.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(small(text.clone(), t::WARN))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(btn(format!("prov-send-{go}"), "Send test", true).on_click(
+                                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.prov_test_go(&go, Some(hash.clone()), cx)
+                                }),
+                            ))
+                            .child(btn(format!("prov-nosend-{no}"), "Cancel", false).on_click(
+                                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.prov_test_pending = None;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            );
+        } else if let Some((pid, text)) = &self.prov_sent
+            && pid == id
+        {
+            out.push(small(text.clone(), t::MUTED));
+        }
+        if let Some((pid, text)) = &m.prov_result
+            && pid == id
+        {
+            let ok = text.starts_with("Connected");
+            out.push(
+                div()
+                    .debug_selector(|| "prov-result".to_string())
+                    .child(small(text.clone(), if ok { t::SUCCESS } else { t::ERROR })),
+            );
+        }
+        out.into_iter().map(IntoElement::into_any_element).collect()
+    }
+
     fn providers_block(&self, m: &Model, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let in_wsl = m.providers_in_wsl();
-        let mut out: Vec<AnyElement> = vec![
+        let mut out: Vec<AnyElement> = vec![];
+        if !m.prov_loading && m.prov_error.is_none() {
+            out.extend(self.builtin_cards(m, cx));
+        }
+        out.push(
             small(
                 if in_wsl {
                     "Custom provider (saved in the engine's synt.json, inside WSL)"
@@ -1508,7 +1651,7 @@ impl SettingsView {
             )
             .mt(px(8.))
             .into_any_element(),
-        ];
+        );
         if m.prov_loading {
             out.push(
                 small(
@@ -1544,10 +1687,11 @@ impl SettingsView {
             );
             return out;
         }
-        if m.prov_entries.is_empty() {
+        let builtin = |id: &str| synthesis_app::provider_cfg::BUILTIN_IDS.contains(&id);
+        if m.prov_entries.iter().all(|e| builtin(&e.id)) {
             out.push(small("None configured.", t::MUTED).into_any_element());
         }
-        for e in &m.prov_entries {
+        for e in m.prov_entries.iter().filter(|e| !builtin(&e.id)) {
             let (id, id2, id3) = (e.id.clone(), e.id.clone(), e.id.clone());
             let testing = m.prov_testing.as_deref() == Some(e.id.as_str());
             let mut head = div()
@@ -1593,11 +1737,7 @@ impl SettingsView {
             if testing {
                 head = head.opacity(0.8);
             }
-            let status = m
-                .providers
-                .iter()
-                .find(|k| k.provider == e.id)
-                .map_or(e.key.clone(), |k| format!("{} ({})", e.key, k.label));
+            let (status, color) = keys::key_state(m, &e.id, Some(e));
             let models = if e.models.is_empty() {
                 "models: from the provider's list".to_string()
             } else {
@@ -1609,52 +1749,9 @@ impl SettingsView {
                 .gap(px(2.))
                 .py(px(4.))
                 .child(head)
-                .child(small(format!("key: {status}"), t::MUTED))
+                .child(small(format!("key: {status}"), color))
                 .child(small(models, t::MUTED));
-            if let Some((pid, text, hash)) = &self.prov_test_pending
-                && pid == &e.id
-            {
-                let hash = hash.clone();
-                let go = e.id.clone();
-                let no = e.id.clone();
-                col = col.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(small(text.clone(), t::WARN))
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(8.))
-                                .child(btn(format!("prov-send-{go}"), "Send test", true).on_click(
-                                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.prov_test_go(&go, Some(hash.clone()), cx)
-                                    }),
-                                ))
-                                .child(btn(format!("prov-nosend-{no}"), "Cancel", false).on_click(
-                                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.prov_test_pending = None;
-                                        cx.notify();
-                                    }),
-                                )),
-                        ),
-                );
-            } else if let Some((pid, text)) = &self.prov_sent
-                && pid == &e.id
-            {
-                col = col.child(small(text.clone(), t::MUTED));
-            }
-            if let Some((pid, text)) = &m.prov_result
-                && pid == &e.id
-            {
-                let ok = text.starts_with("Connected");
-                col = col.child(
-                    div()
-                        .debug_selector(|| "prov-result".to_string())
-                        .child(small(text.clone(), if ok { t::SUCCESS } else { t::ERROR })),
-                );
-            }
+            col = col.children(self.test_lines(m, &e.id, cx));
             out.push(col.into_any_element());
         }
         let editing = self.prov_editing.as_deref();
@@ -1715,7 +1812,7 @@ impl SettingsView {
                 .child(input)
                 .into_any_element()
         };
-        for (i, (label, _)) in PROV_LABELS.iter().enumerate() {
+        for (i, (label, _)) in PROV_LABELS.iter().enumerate().take(2) {
             // the name of a provider is its id: it is not renamed
             if i == 0 && editing.is_some() {
                 continue;
@@ -1725,6 +1822,18 @@ impl SettingsView {
                 Input::new(&self.prov_in[i]).into_any_element(),
             ));
         }
+        out.push(
+            small(
+                match self.prov_protocol {
+                    Protocol::Anthropic => "Base URL as your gateway documents it; Synthesis adds /v1/messages (a trailing /v1 is dropped first).",
+                    Protocol::OpenAi => "Base URL as your gateway documents it, usually ending in /v1; Synthesis adds /chat/completions.",
+                },
+                t::MUTED,
+            )
+            .mt(px(3.))
+            .into_any_element(),
+        );
+        out.extend(self.custom_key_rows(m, cx));
         out.push(field(
             "Extra headers (optional), one per line: Name: variable name or file path",
             Textarea::new(&self.prov_headers).into_any_element(),
@@ -1735,13 +1844,13 @@ impl SettingsView {
         ));
         if in_wsl {
             out.push(
-                small("This provider is saved inside the WSL distro and read by the engine there. The key is a reference, never a value: {env:NAME} is read from the engine's environment (wsl.exe does not load your shell profile, so an export in .bashrc does not apply) and {file:path} is a path inside the distro (for example ~/.synt/keys/name), which is the safer choice. Create the key file there yourself; this app never writes a key.", t::WARN)
+                small("This provider and its key are saved inside the WSL distro and read by the engine there. A pasted key goes to the distro's secure storage, or with your consent to a file inside the distro. In a reference, {env:NAME} is read from the engine's environment (wsl.exe does not load your shell profile, so an export in .bashrc does not apply) and {file:path} is a path inside the distro.", t::WARN)
                     .mt(px(6.))
                     .into_any_element(),
             );
         }
         out.push(
-            small("Keys are never typed here: give the name of an environment variable (SYNT_... is free; any other name asks you to confirm the variable and the host) or a file path (absolute, ~/ or ./, always confirmed); it is saved as {env:NAME} / {file:path} and read when a session starts, and its value is sent to the base URL host. Variables of other tools (AWS_, GITHUB_, ...) and text that looks like a key are refused. Plain http is accepted for localhost only. Test connection shows what it sends, then asks the provider for its model list.", t::MUTED)
+            small("A pasted key is saved in this computer's secure storage; synt.json holds only {secret:...}, and the key is only sent to the base URL it was saved for. A reference instead names an environment variable (SYNT_... is free; any other name asks you to confirm the variable and the host) or a file path (absolute, ~/ or ./, always confirmed), read when a session starts. Variables of other tools (AWS_, GITHUB_, ...) and a key typed as a reference are refused. Plain http is accepted for localhost only. Test connection shows what it sends, then asks the provider for its model list.", t::MUTED)
                 .mt(px(6.))
                 .into_any_element(),
         );
@@ -1779,6 +1888,15 @@ impl SettingsView {
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.prov_save(w, cx)))
             });
+        if !in_wsl && self.prov_confirm.is_none() {
+            row = row.child(
+                btn("prov-save-test", "Save and test", false).on_click(cx.listener(
+                    |this, _: &ClickEvent, w, cx| {
+                        this.save_custom(keys::After { test: true }, w, cx)
+                    },
+                )),
+            );
+        }
         if editing.is_some() {
             row = row.child(
                 btn("prov-cancel", "Cancel", false)
@@ -2061,7 +2179,9 @@ impl SettingsView {
                         alpha(t::ACCENT, 0.)
                     })
                     .hover(|d| d.text_color(hsla(t::TEXT_STRONG)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_tab(t, cx)))
+                    .on_click(
+                        cx.listener(move |this, _: &ClickEvent, w, cx| this.set_tab(t, w, cx)),
+                    )
                     .child(tab_label(t)),
             );
         }
@@ -2074,13 +2194,13 @@ impl SettingsView {
             .border_color(alpha(t::TEXT, 0.10))
             .tab_index(0)
             .focus_visible(ring)
-            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, w, cx| {
                 let step = match ev.keystroke.key.as_str() {
                     "left" => -1,
                     "right" => 1,
                     _ => return,
                 };
-                this.step_tab(step, cx);
+                this.step_tab(step, w, cx);
                 cx.stop_propagation();
             }))
             .child(row)
@@ -2091,8 +2211,9 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn set_tab(&mut self, t: Section, cx: &mut Context<Self>) {
+    fn set_tab(&mut self, t: Section, window: &mut Window, cx: &mut Context<Self>) {
         self.tab = t;
+        self.keys.wipe(window, cx);
         self.poll_prov_list(cx);
         self.scroll.set_offset(gpui::point(px(0.), px(0.)));
         if let Some(i) = TABS.iter().position(|x| *x == t) {
@@ -2102,9 +2223,10 @@ impl SettingsView {
     }
 
     /// The tab `by` places further (wrapping round).
-    fn step_tab(&mut self, by: isize, cx: &mut Context<Self>) {
+    fn step_tab(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
         let i = TABS.iter().position(|x| *x == self.tab).unwrap_or(0) as isize;
-        self.set_tab(TABS[(i + by).rem_euclid(TABS.len() as isize) as usize], cx);
+        let to = TABS[(i + by).rem_euclid(TABS.len() as isize) as usize];
+        self.set_tab(to, window, cx);
     }
 
     /// The body: cards of rows under section headings (the tab's, or every tab's matches while searching).
@@ -2254,7 +2376,9 @@ impl Render for SettingsView {
         let cw = control_w(pw);
         let body = self.body(cw, cx);
         let diag = self.model.as_ref().and_then(|m| self.diagnostics(m));
-        let dialog = self.confirm_dialog(pw, cx);
+        let dialog = self
+            .confirm_dialog(pw, cx)
+            .or_else(|| self.consent_dialog(pw, cx));
         let sw = (pw * 0.36).clamp(140., 300.);
 
         let header = div()
@@ -2347,7 +2471,7 @@ impl Render for SettingsView {
                     "tab" if k.modifiers.shift => w.focus_prev(cx),
                     "tab" => w.focus_next(cx),
                     "[" | "]" if k.modifiers.secondary(cx) => {
-                        this.step_tab(if k.key == "[" { -1 } else { 1 }, cx)
+                        this.step_tab(if k.key == "[" { -1 } else { 1 }, w, cx)
                     }
                     _ => return,
                 }
@@ -2595,11 +2719,11 @@ mod tests {
         search(v, "");
         assert!(v.debug_bounds("row-synt.tui.opacity").is_some());
         // the arrow keys of the tab strip step through the tabs and wrap round
-        v.update(|_, cx| {
+        v.update(|w, cx| {
             ent.update(cx, |s, cx| {
-                s.step_tab(-1, cx);
+                s.step_tab(-1, w, cx);
                 assert_eq!(s.tab, TABS[TABS.len() - 1]);
-                s.step_tab(1, cx);
+                s.step_tab(1, w, cx);
                 assert_eq!(s.tab, TABS[0]);
             })
         });
@@ -2743,6 +2867,169 @@ mod tests {
             assert!(s.model.as_ref().unwrap().prov_entries.is_empty());
             assert_eq!(s.prov_editing, None);
         });
+    }
+
+    #[gpui::test]
+    fn a_pasted_key_is_saved_by_consent_masked_revealed_briefly_and_bound(cx: &mut TestAppContext) {
+        use super::keys::Slot;
+        use synthesis_config::secrets::Secrets;
+        const KEY: &str = "fake-ui-key-0123456789abcdefWXYZ";
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::apply(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let c = cfg(dir.path());
+        let (home, file) = (c.home.clone(), c.home.join("synt.json"));
+        let (ent, v) = cx.add_window_view(|window, cx| SettingsView::new(window, cx, Ok(c), 0.));
+        v.simulate_resize(size(px(1000.), px(2400.)));
+        // never the computer's own credential store
+        v.update(|_, cx| {
+            ent.update(cx, |s, _| {
+                let none = Secrets::with_store(&home, Err("no session bus".into()));
+                s.model.as_mut().unwrap().use_secrets(none);
+            })
+        });
+        click(v, "tab-Providers");
+        let act =
+            |v: &mut VisualTestContext,
+             f: &dyn Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>)| {
+                v.update(|w, cx| ent.update(cx, |s, cx| f(s, w, cx)));
+                v.run_until_parked();
+            };
+        let url = |v: &mut VisualTestContext, text: &'static str| {
+            v.update(|w, cx| {
+                ent.update(cx, |s, cx| {
+                    s.prov_in[1].update(cx, |st, cx| st.set_value(text, w, cx))
+                })
+            });
+            v.run_until_parked();
+        };
+        let paste = |v: &mut VisualTestContext| {
+            v.update(|w, cx| {
+                ent.update(cx, |s, cx| {
+                    s.keys
+                        .input(Slot::Custom)
+                        .update(cx, |st, cx| st.set_value(KEY, w, cx))
+                })
+            });
+            v.run_until_parked();
+        };
+        act(v, &|s, w, cx| {
+            s.prov_in[0].update(cx, |st, cx| st.set_value("acme", w, cx))
+        });
+        url(v, "https://llm.example.com/v1");
+        paste(v);
+        // no secure store: asked first, nothing written; cancel keeps it that way
+        act(v, &|s, w, cx| s.prov_save(w, cx));
+        assert!(v.debug_bounds("key-consent").is_some());
+        assert!(!file.exists() && !home.join("secrets.json").exists());
+        act(v, &|s, w, cx| s.escape(w, cx));
+        assert!(v.debug_bounds("key-consent").is_none() && !file.exists());
+        act(v, &|s, w, cx| s.prov_save(w, cx));
+        click(v, "key-consent-yes");
+        v.run_until_parked();
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            written.contains("{secret:provider/acme/apiKey}") && !written.contains(KEY),
+            "{written}"
+        );
+        ent.read_with(v, |s, cx| {
+            assert_eq!(s.prov_error, None);
+            assert!(
+                s.keys.typed(Slot::Custom, cx).is_none(),
+                "the field is emptied"
+            );
+            let m = s.model.as_ref().unwrap();
+            let (state, _) = super::keys::key_state(m, "acme", m.prov_entries.first());
+            assert_eq!(state, "Saved unencrypted on this computer, ends in WXYZ");
+        });
+        // the eye is under the fold of the 720-high popup: scroll to it and click it
+        let eye = |v: &mut VisualTestContext| {
+            let (at, area) = (b(v, "key-eye-custom"), b(v, "settings-scroll"));
+            let off = area.center().y - at.center().y;
+            v.update(|_, cx| {
+                ent.update(cx, |s, cx| {
+                    let now = s.scroll.offset();
+                    s.scroll.set_offset(gpui::point(now.x, now.y + off));
+                    cx.notify();
+                })
+            });
+            v.run_until_parked();
+            click(v, "key-eye-custom");
+            v.run_until_parked();
+        };
+        // editing: dots, nothing revealed until the eye is pressed
+        act(v, &|s, w, cx| s.prov_edit("acme", w, cx));
+        assert!(v.debug_bounds("key-saved").is_some());
+        assert!(v.debug_bounds("key-revealed-custom").is_none());
+        eye(v);
+        assert!(v.debug_bounds("key-revealed-custom").is_some());
+        v.executor()
+            .advance_clock(std::time::Duration::from_secs(21));
+        v.run_until_parked();
+        assert!(v.debug_bounds("key-revealed-custom").is_none(), "20 s");
+        // leaving the window or Settings hides it too
+        v.update(|w, _| w.activate_window());
+        eye(v);
+        assert!(v.debug_bounds("key-revealed-custom").is_some());
+        v.deactivate_window();
+        v.run_until_parked();
+        assert!(v.debug_bounds("key-revealed-custom").is_none(), "window");
+        v.update(|w, _| w.activate_window());
+        v.run_until_parked();
+        eye(v);
+        assert!(v.debug_bounds("key-revealed-custom").is_some());
+        paste(v);
+        act(v, &|s, w, cx| s.leave(w, cx));
+        assert!(v.debug_bounds("key-revealed-custom").is_none(), "closed");
+        ent.read_with(v, |s, cx| {
+            assert!(s.keys.typed(Slot::Custom, cx).is_none(), "left: wiped");
+        });
+        // saving the unchanged address keeps the key; another address needs it again
+        act(v, &|s, w, cx| s.prov_save(w, cx));
+        assert_eq!(ent.read_with(v, |s, _| s.prov_error.clone()), None);
+        act(v, &|s, w, cx| s.prov_edit("acme", w, cx));
+        url(v, "https://evil.example.com/v1");
+        assert!(v.debug_bounds("key-enter-again").is_some());
+        assert!(v.debug_bounds("key-saved").is_none());
+        act(v, &|s, w, cx| s.prov_save(w, cx));
+        assert_eq!(
+            ent.read_with(v, |s, _| s.prov_error.clone()).as_deref(),
+            Some(synthesis_app::provider_cfg::ENTER_AGAIN)
+        );
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("evil"));
+        // another tab drops what was typed
+        paste(v);
+        act(v, &|s, w, cx| s.step_tab(1, w, cx));
+        ent.read_with(v, |s, cx| {
+            assert!(s.keys.typed(Slot::Custom, cx).is_none(), "tab: wiped");
+        });
+        act(v, &|s, w, cx| s.step_tab(-1, w, cx));
+        // a reply that arrives after Settings was left asks nothing
+        act(v, &|s, w, cx| s.prov_clear(w, cx));
+        act(v, &|s, w, cx| {
+            s.prov_in[0].update(cx, |st, cx| st.set_value("late", w, cx))
+        });
+        url(v, "https://late.example.com/v1");
+        paste(v);
+        v.update(|w, cx| {
+            ent.update(cx, |s, cx| {
+                s.prov_save(w, cx);
+                s.leave(w, cx);
+            })
+        });
+        v.run_until_parked();
+        assert!(v.debug_bounds("key-consent").is_none(), "late reply");
+        assert!(
+            !std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("late.example")
+        );
+        // removing the provider removes its key
+        act(v, &|s, w, cx| s.prov_remove("acme", w, cx));
+        let none = Secrets::with_store(&home, Err("x".into()));
+        assert!(none.entries().unwrap().is_empty());
     }
 
     #[gpui::test]

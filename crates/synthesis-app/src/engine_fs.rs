@@ -11,6 +11,8 @@
 //!   names it by the id the engine issued.
 
 use std::path::{Component, Path};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -19,10 +21,17 @@ use serde_json::{Value, json};
 use synthesis_config::Env;
 use synthesis_core::secret_policy::SecretPolicy;
 use synthesis_harness::{ImageAttachment, sanitize_for_display as clean};
+use synthesis_view::project::tree::{self, DirList, GitListing};
 use synthesis_view::project::{self, ProjectData};
 
-/// Rows of the tree per answer.
-pub const PAGE_ROWS: usize = 200;
+/// Rows of one folder per answer (even with the longest names far below the longest line).
+pub const PAGE_ROWS: usize = 5000;
+/// Changed paths named with the first page of the tree (the client's badges and the folders it opens).
+const MAX_CHANGES: usize = 5000;
+/// And the bytes of their paths (the answer stays far below the longest line).
+const MAX_CHANGE_BYTES: usize = 1 << 20;
+/// Folders kept read, so that the pages of folders asked for in turn cost one read each.
+const CACHED_DIRS: usize = 4;
 const MAX_REL: usize = 1024;
 pub const PREVIEW_BYTES: usize = 256 * 1024;
 pub const PREVIEW_LINES: usize = 2000;
@@ -57,70 +66,98 @@ pub fn check_rel(p: &str, allow_empty: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// The first level of the session folder (and the parents of changed files): git (hardened) only when
-/// `trusted`. Every other folder is read by [`list_dir`] when the client opens it. The client never decides.
-pub fn scan(root: &Path, trusted: bool, env: &Env) -> ProjectData {
-    project::scan_lazy(root, env, trusted, None)
+/// What git says of the session folder: git (hardened) only when `trusted`. The client never decides.
+pub fn scan(root: &Path, trusted: bool, env: &Env) -> GitListing {
+    tree::git_listing(root, env, trusted)
 }
 
-/// `[depth, name, dir, status, link, generated, more, notice]`: the last four are additions of the lazy tree.
-fn row_json(r: &project::TreeRow) -> Value {
+/// `[depth, name, dir, status, link, false, 0, false, ignored]`: the three constants keep the places an older
+/// client reads.
+fn row_json(depth: usize, e: &tree::Entry) -> Value {
     json!([
-        r.depth,
-        clean(&r.name),
-        r.dir,
-        r.status.map(String::from),
-        r.link,
-        r.generated,
-        r.more,
-        r.notice
+        depth,
+        clean(&e.name),
+        e.dir,
+        e.status.map(String::from),
+        e.link,
+        false,
+        0,
+        false,
+        e.ignored
     ])
 }
 
-/// The entries of the folder `dir` (a path of the project, not "") from `offset`, at most [`PAGE_ROWS`]; `scan`
-/// supplies what git said. A link on the way is not entered. The disk is read at `offset` 0 (the folder was just
-/// opened or refreshed) or when `cache` holds another folder; the pages after the first come from `cache`, so
-/// the pages of one opening cost one read of the folder.
+/// The entries of the folder `dir` ("" is the session folder) from `offset`, at most [`PAGE_ROWS`]; `next` says
+/// where the following page starts, so every entry can be asked for. `g` is the scan's answer from git. A link
+/// on the way is not entered; ignored secret files are not listed (`workspace` is the folder the user's deny
+/// patterns are written for: the session folder or one above it). The folder is read at `offset` 0 (it was just
+/// opened or refreshed) or when `cache` no longer holds it.
+#[allow(clippy::too_many_arguments)]
 pub fn list_dir(
     root: &Path,
-    d: &ProjectData,
+    workspace: &Path,
+    g: &GitListing,
     dir: &str,
     offset: usize,
     trusted: bool,
-    cache: &mut Option<project::Kids>,
+    secrets: &SecretPolicy,
+    cache: &mut Vec<(String, Arc<DirList>)>,
 ) -> Result<Value, String> {
-    check_rel(dir, false)?;
-    if offset == 0 || !cache.as_ref().is_some_and(|k| k.is_dir(dir)) {
-        *cache = project::read_children(root, dir, &d.listing);
-    }
-    let c = cache
-        .as_ref()
-        .and_then(|k| k.page(root, &d.listing, offset, PAGE_ROWS))
-        .ok_or("no such folder")?;
-    let end = offset.saturating_add(c.rows.len());
-    Ok(json!({
-        "rows": c.rows.iter().map(row_json).collect::<Vec<_>>(), "total": c.total,
-        "next": (end < c.total).then_some(end), "partial": c.partial,
-        "truncated": d.truncated, "note": d.note.as_deref().map(clean), "trusted": trusted,
-    }))
-}
-
-/// `[depth, name, dir, status, ...]` rows of the scan (the first level and what was opened by itself), from
-/// `offset`, at most [`PAGE_ROWS`].
-pub fn list_of(d: &ProjectData, offset: usize, trusted: bool) -> Value {
-    let page: Vec<Value> = d
-        .rows
+    check_rel(dir, true)?;
+    let note = g.refused.as_deref().map(clean);
+    let held = cache.iter().position(|c| c.0 == dir);
+    let list = match held {
+        _ if note.is_some() => Arc::default(),
+        Some(i) if offset > 0 => cache[i].1.clone(),
+        _ => {
+            let never = AtomicBool::new(false);
+            let list = tree::read_dir(
+                root,
+                workspace,
+                dir,
+                &g.listing,
+                secrets,
+                &never,
+                &mut |_| {},
+            )
+            .ok_or("no such folder")?;
+            let list = Arc::new(list);
+            cache.retain(|c| c.0 != dir);
+            cache.truncate(CACHED_DIRS - 1);
+            cache.insert(0, (dir.to_string(), list.clone()));
+            list
+        }
+    };
+    let depth = dir.split('/').filter(|c| !c.is_empty()).count();
+    let rows: Vec<Value> = list
+        .entries
         .iter()
         .skip(offset)
         .take(PAGE_ROWS)
-        .map(row_json)
+        .map(|e| row_json(depth, e))
         .collect();
-    let end = offset.saturating_add(page.len());
-    json!({
-        "rows": page, "total": d.rows.len(),
-        "next": (end < d.rows.len()).then_some(end),
-        "truncated": d.truncated, "note": d.note.as_deref().map(clean), "trusted": trusted,
-    })
+    let total = list.entries.len();
+    let end = offset.saturating_add(rows.len());
+    let mut v = json!({
+        "rows": rows, "total": total, "next": (end < total).then_some(end),
+        "odd": list.odd, "partial": list.odd > 0, "truncated": !g.notes.is_empty(),
+        "notes": g.notes.iter().map(|n| clean(n)).collect::<Vec<_>>(), "note": note, "trusted": trusted,
+    });
+    if dir.is_empty() && offset == 0 {
+        let mut changes: Vec<(&String, &char)> = g.listing.status.iter().collect();
+        changes.sort();
+        let mut bytes = 0;
+        v["changes"] = changes
+            .into_iter()
+            .take(MAX_CHANGES)
+            .take_while(|(p, _)| {
+                bytes += p.len();
+                bytes <= MAX_CHANGE_BYTES
+            })
+            .map(|(p, c)| json!([clean(p), c.to_string()]))
+            .collect();
+    }
+    Ok(v)
 }
 
 /// The changed files (`[path, letter]`) of a trusted folder, through the hardened git wrapper.
@@ -167,13 +204,23 @@ fn git_scan(root: &Path, trusted: bool, env: &Env) -> Result<ProjectData, String
 /// descriptor is checked once more. Reads at most [`PREVIEW_BYTES`], shows at most [`PREVIEW_LINES`] lines,
 /// made printable.
 #[cfg(not(unix))]
-pub fn read(_root: &Path, _rel: &str, _secrets: &SecretPolicy) -> Result<Value, String> {
+pub fn read(
+    _root: &Path,
+    _workspace: &Path,
+    _rel: &str,
+    _secrets: &SecretPolicy,
+) -> Result<Value, String> {
     // the race-free open is not available: an engine on Windows serves no previews
     Err("file previews are served by an engine on Linux or macOS only".into())
 }
 
 #[cfg(unix)]
-pub fn read(root: &Path, rel: &str, secrets: &SecretPolicy) -> Result<Value, String> {
+pub fn read(
+    root: &Path,
+    workspace: &Path,
+    rel: &str,
+    secrets: &SecretPolicy,
+) -> Result<Value, String> {
     use std::io::Read as _;
     use std::os::unix::fs::MetadataExt as _;
     use synthesis_core::{PathPolicy, contains};
@@ -192,9 +239,12 @@ pub fn read(root: &Path, rel: &str, secrets: &SecretPolicy) -> Result<Value, Str
     // where the file really is, not only the name the client gave: a link inside the project that points at
     // `.git/config` or `.env` is refused too
     name_checks(inner)?;
-    if [&real, p]
-        .into_iter()
-        .any(|x| secrets.is_secret_path(x, &real_root))
+    let real_workspace =
+        synthesis_core::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    // secret-shaped (a name, a credential folder, a deny pattern) as it was named and where it really is
+    if [root.join(p), real.clone()]
+        .iter()
+        .any(|x| secrets.is_secret_shaped_in(x, &real_workspace))
     {
         return Err("a secret file (keys, .env, credentials) is not shown".into());
     }
@@ -232,7 +282,7 @@ pub fn read(root: &Path, rel: &str, secrets: &SecretPolicy) -> Result<Value, Str
             .strip_prefix(&real_root)
             .map_err(|_| "the file changed while it was opened".to_string())?;
         name_checks(now)?;
-        if secrets.is_secret_path(now, &real_root) {
+        if secrets.is_secret_shaped_in(&real_root.join(now), &real_workspace) {
             return Err("a secret file (keys, .env, credentials) is not shown".into());
         }
     }
@@ -281,7 +331,7 @@ fn links_unreliable(f_type: u64) -> bool {
 
 /// Opens `rel` (canonical, relative) beneath `root` with no link followed, non-blocking, not a terminal.
 #[cfg(target_os = "linux")]
-fn open_beneath(root: &Path, rel: &Path) -> std::io::Result<std::fs::File> {
+pub fn open_beneath(root: &Path, rel: &Path) -> std::io::Result<std::fs::File> {
     use rustix::fs::{Mode, OFlags, ResolveFlags, open, openat2};
     let dir = open(
         root,
@@ -301,7 +351,7 @@ fn open_beneath(root: &Path, rel: &Path) -> std::io::Result<std::fs::File> {
 /// One component at a time from a handle of the folder, each opened with `NOFOLLOW` (a parent swapped for a
 /// link, even one that stays inside the folder such as `d` -> `.git`, is refused, never followed).
 #[cfg(all(unix, not(target_os = "linux")))]
-fn open_beneath(root: &Path, rel: &Path) -> std::io::Result<std::fs::File> {
+pub fn open_beneath(root: &Path, rel: &Path) -> std::io::Result<std::fs::File> {
     use rustix::fs::{Mode, OFlags, open, openat};
     let mut cur = open(
         root,
@@ -678,22 +728,30 @@ mod tests {
     }
 
     #[test]
-    fn the_tree_is_paged_and_a_folder_is_read_when_it_is_opened() {
+    fn every_entry_of_a_folder_comes_page_by_page_and_a_folder_is_read_when_it_is_opened() {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("src/deep")).unwrap();
-        for i in 0..250 {
-            std::fs::write(d.path().join(format!("f{i:03}")), "x").unwrap();
+        let n = PAGE_ROWS + 50;
+        for i in 0..n {
+            std::fs::write(d.path().join(format!("f{i:05}")), "").unwrap();
         }
         std::fs::write(d.path().join("src/a.rs"), "x").unwrap();
         std::fs::write(d.path().join("src/deep/b.rs"), "x").unwrap();
         let env = Env::from_pairs::<&str, &str>([]);
-        let t = scan(d.path(), false, &env);
-        // the scan holds the first level only: 250 files and `src`
-        let p0 = list_of(&t, 0, false);
-        assert_eq!(p0["rows"].as_array().unwrap().len(), PAGE_ROWS);
-        assert_eq!(p0["next"], PAGE_ROWS);
-        let p1 = list_of(&t, PAGE_ROWS, false);
-        assert!(p1["next"].is_null() && p1["total"] == 251 && p1["total"] == p0["total"]);
+        let g = scan(d.path(), false, &env);
+        let mut cache = vec![];
+        let mut list = |dir: &str, offset| {
+            list_dir(
+                d.path(),
+                d.path(),
+                &g,
+                dir,
+                offset,
+                false,
+                &Default::default(),
+                &mut cache,
+            )
+        };
         let names = |v: &Value| -> Vec<String> {
             v["rows"]
                 .as_array()
@@ -702,22 +760,54 @@ mod tests {
                 .map(|r| r[1].as_str().unwrap().into())
                 .collect()
         };
-        let sub = list_dir(d.path(), &t, "src", 0, false, &mut None).unwrap();
-        assert_eq!(names(&sub), ["a.rs", "deep"]);
+        let p0 = list("", 0).unwrap();
+        assert_eq!(names(&p0).len(), PAGE_ROWS);
+        assert_eq!(
+            (names(&p0)[0].as_str(), p0["next"].as_u64()),
+            ("src", Some(PAGE_ROWS as u64))
+        );
+        assert!(p0["changes"].as_array().unwrap().is_empty());
+        let p1 = list("", PAGE_ROWS).unwrap();
+        assert!(p1["next"].is_null() && p1["total"] == n + 1 && p1["total"] == p0["total"]);
+        assert_eq!(names(&p1).last().unwrap(), &format!("f{:05}", n - 1));
+        let sub = list("src", 0).unwrap();
+        assert_eq!(names(&sub), ["deep", "a.rs"]);
         assert_eq!(sub["rows"][1][0], 1, "depth of the entries of src");
-        let deep = list_dir(d.path(), &t, "src/deep", 0, false, &mut None).unwrap();
-        assert_eq!(names(&deep), ["b.rs"]);
+        assert_eq!(names(&list("src/deep", 0).unwrap()), ["b.rs"]);
         // a folder that is not there, a file, or a hostile path is refused
-        for bad in ["nope", "f001", "../..", "/", "", ".git", "src/../.."] {
-            assert!(
-                list_dir(d.path(), &t, bad, 0, false, &mut None).is_err(),
-                "{bad}"
-            );
+        for bad in ["nope", "f00001", "../..", "/", ".git", "src/../.."] {
+            assert!(list(bad, 0).is_err(), "{bad}");
         }
         // git is never run for a folder that is not trusted
         assert!(
             git_diff(d.path(), false, &env).is_err() && git_status(d.path(), false, &env).is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_preview_judges_the_credential_folder_and_the_workspace_patterns() {
+        let d = tempfile::tempdir().unwrap();
+        let top = d.path().join("w");
+        let sub = top.join("pkg");
+        for p in [".aws/config", "vault/k.txt", "ok.txt"] {
+            let p = sub.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x").unwrap();
+        }
+        std::os::unix::fs::symlink(sub.join(".aws/config"), sub.join("plain")).unwrap();
+        let (deny, _) = synthesis_core::secret_policy::DenyList::new(
+            &["pkg/vault/**".to_string()],
+            None,
+            Some(&top),
+            synthesis_core::PathPolicy::NATIVE,
+        );
+        let sp = SecretPolicy::new(deny);
+        assert!(read(&sub, &top, "ok.txt", &sp).is_ok());
+        for p in [".aws/config", "plain", "vault/k.txt"] {
+            let e = read(&sub, &top, p, &sp).unwrap_err();
+            assert!(e.contains("secret"), "{p}: {e}");
+        }
     }
 
     #[cfg(unix)]
@@ -733,7 +823,7 @@ mod tests {
         std::fs::write(w.join("bin"), [0u8, 1, 2]).unwrap();
         std::fs::write(w.join("big.txt"), "x\n".repeat(PREVIEW_BYTES)).unwrap();
         std::fs::write(d.path().join("secret.txt"), "outside").unwrap();
-        let ok = read(&w, "a.txt", &Default::default()).unwrap();
+        let ok = read(&w, &w, "a.txt", &Default::default()).unwrap();
         assert_eq!(ok["lines"][0], "hello");
         assert!(
             !ok["lines"].to_string().contains('\u{1b}'),
@@ -748,15 +838,15 @@ mod tests {
             "sub",
             "missing",
         ] {
-            assert!(read(&w, bad, &Default::default()).is_err(), "{bad}");
+            assert!(read(&w, &w, bad, &Default::default()).is_err(), "{bad}");
         }
-        let big = read(&w, "big.txt", &Default::default()).unwrap();
+        let big = read(&w, &w, "big.txt", &Default::default()).unwrap();
         assert_eq!(
             (big["cut"].clone(), big["lines"].as_array().unwrap().len()),
             (true.into(), PREVIEW_LINES)
         );
         // no error carries a path of this machine
-        let e = read(&w, "missing", &Default::default()).unwrap_err();
+        let e = read(&w, &w, "missing", &Default::default()).unwrap_err();
         assert!(!e.contains(&*d.path().to_string_lossy()), "{e}");
     }
 
@@ -771,7 +861,7 @@ mod tests {
         std::os::unix::fs::symlink(d.path().join("outside.txt"), w.join("out.txt")).unwrap();
         std::os::unix::fs::symlink("/etc", w.join("etc")).unwrap();
         std::fs::hard_link(d.path().join("outside.txt"), w.join("hard.txt")).unwrap();
-        assert!(read(&w, "real.txt", &Default::default()).is_ok());
+        assert!(read(&w, &w, "real.txt", &Default::default()).is_ok());
         // a link INSIDE the project to `.git` internals or a secret file is refused by where it really points
         std::fs::create_dir_all(w.join(".git")).unwrap();
         std::fs::write(w.join(".git/config"), "[remote]").unwrap();
@@ -780,31 +870,31 @@ mod tests {
         std::os::unix::fs::symlink(".env", w.join("e.txt")).unwrap();
         std::os::unix::fs::symlink("real.txt", w.join("ok.txt")).unwrap();
         assert!(
-            read(&w, "cfg.txt", &Default::default())
+            read(&w, &w, "cfg.txt", &Default::default())
                 .unwrap_err()
                 .contains(".git")
         );
         assert!(
-            read(&w, "e.txt", &Default::default())
+            read(&w, &w, "e.txt", &Default::default())
                 .unwrap_err()
                 .contains("secret")
         );
         assert!(
-            read(&w, "ok.txt", &Default::default()).is_ok(),
+            read(&w, &w, "ok.txt", &Default::default()).is_ok(),
             "a harmless link inside the folder reads"
         );
         assert!(
-            read(&w, "out.txt", &Default::default())
+            read(&w, &w, "out.txt", &Default::default())
                 .unwrap_err()
                 .contains("outside")
         );
         assert!(
-            read(&w, "etc/hosts", &Default::default())
+            read(&w, &w, "etc/hosts", &Default::default())
                 .unwrap_err()
                 .contains("outside")
         );
         assert!(
-            read(&w, "hard.txt", &Default::default())
+            read(&w, &w, "hard.txt", &Default::default())
                 .unwrap_err()
                 .contains("hard links")
         );
@@ -816,7 +906,7 @@ mod tests {
             .is_ok_and(|s| s.success());
         assert!(ok);
         assert!(
-            read(&w, "pipe", &Default::default())
+            read(&w, &w, "pipe", &Default::default())
                 .unwrap_err()
                 .contains("regular")
         );
@@ -859,12 +949,12 @@ mod tests {
         let (mut ok, mut refused, mut stable) = (0, 0, 0);
         while t0.elapsed() < Duration::from_millis(1500) {
             // a file nobody touches must always read: a reader that refuses everything must not pass
-            let v = read(&w, "quiet/stable.txt", &Default::default())
+            let v = read(&w, &w, "quiet/stable.txt", &Default::default())
                 .unwrap_or_else(|e| panic!("an untouched file was refused: {e}"));
             assert_eq!(v["lines"][0], "stable");
             stable += 1;
             for rel in ["ok.txt", "d/config"] {
-                match read(&w, rel, &Default::default()) {
+                match read(&w, &w, rel, &Default::default()) {
                     Ok(v) => {
                         assert!(!v.to_string().contains("SECRET"), "{rel}: {v}");
                         ok += 1;
@@ -886,11 +976,11 @@ mod tests {
             std::fs::rename(w.join("d.real"), w.join("d")).unwrap();
         }
         assert_eq!(
-            read(&w, "ok.txt", &Default::default()).unwrap()["lines"][0],
+            read(&w, &w, "ok.txt", &Default::default()).unwrap()["lines"][0],
             "fine"
         );
         assert_eq!(
-            read(&w, "d/config", &Default::default()).unwrap()["lines"][0],
+            read(&w, &w, "d/config", &Default::default()).unwrap()["lines"][0],
             "fine-d"
         );
     }
@@ -1060,6 +1150,7 @@ mod tests {
 mod windows_tests {
     #[test]
     fn an_engine_without_the_race_free_open_serves_no_previews() {
-        assert!(super::read(std::path::Path::new("."), "a.txt", &Default::default()).is_err());
+        let here = std::path::Path::new(".");
+        assert!(super::read(here, here, "a.txt", &Default::default()).is_err());
     }
 }

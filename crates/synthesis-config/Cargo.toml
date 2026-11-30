@@ -12,6 +12,7 @@ workspace = true
 indexmap = "2.14.2"
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 synthesis-platform = { path = "../synthesis-platform" }
+synthesis-secrets = { path = "../synthesis-secrets" }
 url = "2.5.8"
 
 [target.'cfg(unix)'.dependencies]
@@ -19,5 +20,6 @@ url = "2.5.8"
 rustix = { version = "1", default-features = false, features = ["fs"] }
 
 [dev-dependencies]
+keyring-core = "1.1.0"
 tempfile = "3.27.0"
 dunce = "1.0.5"

@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
-/// The consumer gets at most 30 frames per second, because acks are not sent faster.
-const MIN_INTERVAL: Duration = Duration::from_millis(33);
+/// The consumer gets at most 60 frames per second, because acks are not sent faster.
+const MIN_INTERVAL: Duration = Duration::from_millis(16);
 /// Chrome keeps at most two frames in flight; this only bounds the bookkeeping if that ever changes.
 const MAX_UNACKED: usize = 8;
 /// A frame whose base64 `data` is longer than this is dropped (and acked) before it is copied: a hostile page
@@ -170,6 +170,27 @@ impl Slot {
         drop(st);
         self.notify.notify_waiters();
     }
+}
+
+/// A frame's JPEG as `(width, height, BGRA pixels)`, refusing one wider or taller than `max_side` on its header,
+/// before any pixel is decoded. Not generic on purpose: it is compiled with this crate, which a dev build
+/// optimises (workspace `Cargo.toml`).
+pub fn decode_bgra(jpeg: &[u8], max_side: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    use zune_jpeg::zune_core::{
+        bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions,
+    };
+    let bad = |e: zune_jpeg::errors::DecodeErrors| format!("frame not readable: {e}");
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::BGRA);
+    let mut d = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
+    d.decode_headers().map_err(bad)?;
+    let (w, h) = d.dimensions().ok_or("frame not readable: no size")?;
+    let (w, h) = (w as u32, h as u32);
+    if w == 0 || h == 0 || w > max_side || h > max_side {
+        return Err(format!(
+            "frame of {w}x{h} refused (limit {max_side} per side)"
+        ));
+    }
+    Ok((w, h, d.decode().map_err(bad)?))
 }
 
 /// The consumer end of the slot (cheap to clone; all clones share the one slot).

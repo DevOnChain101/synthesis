@@ -68,6 +68,7 @@ pub mod provider_cfg;
 pub mod rename;
 pub mod rewind;
 pub mod run;
+mod saved_keys;
 pub mod sessions;
 pub mod taskdb;
 pub mod tracker;

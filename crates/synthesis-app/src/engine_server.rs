@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
+use synthesis_config::secrets::Secrets;
 
 use serde_json::{Value, json};
 use synthesis_config::Env;
@@ -184,10 +185,10 @@ struct Srv<'a> {
     heavy_at: Option<Instant>,
     /// A heavy call is under way: the gap is counted from its END (a slow scan must not leave the next one free).
     heavy_running: bool,
-    /// The scan the pages of `fs.list` are cut from.
-    tree: Option<synthesis_view::project::ProjectData>,
-    /// The last folder `fs.list` read, so its pages cost one read of the folder.
-    dir_cache: Option<synthesis_view::project::Kids>,
+    /// What git said at the last scan of `fs.list`.
+    tree: Option<synthesis_view::project::tree::GitListing>,
+    /// The last folders `fs.list` read, so the pages of one cost one read of it.
+    dir_cache: Vec<(String, Arc<synthesis_view::project::tree::DirList>)>,
 }
 
 /// The shortest gap between two methods that walk the folder, run git or check the installation.
@@ -383,7 +384,7 @@ impl Srv<'_> {
         self.images.clear();
         self.tokens.clear();
         self.tree = None;
-        self.dir_cache = None;
+        self.dir_cache.clear();
         *lock(&self.oob.cancel) = Some(live.cancel_slot());
         self.live = Some(live);
         self.trusted = trusted;
@@ -685,31 +686,31 @@ impl Srv<'_> {
                 }
             }
             Call::FsList { dir, offset } => {
-                // the first page of the whole tree scans (first level, and what git says); a page after it
-                // continues that scan; a folder is read from the disk when the client opens it
+                // the first page of the folder itself scans (what git says); every folder is read from the disk
+                // when the client opens it
                 if (dir.is_empty() && offset == 0) || self.tree.is_none() {
                     self.heavy()?;
                     let root = self.files_root()?;
                     self.tree = Some(engine_fs::scan(&root, self.trusted, self.env));
-                    self.dir_cache = None;
+                    self.dir_cache.clear();
                 }
-                let d = self.tree.as_ref().ok_or("no scan")?;
-                if dir.is_empty() {
-                    Ok(engine_fs::list_of(d, offset as usize, self.trusted))
-                } else {
-                    let root = self.files_root()?;
-                    Ok(engine_fs::list_dir(
-                        &root,
-                        d,
-                        &dir,
-                        offset as usize,
-                        self.trusted,
-                        &mut self.dir_cache,
-                    )?)
-                }
+                let root = self.files_root()?;
+                let ws = &self.session()?.host.workspace;
+                let (secrets, workspace) = (ws.secrets.clone(), ws.root.clone());
+                Ok(engine_fs::list_dir(
+                    &root,
+                    &workspace,
+                    self.tree.as_ref().ok_or("no scan")?,
+                    &dir,
+                    offset as usize,
+                    self.trusted,
+                    &secrets,
+                    &mut self.dir_cache,
+                )?)
             }
             Call::FsRead { path } => Ok(engine_fs::read(
                 &self.files_root()?,
+                &self.session()?.host.workspace.root,
                 &path,
                 &self.session()?.host.workspace.secrets,
             )?),
@@ -906,7 +907,9 @@ impl Srv<'_> {
             | Call::ProviderDraft { .. }
             | Call::ProviderConfirm { .. }
             | Call::ProviderSave { .. }
-            | Call::ProviderRemove { .. } => {
+            | Call::ProviderRemove { .. }
+            | Call::SecretSet { .. }
+            | Call::SecretDelete { .. } => {
                 let hide = hide_paths(&h, self.cwd.as_deref());
                 let ctx = self.ctx(&h);
                 Ok(match call {
@@ -918,7 +921,30 @@ impl Srv<'_> {
                     Call::ProviderSave { form, editing } => {
                         engine_ops::provider_save(&ctx, form, editing, &hide)?
                     }
-                    Call::ProviderRemove { id } => engine_ops::provider_remove(&ctx, &id, &hide)?,
+                    Call::ProviderRemove { id } => {
+                        engine_ops::provider_remove(&ctx, &Secrets::open(ctx.home), &id, &hide)?
+                    }
+                    Call::SecretSet {
+                        name,
+                        value,
+                        bind,
+                        allow_file,
+                        form,
+                        editing,
+                    } => engine_ops::secret_set(
+                        &ctx,
+                        &Secrets::open(ctx.home),
+                        *form,
+                        editing,
+                        &name,
+                        &value,
+                        &bind,
+                        allow_file,
+                        &hide,
+                    )?,
+                    Call::SecretDelete { name } => {
+                        engine_ops::secret_delete(&ctx, &Secrets::open(ctx.home), &name, &hide)?
+                    }
                     _ => unreachable!("matched above"),
                 })
             }
@@ -1009,6 +1035,15 @@ enum Item {
     End(Result<(), String>),
 }
 
+/// The parser's reason for a log line. It can quote a value, so for a line that names a `secret.`
+/// method nothing of it is repeated.
+fn parse_error(line: &[u8], e: &serde_json::Error) -> String {
+    if line.windows(7).any(|w| w == b"secret.") {
+        return "invalid parameters (not shown)".into();
+    }
+    sanitize_for_display(&e.to_string())
+}
+
 /// Reads and parses the requests. `answer`, `answer_input` and `cancel` are served here, at once, whatever
 /// the worker is busy with; everything else is queued for it (a full queue is refused, never waited for).
 fn read_requests(mut input: impl BufRead, wire: &Wire, oob: &Oob, queue: &mpsc::SyncSender<Item>) {
@@ -1026,7 +1061,7 @@ fn read_requests(mut input: impl BufRead, wire: &Wire, oob: &Oob, queue: &mpsc::
             Err(e) => {
                 eprintln!(
                     "synt engine: refused a malformed request: {}",
-                    sanitize_for_display(&e.to_string())
+                    parse_error(&line, &e)
                 );
                 // a request with a usable id is answered (the client does not wait out a timeout)
                 if let Some(id) = serde_json::from_slice::<Value>(&line)
@@ -1155,7 +1190,7 @@ pub fn serve(
         heavy_at: None,
         heavy_running: false,
         tree: None,
-        dir_cache: None,
+        dir_cache: Vec::new(),
     };
     wire.msg(&Out::hello());
     let mut closing = None;
@@ -1353,6 +1388,13 @@ pub fn run_stdio(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_malformed_secret_request_is_logged_without_its_content() {
+        let line = br#"{"id":1,"method":"secret.set","params":{"name":"n","value":"v","bind":{},"allow_file":"fake-key-123"}}"#;
+        let e = serde_json::from_slice::<super::Request>(line).unwrap_err();
+        assert!(!super::parse_error(line, &e).contains("fake-key-123"));
+    }
+
     use super::*;
     use std::io::Write;
 

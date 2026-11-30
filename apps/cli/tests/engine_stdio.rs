@@ -1987,3 +1987,82 @@ fn outcome_methods_are_off_by_default_and_status_still_answers() {
         );
     }
 }
+
+/// The saved-key methods are routed on the stdio link, and none returns a value. Only requests
+/// that never reach the computer's credential store are sent.
+#[test]
+fn the_saved_key_methods_answer_on_the_owner_channel() {
+    let (mut e, _) = used_engine();
+    let name = json!({"name": "provider/nobody/apiKey"});
+    assert!(
+        e.err("secret.reveal", name.clone())
+            .contains("unknown method")
+    );
+    assert_eq!(
+        e.ok("secret.delete", name)["deleted"],
+        "provider/nobody/apiKey"
+    );
+    let refused = e.err(
+        "secret.set",
+        json!({"name": "provider/other/apiKey", "value": "fake-wire-key-0123456789",
+            "bind": {"kind": "provider", "id": "acme", "base_url": "https://a.example/", "protocol": "openai"},
+            "allow_file": true, "editing": false,
+            "form": {"id": "acme", "protocol": "openai", "base_url": "https://a.example/",
+                "api_key": "{secret:provider/other/apiKey}", "headers": "", "models": "", "confirmed": ""}}),
+    );
+    assert!(
+        refused.contains("its own address") && !refused.contains("fake-wire-key"),
+        "{refused}"
+    );
+}
+
+/// A saved key the session never sends is masked too: in what the client sees and what is stored.
+#[test]
+fn a_tool_result_with_an_inactive_saved_key_is_masked() {
+    use synthesis_config::secrets::{Binding, SecretText, Secrets};
+    const ONE: &str = "fake-inactive-key-aaaaaaaaaaaaaaaa";
+    const TWO: &str = "fake-inactive-key-bbbbbbbbbbbbbbbb";
+    let mut e = desktop_engine(|ws| {
+        std::fs::write(ws.join("notes.txt"), format!("first {ONE}\nsecond {TWO}\n")).unwrap();
+        json!([
+            {"tools": [{"name": "Read", "input": {"file_path": ws.join("notes.txt")}}]},
+            {"text": "done"}
+        ])
+    });
+    // the consented fallback file: no test touches the computer's credential store
+    let secrets = Secrets::with_store(&e.home, Err("test".into()));
+    let mut providers = serde_json::Map::new();
+    for (id, key) in [("one", ONE), ("two", TWO)] {
+        let name = format!("provider/{id}/apiKey");
+        let url = format!("https://{id}.example.com/v1");
+        secrets
+            .set(
+                &name,
+                &SecretText::new(key),
+                &Binding::provider(id, &url, "openai"),
+                true,
+            )
+            .unwrap();
+        providers.insert(
+            id.into(),
+            json!({"type": "openai", "baseURL": url, "apiKey": format!("{{secret:{name}}}")}),
+        );
+    }
+    std::fs::write(
+        e.home.join("synt.json"),
+        json!({"$schema": "config.json/v1", "providers": providers}).to_string(),
+    )
+    .unwrap();
+    e.start();
+    e.call("send", json!({"text": "read the notes"}));
+    let seen = e.until("task_done", is_task_done);
+    let all = seen.iter().map(Value::to_string).collect::<String>();
+    assert!(all.contains("first [REDACTED:secret]"), "{all}");
+    assert!(!all.contains(ONE) && !all.contains(TWO));
+    e.ok("close", Value::Null);
+    for f in ["synt.db", "synt.db-wal"] {
+        let bytes = std::fs::read(e.home.join(f)).unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains(ONE) && !text.contains(TWO), "{f}");
+    }
+}
