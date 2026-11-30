@@ -240,7 +240,7 @@ impl SettingsView {
         let form = self.mcp_form(cx);
         let Some(m) = &self.model else { return };
         let seen = self.mcp.editing.as_ref().map(|(_, e)| e.clone());
-        match m.mcp_check(&form, &self.mcp.pasted) {
+        match m.mcp_check(&form, &self.mcp.pasted, seen.as_ref()) {
             Err(e) => self.mcp.error = Some(e),
             Ok(preview) => {
                 self.mcp.error = None;
@@ -287,7 +287,9 @@ impl SettingsView {
 
     /// The person said yes to the open question.
     pub(super) fn mcp_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mcp.busy {
+        // agreed to only after its end was on screen
+        if self.mcp.busy || self.unread() > 0 {
+            cx.notify();
             return;
         }
         let Some(ask) = self.mcp.ask.take() else {
@@ -364,20 +366,7 @@ impl SettingsView {
             .flex_col()
             .gap(px(8.))
             .child(div().text_color(hsla(t::WARN)).child(a.reason.clone()))
-            .child(
-                div()
-                    .id("mcp-ask-preview")
-                    .debug_selector(|| "mcp-ask-preview".to_string())
-                    .max_h(px(220.))
-                    .overflow_y_scroll()
-                    .p(px(8.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(hsla(t::BORDER))
-                    .text_size(px(11.5))
-                    .text_color(hsla(t::TEXT_STRONG))
-                    .child(a.preview.clone()),
-            );
+            .child(self.read_box("mcp-ask-preview", &a.preview, 220.));
         let yes = match (&a.action, a.allow_file) {
             (_, true) => "Save unencrypted",
             (Action::Save { .. }, _) => "Save server",
@@ -398,6 +387,7 @@ impl SettingsView {
                         },
                     )),
                     btn("mcp-ask-yes", yes, true)
+                        .when(self.unread() > 0, |b| b.opacity(0.45).cursor_default())
                         .debug_selector(|| "mcp-ask-yes".to_string())
                         .on_click(
                             cx.listener(|this, _: &ClickEvent, w, cx| this.mcp_confirm(w, cx)),

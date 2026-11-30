@@ -108,13 +108,20 @@ impl Watch {
     }
 }
 
-/// The value, and the token alone of a saved `Bearer <token>` header: output may show either.
+/// The value, and the token alone of a saved `<scheme> <token>` header (`Bearer`, `Basic`,
+/// `Token`, any other): output may show either.
 pub(crate) fn forms(v: &str) -> impl Iterator<Item = &str> {
     let token = v
         .split_once(' ')
-        .filter(|(s, _)| s.eq_ignore_ascii_case("bearer") || s.eq_ignore_ascii_case("basic"))
-        .map(|(_, t)| t.trim())
-        .filter(|t| t.len() >= MIN);
+        .map(|(scheme, t)| (scheme, t.trim()))
+        .filter(|(scheme, t)| {
+            scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                && !t.contains(char::is_whitespace)
+                && t.len() >= MIN
+        })
+        .map(|(_, t)| t);
     std::iter::once(v).chain(token)
 }
 

@@ -133,6 +133,14 @@ USER file only, read by the desktop app (not by `synthesis-settings`): integer >
 > from sandboxed commands and file tools, and never enter events, logs, transcripts, artifacts, screenshots or the clipboard.
 > (6) `{env:}` and `{file:}` references and `SYNT_*` variables keep working unchanged and keep their precedence. Rust still never
 > writes `auth.json`.
+>
+> **Amendment 1, extension for MCP servers (settings slice 5, 2026-11-30).** The same store also holds tokens the person pastes for
+> their own MCP servers (`mcp/<server>/env/<VAR>`, `mcp/<server>/header/<Name>`). Only the desktop Settings writes them, in process,
+> after showing what the server runs or calls; no engine method, tool, hook or project file does. Each is bound to the server name and
+> a digest of transport, command, arguments, URL and plain env and headers, and is given only to that definition of the user file, as
+> environment or header, never in arguments and never to a project definition. A stdio server given one runs in an empty private
+> folder, with a PATH of absolute folders outside the workspace, and does not start when its program or a path argument lies inside
+> the workspace. A server whose value cannot be registered with the redactor does not start.
 
 Implementation notes (slice 1, where the code is narrower or differs from the text above):
 - The desktop runs local sessions in its own process (`desktop.md` section 1), so in local mode it calls the functions behind

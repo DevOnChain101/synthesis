@@ -534,6 +534,8 @@ fn an_allow_rule_needs_the_confirmation_and_a_deny_rule_only_to_leave() {
     }
     // and going back to the default asks too
     asks(st.unset("permissions.ask"));
+    asks(st.unset("synt.secrets.deny"));
+    asks(st.unset("disabledMcpjsonServers"));
     assert_eq!(f.read()["permissions"]["ask"], json!(["Edit"]));
 }
 

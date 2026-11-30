@@ -62,6 +62,10 @@ pub struct Plan {
     pub sandbox: HashMap<String, ServerSandbox>,
     /// The OS sandbox for stdio servers; `None` = they run unconfined (see [`confine`]).
     pub confine: Option<Confine>,
+    /// Where servers with saved keys get their private working folders; `None`: they do not start.
+    pub private_dir: Option<std::path::PathBuf>,
+    /// Folders the project controls besides the working directory.
+    pub workspace: Vec<std::path::PathBuf>,
     /// Filled by `confine` when best-effort ran a server unconfined; [`start`] reports them.
     pub fallbacks: Arc<Mutex<Vec<String>>>,
 }
@@ -623,7 +627,11 @@ pub fn confine(
                 .collect();
             let tmp = tmp_root.join(tag);
             create_private(&tmp)?;
-            let p = server_policy(&base, &ws_root, &r, tmp, endpoint)?;
+            let mut p = server_policy(&base, &ws_root, &r, tmp, endpoint)?;
+            // the private working folder of a server with saved keys
+            if let Some(cwd) = cmd.cwd.as_ref().filter(|c| **c != ws_root) {
+                p.readable_roots.push(cwd.clone());
+            }
             let caps = backend.capabilities();
             let need = p.required.max(synthesis_sandbox::Guarantee::Weak);
             if caps.filesystem < need || backend.network_guarantee(&p.network) < need {
@@ -875,6 +883,8 @@ pub fn plan_on(
         artifact_dir: None,
         sandbox: HashMap::new(),
         confine: None,
+        private_dir: None,
+        workspace: vec![settings.project_root.clone(), cwd.to_path_buf()],
         fallbacks: Arc::default(),
     }
 }
@@ -948,9 +958,14 @@ fn adapters(mgr: &Arc<McpManager>) -> Vec<Arc<dyn Tool>> {
 
 /// Fills in the saved keys the plan's servers refer to (`{secret:mcp/<server>/...}`). A server
 /// whose key is missing, belongs to another command or address, or is referred to by a project file
-/// is moved to `skipped`: it never starts without it. Returns the values, for the redactor.
-/// Blocking: the system may ask the person to unlock its store.
-pub fn resolve_saved(plan: &mut Plan, secrets: &Secrets) -> Vec<String> {
+/// is moved to `skipped`: it never starts without it, nor when `mask` cannot register one of its
+/// values with the redactor. Returns the values. Blocking: the system may ask the person to unlock
+/// its store.
+pub fn resolve_saved(
+    plan: &mut Plan,
+    secrets: &Secrets,
+    mask: impl Fn(&str) -> bool,
+) -> Vec<String> {
     let mut values = vec![];
     let mut keep = vec![];
     for mut s in std::mem::take(&mut plan.servers) {
@@ -959,10 +974,14 @@ pub fn resolve_saved(plan: &mut Plan, secrets: &Secrets) -> Vec<String> {
             continue;
         }
         match crate::mcp_cfg::fill(&mut s, secrets) {
-            Ok(v) => {
+            Ok(v) if v.iter().all(|v| mask(v)) => {
                 values.extend(v);
                 keep.push(s);
             }
+            Ok(_) => plan.skipped.push((
+                s.name,
+                "its saved key cannot be masked in this session".into(),
+            )),
             Err(why) => plan.skipped.push((s.name, why)),
         }
     }
@@ -993,6 +1012,8 @@ pub async fn start(plan: &Plan, env: &Env, cwd: &Path) -> (Arc<McpManager>, Atta
             env_passthrough: plan.env_passthrough.clone(),
             artifact_dir: plan.artifact_dir.clone(),
             confine: plan.confine.clone(),
+            private_dir: plan.private_dir.clone(),
+            workspace: plan.workspace.clone(),
             ..McpOptions::default()
         },
     ));
@@ -1629,7 +1650,8 @@ fn test_server(env: &Env, h: &crate::Homes, a: &TestArgs) -> Result<u8, String> 
     p.servers.retain(|s| s.name == a.name);
     let shown = p.servers.first().cloned();
     // a server may echo what it was given: masked in everything printed from it below
-    let saved = resolve_saved(&mut p, &Secrets::open(&h.synthesis));
+    p.private_dir = Some(h.synthesis.join("mcp-cwd"));
+    let saved = resolve_saved(&mut p, &Secrets::open(&h.synthesis), |_| true);
     let masked = |t: &str| saved.iter().fold(t.to_string(), |t, v| t.replace(v, "***"));
     let Some(s) = p.servers.first().cloned() else {
         let why = p

@@ -179,6 +179,11 @@ pub fn render(a: Args) -> Result<(), Err> {
         })?;
         cx.run_until_parked();
     }
+    // no frame loop here: what waits for the next frame (a question's scroll box) runs now
+    win.update(&mut cx, |_, window, cx| {
+        window.simulate_next_frame(cx);
+    })?;
+    cx.run_until_parked();
     if let Some(key) = a.key.as_deref() {
         win.update(&mut cx, |behind, window, cx| {
             let settings = behind.shell.read(cx).settings().clone();

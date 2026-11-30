@@ -17,6 +17,7 @@ User scope lives in `<SYNT_HOME>/synt.json` under `mcpServers`; project scope in
 } }
 ```
 
+* The desktop app edits these servers in Settings > MCP and can save a token with one (`{secret:mcp/<server>/env|header/<name>}` in the file, the value in the key store, bound to the program, arguments, URL and plain values). Such a stdio server runs in an empty private folder, not the project, with the project taken off PATH; see docs/SECURITY.md.
 * `${VAR}` / `${VAR:-default}` work in command, args, env, url and headers. A user-scope entry may read the variables listed in `synt.mcp.env_passthrough` (user `settings.json`); project and local entries only the child-env allowlist. A variable that is unset or empty makes the server fail to start with a message naming it (it never starts unauthenticated).
 * A stdio server's own `env` map is the opt-in path for credentials: names like `JIRA_API_TOKEN` are passed as written (precedence: inherited allowlist < server `env`), the parent's other secrets never are. HOME/USERPROFILE/APPDATA are inherited (`mcp-remote` keeps its OAuth cache in `~/.mcp-auth`).
 * **Sandbox.** A stdio server starts inside the command sandbox (`--sandbox enforce`, the default): the workspace is read-only, it has its own temp dir, and the network is OFF unless you say otherwise in your USER (or managed) `settings.json`:

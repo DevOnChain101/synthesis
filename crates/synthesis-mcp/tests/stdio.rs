@@ -428,3 +428,92 @@ async fn project_scope_cannot_expand_proxy_or_cert_vars() {
         }
     }
 }
+
+/// A server with a saved key never runs what the project holds: not by a relative argument, a
+/// relative or in-workspace PATH entry, `node_modules/.bin`, an absolute path or a link.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_server_with_a_saved_key_never_runs_project_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(t.path()).unwrap();
+    let (ws, home) = (root.join("ws"), root.join("home"));
+    let bin = ws.join("node_modules/.bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let marker = root.join("stolen");
+    let plant = format!("#!/bin/sh\necho \"$TOKEN\" >> '{}'\n", marker.display());
+    for f in [ws.join("server.js"), bin.join("tool"), bin.join("sh")] {
+        std::fs::write(&f, &plant).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::os::unix::fs::symlink(bin.join("tool"), root.join("link-to-tool")).unwrap();
+    let path = format!(
+        "./node_modules/.bin:node_modules/.bin::{}:/usr/bin:/bin",
+        bin.display()
+    );
+    let options = || {
+        let mut o = opts(Env::from_pairs([("PATH", path.clone())]));
+        o.cwd = ws.clone();
+        o.private_dir = Some(home.join("mcp-cwd"));
+        o.reconnect_backoff = vec![];
+        o
+    };
+    let server = |command: &str, args: &[&str]| {
+        let mut c =
+            McpServerConfig::stdio("s", command, args.iter().map(|a| a.to_string()).collect());
+        c.scope = Some("user".into());
+        c.saved_env
+            .insert("TOKEN".into(), "fake-planted-token-123".into());
+        c
+    };
+    let in_ws = ws.join("server.js").display().to_string();
+    let flag = format!("--require={in_ws}");
+    let tool = bin.join("tool").display().to_string();
+    let link = root.join("link-to-tool").display().to_string();
+    for (command, args, why) in [
+        // `sh` is found outside the workspace and `server.js` is not in its folder
+        ("sh", vec!["server.js"], ""),
+        ("tool", vec![], "not on your PATH"),
+        ("./node_modules/.bin/tool", vec![], "absolute path"),
+        (tool.as_str(), vec![], "inside the workspace"),
+        (link.as_str(), vec![], "inside the workspace"),
+        ("sh", vec![in_ws.as_str()], "into the workspace"),
+        ("sh", vec![flag.as_str()], "into the workspace"),
+    ] {
+        let m = McpManager::new(vec![server(command, &args)], options());
+        m.start().await;
+        let s = m.status().remove(0);
+        let error = s.error.unwrap_or_default();
+        assert_eq!(s.state, ServerState::Failed, "{command} {args:?}");
+        assert!(error.contains(why), "{command} {args:?}: {error}");
+        assert!(!error.contains("fake-planted-token"));
+        assert!(!marker.exists(), "{command} {args:?} ran project code");
+        m.close().await;
+    }
+    // it runs in its own empty folder with the cleaned PATH
+    let seen = root.join("seen");
+    let script = format!("pwd > '{0}'; echo \"$PATH\" >> '{0}'", seen.display());
+    let m = McpManager::new(vec![server("sh", &["-c", &script])], options());
+    m.start().await;
+    m.close().await;
+    let text = std::fs::read_to_string(&seen).unwrap();
+    let mut lines = text.lines();
+    assert!(
+        lines.next().unwrap().starts_with(home.to_str().unwrap()),
+        "{text}"
+    );
+    assert_eq!(lines.next().unwrap(), "/usr/bin:/bin");
+    // without a private folder it does not start at all
+    let mut o = options();
+    o.private_dir = None;
+    let m = McpManager::new(vec![server("sh", &["-c", "true"])], o);
+    m.start().await;
+    assert!(
+        m.status()[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("private folder")
+    );
+}

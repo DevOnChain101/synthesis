@@ -250,6 +250,8 @@ pub struct SettingsView {
     inputs: HashMap<String, Entity<InputState>>,
     /// The MCP editor.
     mcp: mcp_ui::McpUi,
+    /// What the open question writes, and how far its box is scrolled.
+    read: (String, ScrollHandle),
     /// Provider form: name, base URL, key reference; headers and models (one per line); the protocol; the provider
     /// being edited (`None`: a new one).
     prov_in: [Entity<InputState>; 3],
@@ -309,9 +311,10 @@ const RULE_TOOLS: [(&str, &str); 5] = [
 /// `typed` (a pattern, or a rule of another tool) as a rule of `tool`.
 fn rule_for(tool: &str, typed: &str) -> String {
     let typed = typed.trim();
-    let pattern = typed
-        .split_once('(')
-        .and_then(|(_, p)| p.strip_suffix(')'))
+    // only a rule of a known tool is unwrapped: `echo (a)` is a pattern, parentheses and all
+    let pattern = ["Bash", "Read", "Edit", "Write", "WebFetch"]
+        .iter()
+        .find_map(|t| typed.strip_prefix(t)?.strip_prefix('(')?.strip_suffix(')'))
         .unwrap_or(typed);
     match tool {
         "mcp__" => {
@@ -322,6 +325,9 @@ fn rule_for(tool: &str, typed: &str) -> String {
         _ => format!("{tool}({pattern})"),
     }
 }
+
+/// The line height of a question's box.
+const READ_LINE: f32 = 18.;
 
 const PROV_LABELS: [(&str, &str); 3] = [
     ("Name", "my-gateway"),
@@ -472,6 +478,7 @@ impl SettingsView {
             search,
             inputs,
             mcp,
+            read: Default::default(),
             prov_in,
             prov_headers,
             prov_models,
@@ -795,8 +802,79 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Lines of the open question's box that were never on screen (before the first layout: all).
+    fn unread(&self) -> usize {
+        let h = &self.read.1;
+        if h.bounds().size.height <= px(0.) {
+            return self.read.0.lines().count().max(1);
+        }
+        let left = f32::from(h.max_offset().y + h.offset().y);
+        if left > 1. {
+            (left / READ_LINE).ceil() as usize
+        } else {
+            0
+        }
+    }
+
+    /// What a question writes, in full, in a box that scrolls.
+    fn read_box(&self, id: &'static str, text: &str, max_h: f32) -> gpui::Div {
+        let more = self.unread();
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .id(id)
+                    .debug_selector(move || id.to_string())
+                    .max_h(px(max_h))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.read.1)
+                    .p(px(8.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(hsla(t::BORDER))
+                    .text_size(px(12.))
+                    .line_height(px(READ_LINE))
+                    .text_color(hsla(t::TEXT_STRONG))
+                    .child(text.to_string()),
+            )
+            .children((more > 0).then(|| {
+                small(
+                    format!(
+                        "{more} more line{}: scroll to the end to continue.",
+                        if more == 1 { "" } else { "s" }
+                    ),
+                    t::WARN,
+                )
+                .debug_selector(|| "read-more".to_string())
+            }))
+    }
+
+    /// A new question starts at its top, with a scroll position of its own.
+    fn track_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self
+            .model
+            .as_ref()
+            .and_then(|m| m.pending.as_ref()?.detail.clone())
+            .or_else(|| self.mcp.ask.as_ref().map(|a| a.preview.clone()))
+            .unwrap_or_default();
+        if text != self.read.0 {
+            self.read = (text, ScrollHandle::new());
+            // whether it fits is known after the layout: draw once more then
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
+    }
+
     fn confirm(&mut self, yes: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let unread = self.unread() > 0;
         let Some(m) = &mut self.model else { return };
+        // a definition is agreed to only after its end was on screen
+        if yes && unread && m.pending.as_ref().is_some_and(|p| p.detail.is_some()) {
+            cx.notify();
+            return;
+        }
         let key = m.pending.as_ref().map(|p| p.key.clone());
         // a confirmed addition empties its input, like one that needs no question
         let added = m.pending.as_ref().is_some_and(|p| {
@@ -1318,7 +1396,7 @@ impl SettingsView {
                         .border_color(hsla(t::BORDER))
                         .text_size(px(11.5))
                         .text_color(hsla(t::TEXT_STRONG))
-                        .child(it.clone());
+                        .child(synthesis_harness::sanitize_for_display(it));
                     if !locked {
                         chip = chip.child(
                             div()
@@ -2480,21 +2558,11 @@ impl SettingsView {
                                 .text_color(hsla(t::WARN))
                                 .child(format!("{}.", p.reason.trim_end_matches('.'))),
                         )
-                        .children(p.detail.clone().map(|d| {
-                            div()
-                                .id("confirm-detail")
-                                .debug_selector(|| "confirm-detail".to_string())
-                                .flex_none()
-                                .max_h(px(140.))
-                                .overflow_y_scroll()
-                                .p(px(8.))
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(hsla(t::BORDER))
-                                .text_size(px(12.))
-                                .text_color(hsla(t::TEXT_STRONG))
-                                .child(d)
-                        }))
+                        .children(
+                            p.detail
+                                .as_ref()
+                                .map(|d| self.read_box("confirm-detail", d, 160.)),
+                        )
                         .child(small(p.key.clone(), t::MUTED))
                         .child(
                             div()
@@ -2506,6 +2574,9 @@ impl SettingsView {
                                 )))
                                 .child(
                                     btn("confirm-yes", "Change it", true)
+                                        .when(p.detail.is_some() && self.unread() > 0, |b| {
+                                            b.opacity(0.45).cursor_default()
+                                        })
                                         .debug_selector(|| "confirm-yes-button".to_string())
                                         .on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
                                             this.confirm(true, w, cx)
@@ -2809,6 +2880,7 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.track_question(window, cx);
         let vp = window.viewport_size();
         let (pw, ph) = popup_size(
             f32::from(vp.width) - self.inset,
@@ -3753,9 +3825,16 @@ mod tests {
         });
         v.run_until_parked();
         assert!(v.debug_bounds("mcp-ask-preview").is_some());
+        // a definition that fits asks for no scrolling once it was laid out (tests have no frame
+        // loop: the next frame is delivered by hand)
+        v.update(|window, cx| window.simulate_next_frame(cx));
+        v.run_until_parked();
+        assert!(v.debug_bounds("read-more").is_none());
         ent.read_with(v, |s, cx| {
             let ask = s.mcp.ask.as_ref().unwrap();
-            assert!(ask.preview.contains(r#"runs: ["npx"]"#), "{}", ask.preview);
+            assert!(ask.preview.contains(r#"program: "npx""#), "{}", ask.preview);
+            assert!(ask.preview.starts_with("sandbox: on"), "{}", ask.preview);
+            assert!(ask.preview.contains("private folder"), "{}", ask.preview);
             assert!(!ask.preview.contains("fake-mcp-token"));
             // the typed value left the input
             assert_eq!(s.mcp.value.read(cx).value(), "");
@@ -3786,6 +3865,60 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn a_long_definition_must_be_scrolled_to_its_end_before_it_is_saved(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::apply(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let c = cfg(dir.path());
+        let home = c.home.clone();
+        let (ent, v) = cx.add_window_view(|window, cx| SettingsView::new(window, cx, Ok(c), 0.));
+        v.simulate_resize(size(px(1000.), px(800.)));
+        click(v, "nav-Mcp");
+        let args: Vec<String> = (0..60).map(|i| format!("--flag-{i}")).collect();
+        v.update(|window, cx| {
+            ent.update(cx, |s, cx| {
+                for (input, text) in [(&s.mcp.name, "long"), (&s.mcp.command, "npx")] {
+                    input.update(cx, |i, cx| i.set_value(text, window, cx));
+                }
+                let text = args.join("\n");
+                s.mcp.args.update(cx, |i, cx| i.set_value(text, window, cx));
+                s.mcp_ask_save(window, cx);
+            })
+        });
+        v.run_until_parked();
+        // the last argument is there, below what shows
+        ent.read_with(v, |s, _| {
+            let shown = &s.mcp.ask.as_ref().unwrap().preview;
+            assert!(
+                shown.ends_with("argument 60 of 60: \"--flag-59\""),
+                "{shown}"
+            );
+            assert!(s.unread() > 40, "{}", s.unread());
+        });
+        assert!(v.debug_bounds("read-more").is_some());
+        let (popup, yes) = (b(v, "settings-panel"), b(v, "mcp-ask-yes"));
+        assert!(yes.bottom() <= popup.bottom(), "the buttons stay on screen");
+        click(v, "mcp-ask-yes");
+        v.run_until_parked();
+        assert!(!home.join("synt.json").exists());
+        ent.read_with(v, |s, _| assert!(s.mcp.ask.is_some()));
+        v.update(|_, cx| {
+            ent.update(cx, |s, cx| {
+                let end = s.read.1.max_offset().y;
+                s.read.1.set_offset(gpui::point(px(0.), -end));
+                cx.notify();
+            })
+        });
+        v.run_until_parked();
+        assert!(v.debug_bounds("read-more").is_none());
+        click(v, "mcp-ask-yes");
+        v.run_until_parked();
+        assert!(home.join("synt.json").exists());
+    }
+
     #[test]
     fn a_tool_button_wraps_what_is_typed() {
         for (tool, typed, rule) in [
@@ -3798,6 +3931,8 @@ mod tests {
             ),
             ("mcp__", "mcp__github__*", "mcp__github__*"),
             ("mcp__", "github", "mcp__github__*"),
+            ("Bash", "echo (a)", "Bash(echo (a))"),
+            ("Bash", "echo $(date)", "Bash(echo $(date))"),
         ] {
             assert_eq!(rule_for(tool, typed), rule);
         }

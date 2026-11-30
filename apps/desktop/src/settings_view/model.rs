@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
-use synthesis_app::mcp::plan;
+use synthesis_app::mcp::{ServerNet, plan};
 use synthesis_app::mcp_cfg;
 use synthesis_app::model_cfg::{self, Edit as ModelEdit, Models};
 use synthesis_app::provider_cfg::{
@@ -1213,6 +1213,14 @@ impl Model {
                         reason.push_str(". It has no pattern: it covers every call of this tool");
                     }
                 }
+                if let (ListEdit::Remove(x), true) = (&edit, key.starts_with("autoMode.")) {
+                    let left = self.user_items(key).iter().filter(|y| *y != x).count();
+                    if left == 0 {
+                        reason.push_str(&format!(". The built-in list of {key} will no longer apply: that section will be empty"));
+                    } else if x == "$defaults" {
+                        reason.push_str(&format!(". The built-in list of {key} will no longer apply: only your own entries count"));
+                    }
+                }
                 if let (ListEdit::Add(dir), ListItem::Directory) = (&edit, item)
                     && self.cfg.user_home.starts_with(dir)
                 {
@@ -1334,15 +1342,59 @@ impl Model {
         Ok((self.cfg.home.clone(), self.secrets.clone()))
     }
 
+    /// The sandbox a stdio server of this name starts in, as the settings say.
+    fn mcp_sandbox_lines(&self, name: &str, saved: bool) -> String {
+        let rules = synthesis_app::mcp::read_sandbox(
+            &self.cfg.home.join("settings.json"),
+            &self.cfg.managed,
+            None,
+        );
+        let r = rules.get(name).cloned().unwrap_or_default();
+        let mut text = if r.off {
+            "sandbox: OFF, it runs with your rights (synt.mcp.servers sandbox: false)".to_string()
+        } else {
+            let list = |v: Vec<String>| {
+                if v.is_empty() {
+                    "none".into()
+                } else {
+                    v.join(", ")
+                }
+            };
+            let network = match r.network {
+                ServerNet::None => "none".to_string(),
+                ServerNet::Full => "full".to_string(),
+                ServerNet::Hosts => format!("only {}", list(r.hosts)),
+            };
+            let writable = list(r.writable.iter().map(|p| p.display().to_string()).collect());
+            format!(
+                "sandbox: on unless the session turns it off, network: {network}, writable: {writable}"
+            )
+        };
+        text = synthesis_harness::sanitize_for_display(&text);
+        if saved {
+            text.push_str(
+                "\nruns in: an empty private folder, not the project (it has a saved key)",
+            );
+        }
+        text
+    }
+
     /// Checks the editor's form and returns what the saved server would run or call.
     pub fn mcp_check(
         &self,
         form: &mcp_cfg::Form,
         pasted: &[mcp_cfg::Pasted],
+        seen: Option<&Value>,
     ) -> Result<String, String> {
         self.mcp_target()?;
-        let entry = mcp_cfg::entry_of(form, pasted)?;
-        Ok(mcp_cfg::preview_entry(form.name.trim(), &entry))
+        let entry = mcp_cfg::merged(form, pasted, seen)?;
+        let name = form.name.trim();
+        let mut shown = mcp_cfg::preview_entry(name, &entry);
+        if form.transport == "stdio" {
+            let saved = !form.saved.is_empty() || !pasted.is_empty();
+            shown = format!("{}\n{shown}", self.mcp_sandbox_lines(name, saved));
+        }
+        Ok(shown)
     }
 
     /// A server was written: a new session starts it.
@@ -1366,20 +1418,27 @@ impl Model {
         };
         let mine = self.user_items(KEY);
         let out = if p.approved {
+            // every entry of this name goes: an older or a second one must not stay behind
             let prefix = format!("{}@", p.name);
-            let found = mine
-                .iter()
-                .position(|e| *e == p.name || e.starts_with(&prefix));
-            match found {
-                Some(n) => self.change(KEY, Change::Remove(n)),
-                None => {
-                    self.errors.insert(
-                        KEY.into(),
-                        "this approval is not in your settings file".into(),
-                    );
-                    Outcome::Rejected
+            let found: Vec<String> = mine
+                .into_iter()
+                .filter(|e| *e == p.name || e.starts_with(&prefix))
+                .collect();
+            let mut out = Outcome::Rejected;
+            if found.is_empty() {
+                self.errors.insert(
+                    KEY.into(),
+                    "this approval is not in your settings file".into(),
+                );
+            }
+            for entry in found {
+                let r = self.store.edit_list(KEY, &ListEdit::Remove(entry), false);
+                out = self.done(KEY, r);
+                if out != Outcome::Saved {
+                    break;
                 }
             }
+            out
         } else {
             let out = self.change(KEY, Change::Add(p.approval.clone()));
             if let Some(q) = &mut self.pending {
@@ -2000,6 +2059,28 @@ mod tests {
     }
 
     #[test]
+    fn dropping_the_built_in_auto_mode_list_is_said_with_its_section() {
+        let (_t, mut m) = model();
+        let key = "autoMode.hard_deny";
+        m.change(key, Change::Add("mine".into()));
+        assert_eq!(m.confirm(), Outcome::Saved);
+        // an own entry leaves: the built-in list stays, nothing is said of it
+        m.change(key, Change::Remove(1));
+        assert!(!m.pending.take().unwrap().reason.contains("built-in"));
+        m.change(key, Change::Remove(0));
+        let why = m.pending.clone().unwrap().reason;
+        assert!(
+            why.contains("built-in list of autoMode.hard_deny will no longer apply"),
+            "{why}"
+        );
+        assert!(why.contains("only your own"), "{why}");
+        assert_eq!(m.confirm(), Outcome::Saved);
+        m.change(key, Change::Remove(0));
+        let why = m.pending.clone().unwrap().reason;
+        assert!(why.contains(key) && why.contains("will be empty"), "{why}");
+    }
+
+    #[test]
     fn reset_removes_the_key() {
         let (_t, mut m) = model();
         m.change("synt.tui.motion", Change::Bool(false));
@@ -2267,7 +2348,7 @@ mod tests {
             headers: "X-Org: ${ORG}".into(),
             ..Default::default()
         };
-        let shown = m.mcp_check(&form, &[]).unwrap();
+        let shown = m.mcp_check(&form, &[], None).unwrap();
         assert!(
             shown.contains("https://example.com/mcp") && shown.contains("${ORG}"),
             "{shown}"
@@ -2292,10 +2373,9 @@ mod tests {
         m.reload();
         let p = m.mcp_project[0].clone();
         assert!(!p.approved);
-        assert!(
-            p.preview.contains(r#"runs: ["./run", "--all", "a b"]"#),
-            "{}",
-            p.preview
+        assert_eq!(
+            p.preview,
+            "program: \"./run\"\nenv MODE: \"x\"\nargument 1 of 2: \"--all\"\nargument 2 of 2: \"a b\""
         );
         assert_eq!(m.toggle_approval(0), Outcome::NeedsConfirm);
         let detail = m.pending.as_ref().unwrap().detail.clone().unwrap();
@@ -2307,6 +2387,17 @@ mod tests {
             json!([p.approval.clone()])
         );
         assert!(m.mcp_project[0].approved);
+        // revoking takes every entry of the name, an older one too
+        let old = format!("repo@{}", "b".repeat(24));
+        m.store
+            .edit_list("enabledMcpjsonServers", &ListEdit::Add(old), true)
+            .unwrap();
+        m.reload();
+        assert_eq!(m.toggle_approval(0), Outcome::Saved);
+        assert_eq!(user_file(&m)["enabledMcpjsonServers"], json!([]));
+        assert!(!m.mcp_project[0].approved);
+        assert_eq!(m.toggle_approval(0), Outcome::NeedsConfirm);
+        assert_eq!(m.confirm(), Outcome::Saved);
         // the repository changes the program: the approval does not carry over
         std::fs::write(
             m.cfg.cwd.join(".mcp.json"),

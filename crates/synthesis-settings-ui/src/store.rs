@@ -305,7 +305,12 @@ impl SettingsStore {
     /// Removes `key` from the USER file (back to the default or a lower layer). A permission or
     /// auto mode key needs [`Self::unset_confirmed`]: going back can widen what runs.
     pub fn unset(&mut self, key: &str) -> Result<Vec<String>, SetError> {
-        if resets_need_confirmation(key) {
+        // nor may a reset drop safeguards whose removal one by one is asked about
+        let guarded = self
+            .schema
+            .field(key)
+            .is_some_and(|f| f.confirm_remove.is_some());
+        if guarded || resets_need_confirmation(key) {
             return Err(SetError::NeedsConfirmation {
                 key: key.into(),
                 reason: "going back to the default can change what runs without asking".into(),

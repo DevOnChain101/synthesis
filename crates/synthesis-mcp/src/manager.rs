@@ -81,6 +81,11 @@ pub struct McpOptions {
     pub reconnect_backoff: Vec<Duration>,
     /// `None`: stdio servers run unconfined (sandbox off, or native Windows).
     pub confine: Option<Confine>,
+    /// Where the private working folders of stdio servers with saved keys are made. `None`: such a
+    /// server does not start.
+    pub private_dir: Option<PathBuf>,
+    /// Folders a project controls besides `cwd` (see `isolate`).
+    pub workspace: Vec<PathBuf>,
 }
 
 impl Default for McpOptions {
@@ -100,6 +105,8 @@ impl Default for McpOptions {
                 Duration::from_secs(15),
             ],
             confine: None,
+            private_dir: None,
+            workspace: vec![],
         }
     }
 }
@@ -523,11 +530,9 @@ impl Shared {
                 let url = reqwest::Url::parse(&self.expand(cfg, raw)?)
                     .map_err(|e| format!("bad url: {e}"))?;
                 sse::check_url(&url).await?;
-                let (conf, client) = self.http_config(cfg)?;
-                let client = match client {
-                    Some(c) => c,
-                    None => http_client(None)?,
-                };
+                let local = url.host_str().is_some_and(sse::is_loopback_host);
+                let (conf, auth) = self.http_config(cfg)?;
+                let client = http_client(auth.as_deref(), local)?;
                 let t = StreamableHttpClientTransport::with_client(client, conf);
                 (handler.serve(t).await.map_err(|e| e.to_string())?, None)
             }
@@ -583,8 +588,22 @@ impl Shared {
         for (k, v) in &cfg.saved_env {
             merge_env(&mut env, k, v.clone(), cfg!(windows));
         }
+        let mut cwd = self.opts.cwd.clone();
         // Windows `CreateProcess` does not resolve `.cmd` shims such as `npx`; Node's cross-spawn did.
-        let program = if cfg!(windows) {
+        let program = if !cfg.saved_env.is_empty() || !cfg.saved_headers.is_empty() {
+            // the key must not reach code the project decides
+            let ws = crate::isolate::Workspace::new(
+                std::iter::once(&self.opts.cwd).chain(&self.opts.workspace),
+            );
+            let base = self
+                .opts
+                .private_dir
+                .as_deref()
+                .ok_or("not started: no private folder for a server with saved keys")?;
+            cwd = ws.private_dir(base, &cfg.name)?;
+            ws.program(&command, &cfg.args, &mut env, &cwd)?
+                .into_os_string()
+        } else if cfg!(windows) {
             let path = env
                 .get("PATH")
                 .or_else(|| env.get("Path"))
@@ -599,7 +618,7 @@ impl Shared {
             program,
             args: cfg.args.iter().map(Into::into).collect(),
             env: env.iter().map(|(k, v)| (k.into(), v.into())).collect(),
-            cwd: Some(self.opts.cwd.clone()),
+            cwd: Some(cwd),
             clear_env: true,
         };
         if let Some(Confine(f)) = &self.opts.confine {
@@ -654,14 +673,14 @@ impl Shared {
     fn http_config(
         &self,
         cfg: &McpServerConfig,
-    ) -> Result<(StreamableHttpClientTransportConfig, Option<reqwest::Client>), String> {
+    ) -> Result<(StreamableHttpClientTransportConfig, Option<String>), String> {
         let url = cfg
             .url
             .as_deref()
             .filter(|u| !u.is_empty())
             .ok_or("http server has no url")?;
         let mut c = StreamableHttpClientTransportConfig::with_uri(self.expand(cfg, url)?);
-        let mut client = None;
+        let mut auth = None;
         for (k, v) in self.headers(cfg)? {
             if k.eq_ignore_ascii_case("authorization") {
                 // rmcp reserves this header and sends `Authorization: Bearer <token>` itself;
@@ -673,7 +692,7 @@ impl Shared {
                 {
                     Some(t) if !t.trim().is_empty() => c = c.auth_header(t.trim().to_string()),
                     Some(_) => return Err("the Authorization header has no token".into()),
-                    None => client = Some(authorized_client(&v)?),
+                    None => auth = Some(v),
                 }
             } else {
                 let name = http::HeaderName::from_bytes(k.as_bytes())
@@ -683,7 +702,7 @@ impl Shared {
                 c.custom_headers.insert(name, val);
             }
         }
-        Ok((c, client))
+        Ok((c, auth))
     }
 
     /// Headers get the same `${VAR}` rules as for http; `Authorization` is sent as given.
@@ -769,17 +788,11 @@ fn merge_env(env: &mut BTreeMap<String, String>, k: &str, v: String, fold: bool)
     env.insert(k.to_string(), v);
 }
 
-/// Client for a non-Bearer `Authorization` value: sent on every request (initialize, notifications,
-/// calls, the SSE stream, DELETE, re-initialisation). Redirects follow rmcp's default: only 307/308
-/// to the same origin, so the credential never reaches another host.
-fn authorized_client(auth: &str) -> Result<reqwest::Client, String> {
-    http_client(Some(auth))
-}
-
 /// The client of a streamable-HTTP server: `auth` (a non-Bearer `Authorization`) is a default header, and a
 /// redirect is followed only for 307/308 within the same origin (so neither a header nor a request can be
 /// led to an internal address by a redirect; anything else stops with the redirect's own status).
-fn http_client(auth: Option<&str>) -> Result<reqwest::Client, String> {
+/// `local`: the server is on this computer, so no proxy is used.
+fn http_client(auth: Option<&str>, local: bool) -> Result<reqwest::Client, String> {
     let mut h = http::HeaderMap::new();
     if let Some(auth) = auth {
         let mut v = http::HeaderValue::from_str(auth)
@@ -787,7 +800,11 @@ fn http_client(auth: Option<&str>) -> Result<reqwest::Client, String> {
         v.set_sensitive(true);
         h.insert(http::header::AUTHORIZATION, v);
     }
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder();
+    if local {
+        builder = builder.no_proxy();
+    }
+    builder
         .dns_resolver(crate::guard::GuardResolver::system())
         .default_headers(h)
         .pool_max_idle_per_host(0)
@@ -1337,7 +1354,7 @@ mod redirect_tests {
             }
         });
         for auth in [None, Some("Basic abc")] {
-            let r = http_client(auth)
+            let r = http_client(auth, false)
                 .unwrap()
                 .get(format!("http://127.0.0.1:{port}/mcp"))
                 .send()

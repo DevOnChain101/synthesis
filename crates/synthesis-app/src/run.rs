@@ -2370,14 +2370,14 @@ pub fn prepare(
         mplan.servers.clear();
     }
     // saved MCP keys join the servers that start (a conductor or an attempt starts none)
-    for v in crate::mcp::resolve_saved(
+    // (one that cannot be masked does not start: the skipped notice below says so)
+    crate::mcp::resolve_saved(
         &mut mplan,
         &synthesis_config::secrets::Secrets::open(&h.synthesis),
-    ) {
-        if session_redactor.add_secret_min(&v, 8).is_err() {
-            eprintln!("synt: warning: a saved MCP key cannot be masked in this session");
-        }
-    }
+        |v| session_redactor.add_secret_min(v, 8).is_ok(),
+    );
+    mplan.private_dir = Some(artifact_root.join("mcp-cwd"));
+    mplan.workspace.extend([ws.root.clone(), ws.cwd.clone()]);
     mplan.env_passthrough = crate::mcp::read_passthrough(&h.synthesis.join("settings.json"));
     mplan.guard = crate::mcp::read_guard(
         &h.synthesis.join("settings.json"),

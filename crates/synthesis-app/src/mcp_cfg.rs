@@ -289,17 +289,14 @@ pub fn entry_of(form: &Form, pasted: &[Pasted]) -> Result<Value, String> {
     Ok(e)
 }
 
-/// What a definition runs or calls, in full, as it is shown before the person agrees. `${VAR}` is
-/// shown as written (it is filled at the start); a saved key is never shown.
+/// What a definition runs or calls, in full, as it is shown before the person agrees: one item a
+/// line, the environment and headers before the arguments (so long arguments hide neither).
+/// `${VAR}` is shown as written (it is filled at the start); a saved key is never shown.
 pub fn preview(s: &McpServerConfig) -> String {
     let quoted = |v: &str| san(&serde_json::to_string(v).unwrap_or_default());
     let mut out = vec![];
     if let Some(c) = &s.command {
-        let argv: Vec<String> = std::iter::once(c)
-            .chain(&s.args)
-            .map(|a| quoted(a))
-            .collect();
-        out.push(format!("runs: [{}]", argv.join(", ")));
+        out.push(format!("program: {}", quoted(c)));
     }
     if let Some(u) = &s.url {
         out.push(format!(
@@ -316,6 +313,18 @@ pub fn preview(s: &McpServerConfig) -> String {
             };
             out.push(format!("{title} {}: {v}", san(k)));
         }
+    }
+    for (title, list) in [
+        ("only these tools", s.enabled_tools.as_deref()),
+        ("tools switched off", Some(&s.disabled_tools[..])),
+    ] {
+        if let Some(l) = list.filter(|l| !l.is_empty()) {
+            out.push(format!("{title}: {}", san(&l.join(", "))));
+        }
+    }
+    let n = s.args.len();
+    for (i, a) in s.args.iter().enumerate() {
+        out.push(format!("argument {} of {n}: {}", i + 1, quoted(a)));
     }
     out.join("\n")
 }
@@ -450,6 +459,26 @@ fn drop_unused(secrets: &Secrets, name: &str, keep: Option<&Value>) -> Result<()
     Ok(())
 }
 
+/// The keys of an entry the editor writes; every other key of an edited entry stays.
+const OWNED: [&str; 7] = [
+    "type", "command", "args", "url", "env", "headers", "enabled",
+];
+
+/// The entry the file will hold: `seen` with the editor's keys replaced by the form's.
+pub fn merged(form: &Form, pasted: &[Pasted], seen: Option<&Value>) -> Result<Value, String> {
+    let new = entry_of(form, pasted)?;
+    let Some(mut kept) = seen.and_then(Value::as_object).cloned() else {
+        return Ok(new);
+    };
+    for k in OWNED {
+        kept.shift_remove(k);
+    }
+    // the editor's keys first, as in a new entry
+    let mut out = new.as_object().cloned().unwrap_or_default();
+    out.extend(kept);
+    Ok(out.into())
+}
+
 /// Saves a server the person agreed to. `seen`: its entry when the question was asked (`None`: a
 /// new server, which must not replace one). Pasted values go to the key store first, bound to this
 /// definition; a value kept from before must already be bound to it. `allow_file`: the person
@@ -464,7 +493,7 @@ pub fn save(
 ) -> Result<(), SetError> {
     let failed = SetError::Failed;
     let name = form.name.trim();
-    let e = entry_of(form, pasted).map_err(failed)?;
+    let e = merged(form, pasted, seen).map_err(failed)?;
     let parsed = from_claude_shape(name, &e, Some("user"));
     let bind = binding_of(&parsed);
     let header = !form.stdio();
@@ -641,6 +670,41 @@ mod tests {
         save(home, &s, &f, &pasted(), Some(&now.entry), false).unwrap();
         remove(home, &s, "docs").unwrap();
         assert!(s.entries().unwrap().is_empty() && list(home, &s).unwrap().is_empty());
+    }
+
+    #[test]
+    fn editing_keeps_the_keys_the_editor_does_not_show() {
+        let d = tempfile::tempdir().unwrap();
+        let (home, s) = (d.path(), mock(d.path()));
+        std::fs::write(
+            home.join("synt.json"),
+            r#"{"$schema":"config.json/v1","mcpServers":{"docs":{"command":"npx","args":["a"],
+                "disabled_tools":["delete"],"enabled_tools":["get","delete"],
+                "tool_timeout_sec":120,"startup_timeout_ms":5}}}"#,
+        )
+        .unwrap();
+        let server = list(home, &s).unwrap().remove(0);
+        let mut f = server.form.clone().unwrap();
+        f.transport = "http".into();
+        f.url = "https://example.com/mcp".into();
+        save(home, &s, &f, &[], Some(&server.entry), false).unwrap();
+        let now = list(home, &s).unwrap().remove(0).entry;
+        for k in [
+            "disabled_tools",
+            "enabled_tools",
+            "tool_timeout_sec",
+            "startup_timeout_ms",
+        ] {
+            assert_eq!(now[k], server.entry[k], "{k}");
+        }
+        // the other transport's keys are gone
+        assert!(now.get("command").is_none() && now.get("args").is_none());
+        assert_eq!(parsed(home, "user").disabled_tools, ["delete"]);
+        // and the file stays one the engine loads
+        let root = synthesis_settings::read_json(&home.join("synt.json"), "synt.json")
+            .unwrap()
+            .unwrap();
+        validate_versioned_config(&root, "synt.json").unwrap();
     }
 
     #[test]

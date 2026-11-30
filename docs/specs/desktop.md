@@ -541,7 +541,9 @@ managed file that sets a key locks it (`Locked`), except the lists every layer a
 **MCP section** (`settings_view/mcp_ui.rs`, `synthesis_app::mcp_cfg`). Lists the user `synt.json` servers (turn on or off, edit,
 remove with their saved keys), an editor (name, stdio / http / sse, program and one argument per line or URL, plain env or headers,
 saved keys pasted into a masked field, read and write tool lists) and the project's servers with Approve / Revoke. Saving, turning on
-and removing show the exact program and arguments or address and wait for a second click. Not offered in WSL mode. See
+and removing show the exact program and arguments or address (one item a line, environment and headers before arguments; a stdio
+server also its sandbox settings) and wait for a second click that works only once the end was on screen. Editing keeps the keys the
+editor does not show (tool filters, timeouts). Not offered in WSL mode. See
 `settings-ui.md` slice 5 and `SECURITY.md`.
 
 **Permissions section** (`SettingsStore::edit_list`). Lists that every layer adds to (`permissions.allow|deny|ask|additionalDirectories`,

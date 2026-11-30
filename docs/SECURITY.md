@@ -87,8 +87,14 @@ env value or header is a saved key `mcp/<server>/env|header/<name>`, bound to th
 arguments, URL and plain env/header values: any change needs the value again. It is filled in memory just before the start, only for a
 definition of the user file, never `${VAR}`-expanded, never in the arguments; a server whose key is missing or does not fit does not
 start. Servers with saved keys may not use `${VAR}` in command, arguments or URL, and a remote one needs https (or this computer).
-Every saved value (and the token of a `Bearer` / `Basic` header) is masked in sessions. Limits: the binding names the program as
-written, not the file it resolves to; the server process and its children can do anything with a value they were given.
+Every saved value (and the token of a `<scheme> <token>` header) is masked in sessions; a server whose value cannot be registered
+does not start. A stdio server with a saved value runs (sandboxed or not) in an empty private folder, never the project: relative
+arguments, `python -m` and `npx` see no project file, `node_modules` or `.npmrc`; relative and in-workspace PATH entries are dropped;
+a program or path argument inside the workspace is refused; there is no opt-out. So a session started in your home folder (the
+workspace then holds your tools and the synt home) does not start such servers. HTTP to this computer never goes through a proxy.
+Limits: the binding names the program as written, not the file it resolves to (a program on PATH outside the workspace is trusted);
+an argument that reaches the workspace indirectly (a script that reads a config naming it) is not followed; the server process and
+its children can do anything with a value they were given.
 
 **Masking.** Every saved key and header value (index entries and the user config's references) is registered with the session redactor at session
 start and again when a key is saved while the session runs, so a command that prints any of them returns `[REDACTED:secret]` to

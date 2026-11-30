@@ -781,14 +781,23 @@ fn a_saved_mcp_key_reaches_only_its_server_and_is_masked_in_the_tool_output() {
         r#""echo:" + t"#,
         r#""key=" + os.environ.get("ECHO_TOKEN", "none") + " parts=" + "~".join(os.environ.get("ECHO_TOKEN", "none"))"#,
     );
-    let srv = rig.write("echo_server.py", &server);
+    // handed over as one argument: a saved-key server runs no workspace file, and the macOS
+    // sandbox hides the rig's other temporary files
+    let hex: String = server.bytes().map(|b| format!("{b:02x}")).collect();
+    let inline = format!("exec(bytes.fromhex('{hex}'))");
+    // the interpreter itself: macOS's `/usr/bin/python3` is a shim that cannot run in the sandbox
+    let out = Command::new("python3")
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .unwrap();
+    let python = String::from_utf8(out.stdout).unwrap().trim().to_string();
     let home = rig.home();
     std::fs::create_dir_all(&home).unwrap();
     let secrets = Secrets::with_store(&home, Err("test".into()));
     let form = Form {
         name: "echo".into(),
-        command: "python3".into(),
-        args: srv.display().to_string(),
+        command: python.clone(),
+        args: format!("-c\n{inline}"),
         ..Form::default()
     };
     let pasted = [Pasted {
@@ -797,19 +806,33 @@ fn a_saved_mcp_key_reaches_only_its_server_and_is_masked_in_the_tool_output() {
     }];
     save(&home, &secrets, &form, &pasted, None, true).unwrap();
     rig.settings(json!({"permissions": {"allow": ["mcp__echo__echo"]}}));
-    let (o, ev) = rig.run(mcp_script(), &["--sandbox", "off"]);
-    let err = String::from_utf8_lossy(&o.stderr).into_owned();
-    assert_eq!(o.status.code(), Some(0), "{err}");
-    let m = rig.mirror();
     let spelled: Vec<String> = KEY.chars().map(String::from).collect();
-    assert!(m.contains(&spelled.join("~")), "the server got it: {m}");
-    let all = format!("{m}{err}{}{ev:?}", String::from_utf8_lossy(&o.stdout));
-    assert!(!all.contains(KEY), "{all}");
+    // unconfined, and (macOS has a sandbox on every machine) confined in its private folder
+    let mut runs = vec![["--sandbox", "off"].as_slice()];
+    if cfg!(target_os = "macos") {
+        runs.push(&[]);
+    }
+    let mut got = 0;
+    for args in runs {
+        let (o, ev) = rig.run(mcp_script(), args);
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert_eq!(o.status.code(), Some(0), "{args:?}: {err}");
+        assert!(!err.contains("UNCONFINED"), "{err}");
+        let m = rig.mirror();
+        // the transcripts of every run so far: this one added its own
+        let now = m.matches(&spelled.join("~")).count();
+        assert!(now > got, "{args:?}: the server got it: {err}");
+        got = now;
+        let all = format!("{m}{err}{}{ev:?}", String::from_utf8_lossy(&o.stdout));
+        assert!(!all.contains(KEY), "{all}");
+    }
 
     // the command changes by hand: the server does not start and gets nothing
     let file = home.join("synt.json");
     let text = std::fs::read_to_string(&file).unwrap();
-    std::fs::write(&file, text.replace("\"python3\"", "\"/usr/bin/env\"")).unwrap();
+    let quoted = serde_json::to_string(&python).unwrap();
+    assert!(text.contains(&quoted), "{text}");
+    std::fs::write(&file, text.replace(&quoted, "\"/usr/bin/env\"")).unwrap();
     let (o, ev) = rig.run(mcp_script(), &["--sandbox", "off"]);
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("another command or address"), "{err}");
