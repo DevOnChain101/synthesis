@@ -123,6 +123,10 @@ impl Model {
             && self.needs.is_empty()
             && self.running.is_empty()
             && self.finished.is_empty()
+            // a gap in the queue or its records are never covered by the welcome page
+            && self.gaps.is_none()
+            && self.lapsed.is_empty()
+            && self.answered.is_empty()
     }
 
     /// The rows in screen order (J and K walk this).

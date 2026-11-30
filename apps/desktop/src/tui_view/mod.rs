@@ -195,6 +195,8 @@ pub struct TuiView {
     pub(crate) drawer: Option<Side>,
     /// Id of the agent request (approval, plan, question) whose first frame was drawn: Enter answers it.
     pub(crate) auto_ready: String,
+    /// A popover of an embedding composer is open: it never shares the keyboard with a dialog.
+    pub(crate) popover_open: bool,
     /// Side-panel sections folded to their header (by panel id), kept for the session.
     folded: std::collections::HashSet<&'static str>,
     /// `Some` with the header hidden: the drawer buttons it would hold (left, right) move to a strip over the
@@ -306,6 +308,7 @@ impl TuiView {
             centre_w: 600.,
             drawer: None,
             auto_ready: String::new(),
+            popover_open: false,
             folded: Default::default(),
             input_strip: None,
             window_active: None,

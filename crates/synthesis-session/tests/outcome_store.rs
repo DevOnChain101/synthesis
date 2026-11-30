@@ -698,6 +698,55 @@ fn a_worker_session_is_not_listed_but_chats_and_get_by_id_are() {
 }
 
 #[test]
+fn usage_events_skip_workers_and_control_sessions_and_withhold_the_persons_text() {
+    let e = env();
+    let store = e.v5();
+    let (mut w, items) = ready_outcome(&e, &store);
+    go(&mut w, OutcomeState::Running);
+    run_agent(&e, &store, &mut w, item(&items, "inspect"), "att-1", "c1");
+    e.session(&store, "chat", false);
+    let c = e.db();
+    let control = w.control_session_id().to_string();
+    for sid in ["chat", "att-1", control.as_str()] {
+        for (n, ts, kind) in [
+            (900, "2026-03-02T10:00:00.000Z", "user.message"),
+            (901, "garbage", "turn.completed"),
+        ] {
+            c.execute(
+                "INSERT INTO events(session_id,seq,v,ts,type,payload) VALUES(?1,?2,1,?3,?4,'{\"text\":\"x\"}')",
+                rusqlite::params![sid, n, ts, kind],
+            )
+            .unwrap();
+        }
+    }
+    let mut seen = vec![];
+    store
+        .reader()
+        .unwrap()
+        .for_each_usage_event(|u| {
+            seen.push((
+                u.session.to_string(),
+                u.kind.to_string(),
+                u.ts_s,
+                u.payload.is_some(),
+            ))
+        })
+        .unwrap();
+    assert_eq!(
+        seen,
+        [
+            (
+                "chat".into(),
+                "user.message".into(),
+                Some(1_772_445_600),
+                false
+            ),
+            ("chat".into(), "turn.completed".into(), None, true),
+        ]
+    );
+}
+
+#[test]
 fn outcome_events_are_hash_chained_and_a_tampered_one_is_found() {
     let e = env();
     let store = e.v5();

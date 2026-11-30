@@ -16,6 +16,7 @@ pub mod running;
 pub mod shot;
 #[cfg(test)]
 mod tests;
+pub mod welcome;
 
 use gpui::{
     AnyElement, AnyView, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle,
@@ -71,6 +72,9 @@ pub struct HomeView {
     gates: Gates,
     /// The Super-Agent conversation (phase B3); the lead sets it.
     conversation: Option<AnyView>,
+    /// Rows of that conversation: with none and nothing else, the home is the welcome page.
+    chat_rows: usize,
+    pub(crate) welcome: welcome::Welcome,
 }
 
 /// What a plain key does on the home while no card is open (a pure map, so it is tested).
@@ -109,12 +113,24 @@ impl HomeView {
             alt_a: None,
             gates: Gates::SHIPPED,
             conversation: None,
+            chat_rows: 0,
+            welcome: welcome::Welcome::new(cx),
         }
     }
 
     pub fn set_conversation(&mut self, c: Option<AnyView>, cx: &mut Context<Self>) {
         self.conversation = c;
         cx.notify();
+    }
+
+    /// The conversation moved: while it is all the home holds, its end (the composer) is kept in view.
+    pub fn set_chat_rows(&mut self, rows: usize, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.chat_rows, rows) != rows {
+            if self.model(cx).is_empty() {
+                self.scroll.scroll_to_bottom();
+            }
+            cx.notify();
+        }
     }
 
     /// The home was shown: the keys come here.
@@ -308,7 +324,7 @@ impl HomeView {
             return self.card_key(key, ev.is_held, cx);
         }
         let model = self.model(cx);
-        match act(key, model.retry, model.is_empty()) {
+        match act(key, model.retry, model.is_empty() && self.chat_rows == 0) {
             Some(Act::Down) => self.step(true, cx),
             Some(Act::Up) => self.step(false, cx),
             Some(Act::Open) if !ev.is_held => {
@@ -430,82 +446,6 @@ impl HomeView {
             .child(sec())
             .into_any_element()
     }
-
-    /// "What should we work on?" and the three kinds, nothing preselected.
-    fn invite(&self, cx: &mut Context<Self>) -> AnyElement {
-        let st = &self.outcomes.read(cx).state;
-        let rows: Vec<_> = ROWS
-            .iter()
-            .enumerate()
-            .map(|(i, k)| {
-                let off = refusal(*k, &st.screen, st.read_only_goal);
-                let mut r = div()
-                    .id(("home-kind", i))
-                    .debug_selector(move || format!("home-kind-{i}"))
-                    .flex()
-                    .items_center()
-                    .gap(px(t::S4))
-                    .px(px(t::S4))
-                    .py(px(t::S3))
-                    .rounded(px(t::R_CONTROL))
-                    .child(
-                        div()
-                            .w(px(24.))
-                            .flex()
-                            .flex_none()
-                            .child(kit::keycap("home-kind-key", (i + 1).to_string())),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .flex()
-                            .flex_col()
-                            .child(
-                                kit::text(
-                                    t::T3,
-                                    t::W_MEDIUM,
-                                    if off.is_some() {
-                                        t::TEXT
-                                    } else {
-                                        t::TEXT_STRONG
-                                    },
-                                )
-                                .child(k.label()),
-                            )
-                            .child(
-                                kit::text(t::T2, t::W_REGULAR, t::TEXT)
-                                    .whitespace_normal()
-                                    .child(off.unwrap_or(k.blurb())),
-                            ),
-                    );
-                if off.is_none() {
-                    r = r
-                        .cursor_pointer()
-                        .hover(|d| d.bg(hsla(t::SURFACE)))
-                        .on_click(cx.listener(move |v, _, _, cx| v.kind(i, cx)));
-                }
-                r
-            })
-            .collect();
-        div()
-            .debug_selector(|| "home-empty".to_string())
-            .w_full()
-            .max_w(px(480.))
-            .mx_auto()
-            .flex()
-            .flex_col()
-            .gap(px(t::S1))
-            .child(kit::text(t::T5, t::W_SEMIBOLD, t::TEXT_STRONG).child("What should we work on?"))
-            .child(
-                kit::text(t::T3, t::W_REGULAR, t::TEXT)
-                    .whitespace_normal()
-                    .pb(px(t::S4))
-                    .child("Start with a chat, or give Super-Agent a goal. Anything that needs a decision will wait for you on the home screen."),
-            )
-            .children(rows)
-            .into_any_element()
-    }
 }
 
 impl Focusable for HomeView {
@@ -621,18 +561,23 @@ pub fn render(
     window: &mut Window,
     cx: &mut Context<HomeView>,
 ) -> AnyElement {
-    let _ = window;
     home.sync(cx);
     let m = home.model(cx);
-    let centred = m.is_empty();
-    let (conversation_centred, conversation) = if centred {
+    let welcome = m.is_empty() && home.chat_rows == 0;
+    let (conversation_below, conversation) = if welcome {
         (conversation, None)
     } else {
         (None, conversation)
     };
+    if !welcome {
+        // the workspace menu never outlives its page (it would come back over what waits for the person)
+        home.welcome.menu = false;
+    }
+    let page = welcome.then(|| home.welcome_page(window, cx));
     let body: Vec<AnyElement> = if m.loading {
         vec![home.skeleton()]
-    } else if centred {
+    } else if m.is_empty() {
+        // only the conversation: no empty sections over it
         vec![]
     } else {
         vec![home.needs(&m, cx)]
@@ -645,8 +590,11 @@ pub fn render(
         .id("sa-home")
         .debug_selector(|| "sa-home".to_string())
         .track_focus(&home.focus)
-        .on_key_down(cx.listener(|v, ev: &KeyDownEvent, _, cx| {
-            if v.on_key(ev, cx) {
+        .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| {
+            // plain keys are the home's only while it holds them itself: typed into the composer (or a control
+            // of the page) they are text
+            let mine = v.focus.is_focused(window) || ev.keystroke.modifiers.alt;
+            if mine && v.on_key(ev, cx) {
                 cx.stop_propagation();
             }
         }))
@@ -654,29 +602,40 @@ pub fn render(
         .flex()
         .flex_col()
         .children(home.banner(&m, cx))
-        // nothing at all: the invitation sits in the middle, a little above it (the mock's `.col.mid`)
-        .children(centred.then(|| {
+        // nothing at all: the welcome page in the middle of the room, the composer at the bottom
+        .children(page.map(|page| {
             div()
+                .id("home-welcome")
                 .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
                 .flex()
-                .items_center()
-                .justify_center()
-                .px(px(t::S5))
-                .pb(px(96.))
-                .child(home.invite(cx))
+                .flex_col()
+                .child(
+                    div()
+                        .flex_none()
+                        .my_auto()
+                        .w_full()
+                        .max_w(px(728.))
+                        .mx_auto()
+                        .px(px(t::S5 + t::S4))
+                        .py(px(t::S4))
+                        .child(page),
+                )
         }))
-        // the chat is there from the first launch too: with nothing yet, it sits under the invitation
-        .children(centred.then(|| {
+        .children(welcome.then(|| {
             div()
                 .debug_selector(|| "home-conversation".to_string())
+                .flex_none()
                 .w_full()
                 .max_w(px(728.))
                 .mx_auto()
                 .px(px(t::S5))
-                .pb(px(t::S6))
-                .children(conversation_centred)
+                .pt(px(t::S2))
+                .pb(px(t::S4))
+                .children(conversation_below)
         }))
-        .children((!centred).then(|| {
+        .children((!welcome).then(|| {
             div()
                 .id("home-scroll")
                 .flex_1()

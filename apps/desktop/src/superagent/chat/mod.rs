@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use futures::StreamExt as _;
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Window, div,
-    prelude::*, px,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Subscription,
+    Window, div, prelude::*, px,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use synthesis_app::conductor::{Payload, PersonClick};
@@ -33,12 +33,15 @@ use synthesis_config::Env;
 use synthesis_harness::sanitize_for_display;
 use synthesis_view::conductor::CardButton;
 use synthesis_view::convo::{Convo, Item};
+use synthesis_view::status::StatusModel;
 
 use self::cards::Acts;
 use self::glue::{Live, NoPort, WindowPort};
 use self::model::{Gate, Shown};
 use super::chathost;
+use super::composer::{self, Place};
 use super::kit::{self, ButtonKind, text};
+use super::model_picker::{self, Event as PickerEvent, ModelChoice, ModelPicker};
 use super::tokens::{self as t, hsla};
 use crate::engine::{Choice, UiMsg};
 use crate::superagent::outcomes::model::OFF_LINES;
@@ -115,6 +118,22 @@ pub struct ConductorChat {
     /// The permission asks of this chat, in arrival order (the modal, the cards and the Needs-you rows read it).
     asks: asks::Queue,
     run: Option<RunTarget>,
+    /// The picker's models and the configured one, once read.
+    models: Option<(Vec<ModelChoice>, String)>,
+    /// The person's pick for a chat not started yet (this window only).
+    pick: Option<String>,
+    /// The effort level chosen here (`None`: auto).
+    effort: Option<String>,
+    picker: Option<(Entity<ModelPicker>, Subscription)>,
+    /// An ask closed the picker: the next draw gives the keys back to the box.
+    picker_yielded: bool,
+    chip_focus: FocusHandle,
+    attach_focus: [FocusHandle; 2],
+    place: Entity<Place>,
+    /// The engine's own context numbers (the ring); nothing until it reports.
+    status: StatusModel,
+    /// A read of the models is running.
+    reading: bool,
 }
 
 impl Drop for ConductorChat {
@@ -182,6 +201,20 @@ impl ConductorChat {
             notes: vec![],
             asks: asks::Queue::default(),
             run: None,
+            models: None,
+            pick: None,
+            effort: None,
+            picker: None,
+            picker_yielded: false,
+            chip_focus: cx.focus_handle().tab_stop(true),
+            attach_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            place: {
+                let place = cx.new(|_| Place::default());
+                cx.observe(&place, |_, _, cx| cx.notify()).detach();
+                place
+            },
+            status: StatusModel::default(),
+            reading: false,
         }
     }
 
@@ -206,7 +239,203 @@ impl ConductorChat {
     /// The setting changed (the person turned Super Agent on): check again.
     pub fn recheck(&mut self, cx: &mut Context<Self>) {
         self.gate = model::gate(&self.env);
+        // the old list stays on screen until the new one is read
+        if self.models.is_some() {
+            self.read_models(cx);
+        }
         cx.notify();
+    }
+
+    /// Something was said, proposed or asked here: the home shows the conversation instead of the welcome page.
+    pub fn has_transcript(&self) -> bool {
+        self.transcript_len() > 0
+    }
+
+    pub fn transcript_len(&self) -> usize {
+        self.convo.items.len() + self.cards.len() + self.asks.all().len()
+    }
+
+    // ------------------------------------------------------------------------------------------ the model chip
+
+    fn read_models(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.reading, true) {
+            return;
+        }
+        let (env, ws) = (self.env.clone(), self.workspace.clone());
+        let job = cx.background_spawn(async move { model::models(&env, &ws) });
+        cx.spawn(async move |this, cx| {
+            let m = job.await;
+            this.update(cx, |c, cx| {
+                c.reading = false;
+                c.models = Some(m);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// A started chat shows its engine's model and levels; before that, the pick or the configured model.
+    fn picker_data(&self) -> model_picker::Data {
+        let engine = self.live.as_ref().and_then(Live::engine);
+        let (mut choices, configured) = self.models.clone().unwrap_or_default();
+        let selected = match engine {
+            Some(e) => sanitize_for_display(&e.label),
+            None => self.pick.clone().unwrap_or(configured),
+        };
+        if let Some(e) = engine {
+            let tiers = e
+                .effort_tiers
+                .iter()
+                .map(|t| sanitize_for_display(t))
+                .collect();
+            match choices.iter_mut().find(|c| c.value == selected) {
+                Some(c) => c.tiers = tiers,
+                None => choices.insert(
+                    0,
+                    ModelChoice {
+                        value: selected.clone(),
+                        tiers,
+                        window: None,
+                    },
+                ),
+            }
+        }
+        let locked = if engine.is_some() {
+            Some("The model is fixed once this chat has started.".into())
+        } else {
+            (self.phase == Phase::Starting).then(|| "The chat is starting.".into())
+        };
+        model_picker::Data {
+            choices,
+            selected,
+            effort: self.effort.clone(),
+            locked,
+        }
+    }
+
+    /// A permission ask waits (its modal may have been closed with Esc: it is still undecided).
+    fn ask_pending(&self) -> bool {
+        !self.asks.all().is_empty()
+    }
+
+    /// No popover of the composer stays while an ask waits.
+    fn yield_to_ask(&mut self) {
+        if self.ask_pending() && self.picker.take().is_some() {
+            self.picker_yielded = true;
+        }
+    }
+
+    fn toggle_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.is_some() {
+            return self.close_picker(window, cx);
+        }
+        if self.ask_pending() {
+            return;
+        }
+        let data = self.picker_data();
+        let p = cx.new(|cx| ModelPicker::new(data, cx));
+        let sub = cx.subscribe_in(&p, window, |this, _, ev: &PickerEvent, window, cx| {
+            match ev {
+                PickerEvent::Model(m) => {
+                    this.pick = Some(m.clone());
+                    this.notice = None;
+                }
+                PickerEvent::Effort(e) => this.set_effort(e.clone()),
+                PickerEvent::Close => this.close_picker(window, cx),
+            }
+            cx.notify();
+        });
+        window.focus(&p.focus_handle(cx), cx);
+        self.picker = Some((p, sub));
+        cx.notify();
+    }
+
+    fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker = None;
+        window.focus(&self.composer.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// `(used, window)` of the context ring: the engine's numbers once it reports them; before that nothing is
+    /// used, in the window of the engine or of the model a start would use. A window of 0 is unknown.
+    fn context_numbers(&self, data: &model_picker::Data) -> (u64, u64) {
+        let (used, window) = self.status.context.numbers();
+        if window > 0 {
+            return (used, window);
+        }
+        let engine = self.live.as_ref().and_then(Live::engine);
+        let known = engine.and_then(|e| e.context_window).or_else(|| {
+            let c = data.choices.iter().find(|c| c.value == data.selected)?;
+            c.window
+        });
+        (used, known.unwrap_or(0))
+    }
+
+    // ------------------------------------------------------------------------------------------ attaching
+
+    /// The attach button: the native picker, then [`Self::attach_paths`].
+    fn attach(&mut self, folders: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ask_pending() {
+            return;
+        }
+        let mixed = cx.can_select_mixed_files_and_dirs();
+        let rx = cx.prompt_for_paths(composer::prompt_options(mixed, folders));
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                this.update_in(cx, |c, window, cx| c.attach_paths(&paths, window, cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Files and folders become `@` mentions in the box (this chat sends text only: no images). The rules are the
+    /// engine's once it runs, else those it would load for this folder; what they refuse is said under the box.
+    fn attach_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        let (mut mentions, mut refused) = (vec![], vec![]);
+        for p in paths {
+            let r = if composer::is_image(p) {
+                Err("this chat takes no images; attach them in a session".into())
+            } else if let Some(e) = self.live.as_ref().and_then(Live::engine) {
+                e.mention_path(p)
+            } else {
+                composer::mention_before_start(&self.env, &self.workspace, p)
+            };
+            match r {
+                Ok(m) => mentions.push(m),
+                Err(why) => refused.push(composer::refusal(p, &why)),
+            }
+        }
+        self.notice = (!refused.is_empty()).then(|| refused.join("; "));
+        if !mentions.is_empty() {
+            let (value, cursor) = {
+                let s = self.composer.read(cx);
+                (s.value().to_string(), s.cursor())
+            };
+            let (value, cursor) = composer::insert(&value, cursor, &mentions);
+            self.composer.update(cx, |s, cx| {
+                s.set_value(value, window, cx);
+                s.set_selected_range(cursor..cursor, cx);
+            });
+        }
+        window.focus(&self.composer.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// The TUI's `/effort`: kept for the next start (`state.json`) and applied to the running engine.
+    fn set_effort(&mut self, effort: Option<String>) {
+        self.effort = effort;
+        let saved = synthesis_app::homes(&self.env).and_then(|h| {
+            synthesis_config::save_effort(&h.synthesis, self.effort.as_deref())
+                .map_err(|e| e.to_string())
+        });
+        if let Err(e) = saved {
+            self.notice = Some(format!("Effort not saved: {}", sanitize_for_display(&e)));
+        }
+        if let Some(e) = self.live.as_ref().and_then(Live::engine) {
+            e.set_effort(self.effort.clone());
+        }
     }
 
     // ------------------------------------------------------------------------------------------ sending
@@ -256,9 +485,10 @@ impl ConductorChat {
         self.phase = Phase::Starting;
         let (tx, rx) = futures::channel::oneshot::channel();
         let (env, ws, port) = (self.env.clone(), self.workspace.clone(), self.port.clone());
+        let pick = self.pick.clone();
         std::thread::spawn(move || {
             // nobody waiting any more: the engine is dropped here, and `Live` closes it
-            let _ = tx.send(glue::start(&env, &ws, port));
+            let _ = tx.send(glue::start(&env, &ws, port, pick));
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(r) = rx.await else { return };
@@ -280,6 +510,11 @@ impl ConductorChat {
                 self.notes = s.notes.iter().map(|n| sanitize_for_display(n)).collect();
                 self.live = Some(s.live);
                 self.phase = Phase::Ready;
+                if let (Some(_), Some(e)) =
+                    (&self.effort, self.live.as_ref().and_then(Live::engine))
+                {
+                    e.set_effort(self.effort.clone());
+                }
                 let mut rx = s.rx;
                 cx.spawn(async move |this, cx| {
                     while let Some(m) = rx.next().await {
@@ -302,7 +537,10 @@ impl ConductorChat {
 
     fn on_msg(&mut self, m: UiMsg, cx: &mut Context<Self>) {
         match m {
-            UiMsg::Event(e) => self.convo.apply(&e),
+            UiMsg::Event(e) => {
+                self.status.apply(&e, crate::live::now_ms());
+                self.convo.apply(&e)
+            }
             UiMsg::TaskDone(Err(e)) => self.notice = Some(sanitize_for_display(&e)),
             // queued: the modal, a card and a Needs-you row show it until the person answers (or the chat closes)
             UiMsg::Approval(a) => {
@@ -311,6 +549,8 @@ impl ConductorChat {
                 {
                     e.answer(&a.id, Choice::Deny);
                 }
+                // nothing stays open over the ask's modal
+                self.yield_to_ask();
             }
             UiMsg::Withdraw(id) => self.asks.withdraw(&id),
             UiMsg::Input(a) => {
@@ -677,16 +917,57 @@ impl ConductorChat {
                 cx.listener(|this, _, window, cx| this.submit(window, cx)),
             )
         };
+        let me = cx.entity().downgrade();
+        let data = self.picker_data();
+        let (used, window_tokens) = self.context_numbers(&data);
+        let action = div()
+            .flex()
+            .items_center()
+            .gap(px(t::S3))
+            .children(chathost::ctx::gauge(used, window_tokens).map(|g| chathost::ctx::ring(&g)))
+            .child(action)
+            .into_any_element();
+        let weak = cx.entity().downgrade();
+        let attach = composer::attach_buttons(
+            &self.attach_focus,
+            window,
+            cx,
+            Rc::new(move |folders, window, cx| {
+                weak.update(cx, |c, cx| c.attach(folders, window, cx)).ok();
+            }),
+        );
+        let model_chip = model_picker::chip(
+            "sa-chat-model",
+            data.chip(),
+            &self.chip_focus,
+            self.picker.as_ref().map(|p| p.0.clone()),
+            window,
+            move |window, cx| {
+                me.update(cx, |t, cx| t.toggle_picker(window, cx)).ok();
+            },
+        );
+        // where this chat works; it is the window's folder and cannot be changed here
+        let folder = self.workspace.display().to_string();
+        let place = composer::place_row(
+            "This computer".into(),
+            &folder,
+            self.place.read(cx).branch(),
+        );
+        let mut left =
+            vec![chathost::pill("sa-chat-chip", "super-agent", "Super-Agent").into_any_element()];
+        left.extend(attach);
+        left.push(model_chip);
         div()
             .flex()
             .flex_col()
             .gap(px(t::S2))
+            .child(place)
             .child(chathost::composer_card(
                 Textarea::new(&self.composer)
                     .appearance(false)
                     .bordered(false)
                     .into_any_element(),
-                vec![chathost::pill("sa-chat-chip", "Super-Agent").into_any_element()],
+                left,
                 action,
                 focused,
             ))
@@ -755,6 +1036,19 @@ impl Render for ConductorChat {
                 .entry(s.card.id.clone())
                 .or_insert_with(|| std::array::from_fn(|_| cx.focus_handle().tab_stop(true)));
         }
+        let folder = self.workspace.clone();
+        self.place.update(cx, |p, cx| p.follow(Some(folder), cx));
+        if self.gate == Gate::Ready && self.models.is_none() {
+            self.read_models(cx);
+        }
+        self.yield_to_ask();
+        if std::mem::take(&mut self.picker_yielded) {
+            window.focus(&self.composer.focus_handle(cx), cx);
+        }
+        if let Some((p, _)) = &self.picker {
+            let (p, data) = (p.clone(), self.picker_data());
+            p.update(cx, |p, cx| p.set(data, cx));
+        }
         let body = if self.gate == Gate::Ready {
             // the Run gate must see this chat move (a new row, a new ask, a resize) and cancel a pending confirm
             if let Some(r) = &self.run {
@@ -786,7 +1080,10 @@ impl Render for ConductorChat {
             .debug_selector(|| "sa-chat".to_string())
             .flex()
             .flex_col()
-            .child(kit::section_header("sa-chat-head", "Conversation", None))
+            .children(
+                self.has_transcript()
+                    .then(|| kit::section_header("sa-chat-head", "Conversation", None)),
+            )
             .child(body)
     }
 }

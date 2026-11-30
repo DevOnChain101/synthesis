@@ -7630,6 +7630,7 @@ dependencies = [
  "synthesis-cli-ui-base",
  "synthesis-cli-ui-render",
  "synthesis-config",
+ "synthesis-context",
  "synthesis-core",
  "synthesis-desktop",
  "synthesis-events",

@@ -107,6 +107,8 @@ gpui-pre-apple = { version = "=0.3.10", features = ["runtime_shaders"] }
 embed-resource = "3"
 
 [dev-dependencies]
+# the attach rules are checked against the engine's own mention expansion
+synthesis-context = { path = "../../crates/synthesis-context" }
 # the mock credential store of the saved-key tests
 keyring-core = "1.1.0"
 # bounds assertions (`VisualTestContext::debug_bounds`) for the layout tests

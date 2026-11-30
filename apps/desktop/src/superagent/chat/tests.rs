@@ -495,7 +495,7 @@ fn start_checks_the_gate_again_and_refuses_when_super_agent_is_off() {
         ("HOME", h.to_str().unwrap()),
         ("SYNT_HOME", h.to_str().unwrap()),
     ]);
-    let e = glue::start(&env, &h, Arc::new(glue::NoPort))
+    let e = glue::start(&env, &h, Arc::new(glue::NoPort), None)
         .err()
         .expect("refused");
     // the refusal is whichever the gate gives on this OS (native Windows: unavailable, elsewhere: off)
@@ -623,7 +623,7 @@ fn start_with_the_setting_on_and_no_model_fails_with_a_reason() {
     if model::gate(&env) != Gate::Ready {
         return; // native Windows
     }
-    let e = glue::start(&env, &h, Arc::new(glue::NoPort))
+    let e = glue::start(&env, &h, Arc::new(glue::NoPort), None)
         .err()
         .expect("no model, no engine");
     assert!(!model::explain(&e).is_empty(), "{e}");
@@ -919,4 +919,235 @@ fn the_run_gate_sees_this_chat_move_and_its_own_turn_must_be_still() {
     let src = include_str!("mod.rs");
     assert!(src.contains(".embed_note_shape(") && src.contains("self.asks.all().len()"));
     assert!(src.contains("embed_blocks_in(") && src.contains("!self.convo.running"));
+}
+
+// ------------------------------------------------------------------------------------------ the model chip
+
+#[gpui::test]
+fn the_model_chip_picks_a_model_and_an_effort_by_keyboard_before_the_chat_starts(
+    cx: &mut TestAppContext,
+) {
+    use crate::superagent::model_picker::ModelChoice;
+    cx.update(gpui_component::init);
+    let dir = tempfile::tempdir().unwrap();
+    let synt = dir.path().join(".synt");
+    std::fs::create_dir_all(&synt).unwrap();
+    let env = Env::from_pairs([
+        ("HOME", dir.path().to_str().unwrap()),
+        ("SYNT_HOME", synt.to_str().unwrap()),
+    ]);
+    let (chat, v) = cx.add_window_view(|window, cx| {
+        let mut c = ConductorChat::new(env, PathBuf::from("/"), None, window, cx);
+        c.gate = Gate::Ready;
+        let m = |v: &str, t: &[&str]| ModelChoice {
+            value: v.into(),
+            tiers: t.iter().map(|t| t.to_string()).collect(),
+            window: None,
+        };
+        c.models = Some((
+            vec![m("p/a", &["low", "high"]), m("p/b", &[])],
+            "p/a".into(),
+        ));
+        c
+    });
+    v.simulate_resize(size(px(900.), px(900.)));
+    v.run_until_parked();
+    assert!(!chat.read_with(v, |c, _| c.has_transcript()));
+    assert!(v.debug_bounds("sa-chat-head").is_none(), "nothing said yet");
+    assert!(v.debug_bounds("sa-chat-scope").is_some());
+    assert!(v.debug_bounds("sa-chat-folder").is_some());
+    let click = |v: &mut VisualTestContext, id: &'static str| {
+        let at = v.debug_bounds(id).unwrap().center();
+        v.simulate_click(at, Modifiers::none());
+        v.run_until_parked();
+    };
+    click(v, "sa-chat-model");
+    assert!(v.debug_bounds("sa-model-picker").is_some());
+    assert!(v.debug_bounds("sa-model-check-0").is_some());
+    // Right steps the effort (auto, low), saved as `/effort` saves it
+    v.simulate_keystrokes("right");
+    v.run_until_parked();
+    assert_eq!(
+        chat.read_with(v, |c, _| c.effort.clone()).as_deref(),
+        Some("low")
+    );
+    assert_eq!(
+        synthesis_config::load_state(&synt).effort.as_deref(),
+        Some("low")
+    );
+    v.simulate_keystrokes("escape");
+    v.run_until_parked();
+    assert!(v.debug_bounds("sa-model-picker").is_none());
+    // the closed picker gives the keys back to the composer
+    v.simulate_keystrokes("2");
+    v.run_until_parked();
+    assert_eq!(
+        chat.read_with(v, |c, cx| c.composer.read(cx).value().to_string()),
+        "2"
+    );
+    click(v, "sa-chat-model");
+    v.simulate_keystrokes("down enter");
+    v.run_until_parked();
+    assert!(v.debug_bounds("sa-model-picker").is_none());
+    assert_eq!(
+        chat.read_with(v, |c, _| c.pick.clone()).as_deref(),
+        Some("p/b")
+    );
+    // a model without levels: no control, and the chip claims none
+    click(v, "sa-chat-model");
+    assert!(v.debug_bounds("sa-effort-none").is_some());
+    assert!(v.debug_bounds("sa-effort-0").is_none());
+    assert_eq!(chat.read_with(v, |c, _| c.picker_data().chip()), "p/b");
+    // a click outside closes it
+    v.simulate_click(gpui::point(px(890.), px(890.)), Modifiers::none());
+    v.run_until_parked();
+    assert!(v.debug_bounds("sa-model-picker").is_none());
+}
+
+#[gpui::test]
+fn a_chat_that_is_starting_keeps_its_model_and_one_with_words_has_a_transcript(
+    cx: &mut TestAppContext,
+) {
+    let (r, v) = mount(cx, Confirm::All);
+    r.chat.update(v, |c, _| c.phase = Phase::Starting);
+    let data = r.chat.read_with(v, |c, _| c.picker_data());
+    assert_eq!(data.locked.as_deref(), Some("The chat is starting."));
+    propose(&r, "run the tests");
+    refresh(&r, v);
+    assert!(r.chat.read_with(v, |c, _| c.has_transcript()));
+    assert!(v.debug_bounds("sa-chat-head").is_some());
+}
+
+// ------------------------------------------------------------------------------------------ attach, ring, place
+
+#[gpui::test]
+fn attach_writes_mentions_by_the_engines_rules_and_the_ring_and_branch_show_what_is_known(
+    cx: &mut TestAppContext,
+) {
+    use crate::superagent::model_picker::ModelChoice;
+    cx.update(gpui_component::init);
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+    let base = synthesis_core::canonicalize(dir.path()).unwrap();
+    let (synt, ws) = (base.join(".synt"), base.join("proj"));
+    std::fs::create_dir_all(&synt).unwrap();
+    std::fs::create_dir_all(ws.join("docs")).unwrap();
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    std::fs::write(ws.join(".git/HEAD"), "ref: refs/heads/topic\n").unwrap();
+    for f in ["a.md", ".env", "shot.png"] {
+        std::fs::write(ws.join(f), "x").unwrap();
+    }
+    let env = Env::from_pairs([
+        ("HOME", base.to_str().unwrap()),
+        ("SYNT_HOME", synt.to_str().unwrap()),
+    ]);
+    let folder = ws.clone();
+    let (chat, v) = cx.add_window_view(|window, cx| {
+        let mut c = ConductorChat::new(env, folder, None, window, cx);
+        c.gate = Gate::Ready;
+        c.models = Some((vec![ModelChoice::default()], "p/a".into()));
+        c
+    });
+    v.simulate_resize(size(px(900.), px(900.)));
+    v.run_until_parked();
+    assert!(v.debug_bounds("sa-chat-scope").is_some());
+    assert!(v.debug_bounds("sa-chat-folder").is_some());
+    assert!(v.debug_bounds("sa-chat-branch").is_some());
+    assert!(
+        v.debug_bounds("sa-chat-ctx").is_none(),
+        "the window is unknown: no ring, no invented number"
+    );
+    chat.update(v, |c, cx| {
+        let m = ModelChoice {
+            value: "p/a".into(),
+            window: Some(200_000),
+            ..Default::default()
+        };
+        c.models = Some((vec![m], "p/a".into()));
+        cx.notify();
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("sa-chat-ctx").is_some());
+    assert_eq!(
+        chat.read_with(v, |c, _| c.context_numbers(&c.picker_data())),
+        (0, 200_000)
+    );
+    // the button is before the model chip, and its picker asks for files and folders
+    let (attach, model) = (
+        v.debug_bounds("sa-attach").unwrap(),
+        v.debug_bounds("sa-chat-model").unwrap(),
+    );
+    assert!(attach.right() <= model.left());
+    v.simulate_click(attach.center(), Modifiers::none());
+    v.run_until_parked();
+    assert!(v.cx.did_prompt_for_paths());
+    let picked = [
+        ws.join("a.md"),
+        ws.join("docs"),
+        ws.join(".env"),
+        ws.join("shot.png"),
+    ];
+    v.cx.simulate_path_prompt_response(|o| {
+        assert!(o.files && o.directories && o.multiple);
+        Some(picked.to_vec())
+    });
+    v.run_until_parked();
+    chat.read_with(v, |c, cx| {
+        assert_eq!(c.composer.read(cx).value().as_ref(), "@a.md @docs/ ");
+        let why = c.notice.clone().unwrap();
+        assert!(why.contains(".env: a secret file"), "{why}");
+        assert!(why.contains("shot.png: this chat takes no images"), "{why}");
+    });
+    assert!(v.debug_bounds("sa-chat-hint").is_some(), "said on screen");
+    // the keyboard opens the same picker; cancelling changes nothing
+    chat.update_in(v, |c, window, cx| {
+        window.focus(&c.attach_focus[0], cx);
+    });
+    v.simulate_keystrokes("enter");
+    v.run_until_parked();
+    v.cx.simulate_path_prompt_response(|_| None);
+    v.run_until_parked();
+    assert_eq!(
+        chat.read_with(v, |c, cx| c.composer.read(cx).value().to_string()),
+        "@a.md @docs/ "
+    );
+}
+
+#[gpui::test]
+fn an_ask_closes_the_picker_and_nothing_opens_over_it(cx: &mut TestAppContext) {
+    use crate::superagent::model_picker::ModelChoice;
+    let (r, v) = mount(cx, Confirm::All);
+    r.chat.update(v, |c, cx| {
+        c.models = Some((vec![ModelChoice::default()], "p/a".into()));
+        cx.notify();
+    });
+    v.run_until_parked();
+    let click = |v: &mut VisualTestContext, id: &'static str| {
+        let at = v.debug_bounds(id).unwrap().center();
+        v.simulate_click(at, Modifiers::none());
+        v.run_until_parked();
+    };
+    click(v, "sa-chat-model");
+    assert!(v.debug_bounds("sa-model-picker").is_some());
+    r.chat.update(v, |c, cx| {
+        c.on_msg(UiMsg::Approval(Box::new(ask("a1"))), cx)
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("sa-model-picker").is_none());
+    r.chat.update_in(v, |c, window, cx| {
+        assert!(c.composer.focus_handle(cx).is_focused(window), "keys left");
+    });
+    // neither the chip (pointer or keyboard) nor the attach button opens anything, the modal closed or not
+    r.chat.update_in(v, |c, window, cx| {
+        c.toggle_picker(window, cx);
+        c.dismiss_modal(cx);
+        c.attach(false, window, cx);
+    });
+    v.run_until_parked();
+    click(v, "sa-chat-model");
+    assert!(v.debug_bounds("sa-model-picker").is_none());
+    assert!(!v.cx.did_prompt_for_paths());
+    v.simulate_keystrokes("down enter");
+    v.run_until_parked();
+    assert_eq!(r.chat.read_with(v, |c, _| c.asks.all().len()), 1);
 }

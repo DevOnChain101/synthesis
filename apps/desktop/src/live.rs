@@ -2501,7 +2501,7 @@ impl Live {
     }
 
     /// `/effort [tier|auto]`; no argument steps through auto, then the model's tiers.
-    fn set_effort(&mut self, arg: &str) {
+    pub(crate) fn set_effort(&mut self, arg: &str) {
         let Some(e) = self.engine.clone() else { return };
         let tiers = e.effort_tiers.clone();
         if tiers.is_empty() {
@@ -2685,6 +2685,8 @@ impl Live {
                 rows.push(ModelRow {
                     value: m.clone(),
                     detail: crate::models::detail(None, None),
+                    effort_tiers: vec![],
+                    context_window: None,
                 });
             }
         }
@@ -2695,6 +2697,8 @@ impl Live {
                 ModelRow {
                     value: e.label.clone(),
                     detail: crate::models::detail(None, None),
+                    effort_tiers: vec![],
+                    context_window: None,
                 },
             );
         }

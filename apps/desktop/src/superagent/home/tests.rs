@@ -311,6 +311,170 @@ fn the_conversation_slot_is_there_when_the_home_is_empty(cx: &mut TestAppContext
     );
 }
 
+fn usage() -> synthesis_view::welcome::UsageData {
+    let mut b = synthesis_view::welcome::Builder::new(0);
+    let ts = SAMPLE_NOW / 1000;
+    for (session, folder, ago) in [("a", "/w/one", 0), ("b", "/w/two", 40)] {
+        for (kind, payload) in [
+            ("user.message", None),
+            ("turn.started", Some(r#"{"model":"m","provider":"p"}"#)),
+            (
+                "turn.completed",
+                Some(r#"{"usage":{"input_tokens":10,"output_tokens":5}}"#),
+            ),
+        ] {
+            b.push(&synthesis_session::UsageEvent {
+                session,
+                workspace: folder,
+                ts_s: Some(ts - ago * 86_400),
+                kind,
+                agent: None,
+                payload,
+            });
+        }
+    }
+    b.finish()
+}
+
+fn welcome_with(
+    cx: &mut TestAppContext,
+    data: Option<synthesis_view::welcome::UsageData>,
+) -> (Entity<HomeView>, &mut VisualTestContext) {
+    let (h, o, v) = open(cx);
+    o.update(v, |o, cx| {
+        o.state.set_screen(Screen::Ready);
+        o.state.items.clear();
+        cx.notify();
+    });
+    h.update(v, |h, cx| {
+        h.welcome.set_data(data);
+        cx.notify();
+    });
+    v.run_until_parked();
+    (h, v)
+}
+
+#[gpui::test]
+fn the_welcome_page_shows_only_the_figures_the_store_has(cx: &mut TestAppContext) {
+    let (h, v) = welcome_with(cx, Some(usage()));
+    for id in [
+        "home-greeting",
+        "sa-usage-sessions",
+        "sa-usage-messages",
+        "sa-usage-tokens",
+        "sa-usage-days",
+        "sa-usage-favourite",
+        "sa-usage-heatmap",
+        "sa-usage-foot",
+        "home-kind-0",
+    ] {
+        assert!(v.debug_bounds(id).is_some(), "{id}");
+    }
+    assert!(
+        v.debug_bounds("sa-usage-cache").is_none(),
+        "cache use was never reported"
+    );
+    // the controls by keyboard
+    h.update(v, |h, cx| {
+        assert!(h.card_control_key(0, "right", cx));
+        assert!(h.card_control_key(2, "right", cx));
+        assert!(h.card_control_key(1, "down", cx));
+        assert!(h.card_control_key(1, "enter", cx));
+        assert!(!h.card_control_key(0, "x", cx));
+    });
+    v.run_until_parked();
+    h.read_with(v, |h, _| {
+        assert_eq!(
+            (h.welcome.tab, h.welcome.range, h.welcome.menu),
+            (1, 1, true)
+        );
+        assert_eq!(h.welcome.workspace.as_deref(), Some("/w/one"));
+    });
+    assert!(v.debug_bounds("sa-usage-model-0").is_some());
+    assert!(v.debug_bounds("sa-usage-ws-2").is_some());
+    h.update(v, |h, cx| h.card_control_key(1, "escape", cx));
+    v.run_until_parked();
+    assert!(v.debug_bounds("sa-usage-ws-0").is_none());
+    // and by pointer
+    let at = v.debug_bounds("sa-usage-tabs-seg-0").unwrap().center();
+    v.simulate_click(at, Modifiers::default());
+    v.run_until_parked();
+    assert!(v.debug_bounds("sa-usage-heatmap").is_some());
+    let at = v.debug_bounds("sa-usage-workspace").unwrap().center();
+    v.simulate_click(at, Modifiers::default());
+    v.run_until_parked();
+    assert!(v.debug_bounds("sa-usage-ws-0").is_some());
+    v.simulate_click(at, Modifiers::default());
+    v.run_until_parked();
+    assert!(
+        v.debug_bounds("sa-usage-ws-0").is_none(),
+        "the button closes it"
+    );
+}
+
+#[gpui::test]
+fn an_empty_store_says_so_and_an_unreadable_one_hides_the_card(cx: &mut TestAppContext) {
+    let (h, v) = welcome_with(cx, Some(Default::default()));
+    assert!(v.debug_bounds("sa-usage-empty").is_some());
+    assert!(v.debug_bounds("sa-usage-sessions").is_none());
+    h.update(v, |h, cx| {
+        h.welcome.set_data(None);
+        cx.notify();
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("sa-usage").is_none());
+    assert!(v.debug_bounds("home-greeting").is_some());
+}
+
+#[gpui::test]
+fn the_usage_is_read_off_the_page_from_the_store_of_the_home(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("synt.db"), "this is no database").unwrap();
+    let (h, o, v) = open(cx);
+    let path = dir.path().to_path_buf();
+    // not the welcome page: nothing is read
+    h.update(v, |h, cx| {
+        h.welcome.home = Some(path);
+        cx.notify();
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("sa-usage").is_none());
+    assert!(
+        v.debug_bounds("home-needs-sec").is_some(),
+        "the queue stays"
+    );
+    o.update(v, |o, cx| {
+        o.state.items.clear();
+        cx.notify();
+    });
+    v.run_until_parked();
+    assert!(
+        v.debug_bounds("sa-usage").is_none(),
+        "a damaged store hides the card"
+    );
+    assert!(v.debug_bounds("home-greeting").is_some());
+}
+
+#[gpui::test]
+fn a_started_conversation_replaces_the_welcome_page(cx: &mut TestAppContext) {
+    let (h, v) = welcome_with(cx, Some(usage()));
+    h.update(v, |h, cx| h.set_chat_rows(2, cx));
+    v.run_until_parked();
+    assert!(v.debug_bounds("home-empty").is_none());
+    assert!(v.debug_bounds("home-needs-sec").is_none());
+    assert!(v.debug_bounds("home-conversation").is_some());
+    assert!(!press(v, &h, "2", Modifiers::default()), "no kinds here");
+}
+
+#[test]
+fn workspaces_with_one_name_are_told_apart() {
+    let roots = ["/a/api", "/b/api", "/c/web"].map(String::from);
+    assert_eq!(
+        super::welcome::workspace_labels(&roots),
+        ["a/api", "b/api", "web"]
+    );
+}
+
 #[gpui::test]
 fn the_queue_makes_one_row_per_decision_with_tier_blocks_and_real_age(cx: &mut TestAppContext) {
     let (h, o, v) = open(cx);
@@ -382,4 +546,52 @@ fn a_row_to_confirm_is_never_folded_behind_show_more(cx: &mut TestAppContext) {
     v.run_until_parked();
     assert!(v.debug_bounds("home-need-6").is_some());
     assert!(v.debug_bounds("home-more").is_none());
+}
+
+#[test]
+fn the_queues_gaps_and_records_keep_the_welcome_page_away() {
+    assert!(Model::default().is_empty());
+    let gap = Model {
+        gaps: Some("1 outcome could not be read".into()),
+        ..Model::default()
+    };
+    assert!(!gap.is_empty());
+    let st = {
+        let mut st = sample::state();
+        st.queue = Some(sample::queue());
+        st
+    };
+    let m = data::build(&st, vec![], SAMPLE_NOW);
+    let only_records = Model {
+        lapsed: m.lapsed,
+        ..Model::default()
+    };
+    assert!(!only_records.is_empty());
+}
+
+#[test]
+fn a_model_name_is_cut_for_the_card() {
+    let long = format!("p/{}", "x".repeat(5000));
+    let l = super::welcome::model_label(&long);
+    assert_eq!(l.chars().count(), 81);
+    assert!(l.ends_with('\u{2026}'));
+    assert_eq!(super::welcome::model_label("p/m"), "p/m");
+}
+
+#[gpui::test]
+fn the_workspace_menu_goes_when_something_waits_for_the_person(cx: &mut TestAppContext) {
+    let (h, v) = welcome_with(cx, Some(usage()));
+    h.update(v, |h, cx| h.card_control_key(1, "enter", cx));
+    v.run_until_parked();
+    assert!(v.debug_bounds("sa-usage-ws-0").is_some());
+    let o = h.read_with(v, |h, _| h.outcomes.clone());
+    o.update(v, |o, cx| {
+        o.set_chat_asks(
+            vec![("ask:1".into(), "Super-Agent: Bash needs permission".into())],
+            cx,
+        )
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("sa-usage-ws-0").is_none());
+    assert!(!h.read_with(v, |h, _| h.welcome.menu));
 }

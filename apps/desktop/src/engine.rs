@@ -1012,6 +1012,25 @@ impl Engine {
         Ok(real)
     }
 
+    /// The `@` mention of a picked file or folder, under this session's own workspace and read-deny rules.
+    pub fn mention_path(&self, p: &Path) -> Result<String, String> {
+        if self.remote.is_some() {
+            return Err("not available for a WSL session; type the @path in the message".into());
+        }
+        let live = self.live()?;
+        let denied = |real: &Path| {
+            lock(&live.harness.permissions())
+                .check(
+                    "Read",
+                    &json!({ "file_path": real }),
+                    Mode::BypassPermissions,
+                )
+                .decision
+                == synthesis_permissions::Decision::Deny
+        };
+        crate::superagent::composer::mention(&live.host.workspace, &denied, p)
+    }
+
     /// `/clear`: the next task starts without the earlier conversation.
     pub fn clear_history(self: &Arc<Self>) {
         match (self.live(), &self.remote) {

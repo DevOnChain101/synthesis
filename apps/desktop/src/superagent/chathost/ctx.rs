@@ -1,6 +1,6 @@
 //! The context-window ring of the composer footer: how much of the model's window the session uses. The numbers
 //! are the TUI's own (`status.context.numbers()`); this file is the pure part (fraction, level, tooltip) and the
-//! ring itself. The home chat has no usage data and draws none.
+//! ring itself. Both composers draw it whenever the window is known.
 
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, Hsla, InteractiveElement as _, IntoElement as _,
@@ -47,12 +47,16 @@ pub(crate) fn gauge(used: u64, window: u64) -> Option<Gauge> {
     Some(Gauge {
         frac: (pct / 100.).clamp(0., 1.) as f32,
         level,
-        tip: format!(
-            "{}% of context used ({} / {} tokens)",
-            pct.round() as u64,
-            tok(used),
-            tok(window)
-        ),
+        tip: if used == 0 {
+            format!("No context used yet (window {} tokens)", tok(window))
+        } else {
+            format!(
+                "{}% of context used ({} / {} tokens)",
+                pct.round() as u64,
+                tok(used),
+                tok(window)
+            )
+        },
     })
 }
 
@@ -132,6 +136,8 @@ mod tests {
         let g = gauge(250_000, 200_000).unwrap();
         assert_eq!((g.frac, g.level), (1., Level::Crit));
         assert!(g.tip.starts_with("125%"));
-        assert_eq!(gauge(0, 200_000).unwrap().frac, 0.);
+        let g = gauge(0, 200_000).unwrap();
+        assert_eq!(g.frac, 0.);
+        assert_eq!(g.tip, "No context used yet (window 200k tokens)");
     }
 }

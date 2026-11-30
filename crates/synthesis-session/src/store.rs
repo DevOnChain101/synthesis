@@ -387,6 +387,19 @@ pub struct UsageDay {
     pub mcp: u64,
 }
 
+/// One row of [`Reader::for_each_usage_event`]. `payload` is only read for turn events.
+#[derive(Debug, Clone, Copy)]
+pub struct UsageEvent<'a> {
+    pub session: &'a str,
+    pub workspace: &'a str,
+    /// Seconds since 1970; `None`: the stored timestamp cannot be read.
+    pub ts_s: Option<i64>,
+    pub kind: &'a str,
+    /// `None`: the main agent.
+    pub agent: Option<&'a str>,
+    pub payload: Option<&'a str>,
+}
+
 /// `(id, status, reason, request)` of a task.
 pub type TaskRow = (String, String, Option<String>, String);
 
@@ -1376,6 +1389,11 @@ fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
     })
 }
 
+/// Column `i` when it is text.
+fn text_at<'a>(r: &'a rusqlite::Row<'_>, i: usize) -> rusqlite::Result<Option<&'a str>> {
+    Ok(r.get_ref(i)?.as_str().ok())
+}
+
 fn safe_rel(p: &str) -> Result<&Path> {
     let path = Path::new(p);
     if path.components().all(|c| matches!(c, Component::Normal(_))) {
@@ -1588,6 +1606,37 @@ impl Reader {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The person's messages and the model turns of every listed session (closed ones included, outcome workers
+    /// and control sessions not), streamed by session and sequence. A row that is not text where text is expected
+    /// is skipped.
+    pub fn for_each_usage_event(&self, mut f: impl FnMut(UsageEvent<'_>)) -> Result<()> {
+        let chat = cleanable_only(&self.conn, "s")?;
+        let mut st = self.conn.prepare(&format!(
+            "SELECT e.session_id, s.workspace_root, CAST(strftime('%s', e.ts) AS INTEGER), e.type, e.agent_id,
+               CASE WHEN e.type <> 'user.message' THEN e.payload END
+             FROM events e JOIN sessions s ON s.id = e.session_id
+             WHERE e.type IN ('user.message','turn.started','turn.completed'){chat}
+             ORDER BY e.session_id, e.seq"
+        ))?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let (Some(session), Some(workspace), Some(kind)) =
+                (text_at(r, 0)?, text_at(r, 1)?, text_at(r, 3)?)
+            else {
+                continue;
+            };
+            f(UsageEvent {
+                session,
+                workspace,
+                ts_s: r.get_ref(2)?.as_i64().ok(),
+                kind,
+                agent: text_at(r, 4)?,
+                payload: text_at(r, 5)?,
+            });
+        }
+        Ok(())
     }
 
     /// Events with `seq > from_cursor` in order, for replay and reconnect (`from_cursor` 0 = all).

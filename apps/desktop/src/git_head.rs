@@ -42,14 +42,27 @@ fn git_dir(dot_git: &Path) -> Option<PathBuf> {
         return None;
     }
     let text = read_small(dot_git)?;
-    let target = Path::new(text.lines().next()?.strip_prefix("gitdir:")?.trim());
+    let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    // a network share named by a file in a folder is never contacted
+    if target.starts_with("\\\\") || target.starts_with("//") {
+        return None;
+    }
     let dir = dot_git.parent()?.join(target);
     dir.join("HEAD").is_file().then_some(dir)
 }
 
+/// The start of a regular file: a link is not followed, and a FIFO or device is never opened (it would block).
 fn read_small(p: &Path) -> Option<String> {
     use std::io::Read;
-    let f = std::fs::File::open(p).ok()?;
+    if !std::fs::symlink_metadata(p).ok()?.is_file() {
+        return None;
+    }
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    // swapped between the check and the open: still no link followed, no block on a FIFO
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let f = open.open(p).ok()?;
     if !f.metadata().ok()?.is_file() {
         return None;
     }
@@ -91,6 +104,30 @@ mod tests {
         std::fs::create_dir_all(t.path().join("w")).unwrap();
         std::fs::write(t.path().join("w/.git"), "gitdir: ../real\n").unwrap();
         assert_eq!(branch_of(&t.path().join("w")).as_deref(), Some("wt"));
+    }
+
+    #[test]
+    fn a_network_gitdir_is_refused() {
+        for target in ["//host/share/repo", "\\\\host\\share\\repo"] {
+            let t = tempfile::tempdir().unwrap();
+            std::fs::write(t.path().join(".git"), format!("gitdir: {target}\n")).unwrap();
+            assert_eq!(branch_of(t.path()), None, "{target}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_head_is_not_followed_and_a_fifo_never_blocks() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join(".git")).unwrap();
+        std::fs::write(t.path().join("elsewhere"), "ref: refs/heads/stolen\n").unwrap();
+        let head = t.path().join(".git/HEAD");
+        std::os::unix::fs::symlink(t.path().join("elsewhere"), &head).unwrap();
+        assert_eq!(branch_of(t.path()), None);
+        std::fs::remove_file(&head).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&head).status();
+        assert!(made.is_ok_and(|s| s.success()));
+        assert_eq!(branch_of(t.path()), None);
     }
 
     #[test]

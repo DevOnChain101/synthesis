@@ -424,7 +424,50 @@ Our engine and security model stay as they are. The fork's terminal is **not** p
 **Needs you is part of the Super Agent home, not a separate tab, rail item or view.** The home is one frame, top to bottom: **Needs you** (count, rows, the inline decision card, "Answered, recorded"), **Running** (outcomes with progress, blocked-by notes, running sessions), **Finished**, then the **conversation** (the orchestrator chat with proposal cards) and its composer. The rail's Super Agent item carries the Needs you count; the title-bar badge keeps counting the same things.
 - Decision rows, the inline decision card and the fail-closed rules are the #167 rules as moved by S0 (nothing preselected, choose then send, brief shown before Send when lines are hidden, engagement guard). Only the place changes.
 - **Gated on approvals-concept A1/A4 (ship later):** the one-tap **recommended** button, **batch apply recommended** and **Undo**. The home ships **without them**: the view model hides them until the queue view model (A1) and the T1 assumption review with `resolve_many` (A4) exist. approvals-concept.md section 7.4 and A6 are amended accordingly.
-- Empty: the kind picker inline, nothing preselected. Error: a banner with Retry. Loading: skeleton rows.
+- Empty: the welcome page (5.5.1). Error: a banner with Retry. Loading: skeleton rows.
+
+#### 5.5.1 Welcome page (owner request 2026-11-29)
+
+Shown while the home holds nothing: no Needs you, Running or Finished row, no lapsed or answered record or queue gap, and nothing said in the orchestrator chat. The first row or message replaces it, so the queue is never covered. A session frame is unchanged. Super Agent tokens only: no gradient, art, mascot, price or quota.
+
+- **Greeting** "What next?" (no user name: the app has none).
+- **Usage card**: tabs Overview and Models, workspace filter (All workspaces or one folder), range All / 30 days / 7 days (calendar days, today included), footnote "Counts sessions saved on this machine". Controls are tab stops (Left/Right, Up/Down, Enter, Esc).
+- **Start**: the three kinds side by side (1, 2, 3 or a click; a refused kind says why), nothing preselected.
+- **Composer** at the bottom: the place chips and the composer of 5.5.3 with the model chip (5.5.2). The orchestrator chat cannot change folder and does not run in WSL mode. Plain home keys act only while the home itself holds the keyboard, never while text is typed.
+
+**Data** (`synthesis_view::welcome` over `Reader::for_each_usage_event`; nothing is estimated). Read off the UI thread when the page is first drawn, kept 60 s, never at start-up otherwise. Memory is per session x day x model. Outcome worker and control sessions are not counted (as in the session lists); closed sessions are. A home without `synt.db` is the empty state; a database that cannot be read hides the card.
+
+| Figure | Source |
+|---|---|
+| Sessions | sessions with a `user.message` or `turn.completed` in the selection (empty and imported-without-events sessions do not count) |
+| Messages | `user.message` plus `turn.completed` events |
+| Total tokens | input + output + cache read + cache write of `turn.completed.usage`; main and sub-agent share from the event's `agent_id` |
+| Active days | distinct local days with a counted event (one UTC offset for all days, read once; Windows: UTC, as the TUI's usage) |
+| Cache hit rate | cache read / (input + cache read + cache write); the tile is omitted when no reply reported cache use |
+| Favourite model | most replies (tokens break a tie) |
+| Heatmap | messages per day, 26 Monday weeks ending today, 4 neutral steps of the busiest day shown; follows the workspace filter, not the range |
+| Models tab | per `provider/model` of the turn's `turn.started`: replies, tokens, share of tokens, cache hit |
+
+Limits: calls that are not turns (compaction summaries, memory reflection, the auto judge) emit no `turn.completed` and are not counted; a reply after a provider failover counts for the model asked; WSL engine sessions live in the distro's store: in WSL mode the card is hidden (the host's store is not opened).
+
+#### 5.5.2 Model chip and picker
+
+Both the orchestrator composer and the session composer have a model chip ("model · effort"). Its popover lists the configured and discovered models (current one checked, each with the level it would use) over **Reasoning effort**: `auto` plus exactly the levels the model takes (`synt.json` `capabilities.effort_tiers`, else the model cache); none declared: no control. Up/Down, Enter or Space, Left/Right, Esc; a click outside closes.
+
+- Session frame: a model pick is `/model` (refused, rows locked, while a task runs); a level is `/effort`.
+- Orchestrator chat: a pick before the first message sets that chat's model for this window (not written to settings; default `synt.conductor.model`, else the user's default); once started the model is fixed. A level is saved like `/effort` (`state.json`) and applied to the running chat.
+
+#### 5.5.3 Composer chips, attach, context ring (owner request 2026-11-30)
+
+Both composers (orchestrator and session) have:
+- **Place chips** above the box, each with an icon, information only: scope ("This computer", or "WSL <distro>" for a WSL session), folder (full path in the tooltip), and the git branch when the folder is a work tree (`git_head`: `.git/HEAD` read off the UI thread, no `git` process; detached: short sha; read again on a draw after 5 s and when the folder changes; none for a WSL session).
+- **Footer chips** with an icon: Super-Agent (orchestrator), model, mode (session; the TUI's mode icons).
+- **Attach** in front of the model chip (tab stop, Enter, Space or click, tooltip): the native picker, files and folders in one where the platform can, else a file and a folder button. It writes the `@path` mention a person would type at the cursor (relative to the working folder; `@"..."` with spaces). Refused with a visible notice, nothing written: outside the working folders, secret files, read-deny rules, unreadable settings, names with hidden or control characters. A session attaches PNG and JPEG as images (the dropped-file path); the orchestrator chat sends text only and takes no images. A WSL session refuses (type the `@path`). Before the orchestrator chat starts, the check uses the folder with the user and managed settings (untrusted project); the engine applies its rules again when the mention is expanded.
+- **Context ring** before the send button whenever the window is known: the engine's `context.usage` numbers; before the first one an empty ring, "No context used yet". An unknown window draws no ring.
+
+A dialog and a composer popover never coexist (model picker, completion popup, workspace menu): a pending dialog or ask closes them, they do not open while one waits, and a key that finds both only closes the popover and resets the dialog (not engaged, nothing chosen, armed again). The attach button does nothing then; a line starting with `!` refuses attach.
+
+Open item (blocking for auto-eligibility, approvals.md 12a): text an `@` mention inlines into the orchestrator chat (typed or attached) does not mark the turn as tainted for its proposal cards.
 
 ### 5.6 New session and the session frame (owner decisions 2026-11-20 and 2026-11-21)
 
