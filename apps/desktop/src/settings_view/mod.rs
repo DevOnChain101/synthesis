@@ -3951,7 +3951,9 @@ mod tests {
         let home = c.home.clone();
         let (ent, v) = cx.add_window_view(|window, cx| SettingsView::new(window, cx, Ok(c), 0.));
         v.simulate_resize(size(px(1000.), px(900.)));
-        let secrets = Secrets::with_store(&home, Ok(keyring_core::mock::Store::new().unwrap()));
+        // no OS store, so that nothing (the doctor thread included) looks for an entry in the
+        // computer's own: the value goes to the consented file
+        let secrets = Secrets::with_store(&home, Err("test".into()));
         let act =
             |v: &mut VisualTestContext,
              f: &dyn Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>)| {
@@ -3973,6 +3975,8 @@ mod tests {
                 .update(cx, |st, cx| st.set_value(VALUE, w, cx));
             s.prov_save(w, cx);
         });
+        click(v, "key-consent-yes");
+        v.run_until_parked();
         assert_eq!(ent.read_with(v, |s, _| s.prov_error.clone()), None);
         let file = || std::fs::read_to_string(home.join("synt.json")).unwrap();
         assert!(file().contains("{secret:provider/gate/header/X-Gate}"));
