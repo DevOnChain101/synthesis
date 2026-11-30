@@ -506,6 +506,12 @@ one; rules of other files are listed under each list. A hand-written rule the ed
 approvals by hash, env passthrough. Acceptance: a stdio server with a pasted token starts and the token is masked in its tool output;
 changing the server command invalidates its saved values.
 
+**As built (slice 5).** The writers are `synthesis_app::mcp_cfg` (user `synt.json` `mcpServers` only; entries of other shapes can be
+turned off or removed, not edited), called by the desktop in process, so there is no new engine method and no MCP editor in WSL mode.
+Bindings and limits: `SECURITY.md` "MCP servers from Settings". `enabled: false` is now honoured in a `mcpServers` entry.
+`enableAllProjectMcpServers` stays read-only because the engine does not read it (4.4 asked for a switch). Not built: per-project
+(`projects.<path>`) editing, live status from a running session, the per-server network / writable / sandbox settings.
+
 **Slice 6: Hooks, verification checks, notify, worktree.** Security review: **yes** (commands). Acceptance: each command field
 needs confirm, is written atomically, runs in the next session; project hooks shown read-only.
 

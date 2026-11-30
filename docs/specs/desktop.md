@@ -471,8 +471,7 @@ appearance and has no backend key (the desktop owns it). The sections below are 
   is not an object is never overwritten, every other key and the key order stay). Checks, in order: known key, edit policy,
   managed lock (`SetError::Locked`), the kind (type, enum, range), a credential-shaped literal, then the loaders' own validators on the
   document about to be written. Errors name the key and never echo a refused secret. Returns the diagnostics after the write.
-- MCP servers are not in the store. Add and remove call `synthesis_app::mcp::{add_server, remove_server}`, the code `synt mcp add|remove`
-  runs (name check, URL/header/env/args credential guards, closed-schema validation, atomic 0600 write); `synt mcp` now calls them too.
+- MCP servers are not in the store: the desktop calls `synthesis_app::mcp_cfg` (the MCP section below), which uses the credential guards of `synt mcp add`.
 - The CLI `/config` still writes `synt.cli` through `persist_user_ui(home, "cli", ..)`; switching it was not zero-risk (it writes the whole subtree and the
   CLI would gain a dependency on this crate). The desktop reads and writes `synt.tui` (the TUI tab's own section; same keys, `UiSettings`).
 
@@ -516,11 +515,11 @@ also set it. Restart: a running session keeps the old value. Editable = the UI m
 | `hooks` | HOOKS | layered (project if trusted) | yes | no: hooks are commands run with your privileges; edit settings.json by hand |
 | `disableAllHooks` | HOOKS | layered (project if trusted) | yes | yes, after confirm: this also switches off hooks you rely on as safeguards |
 | `synt.mcp.toolSearch` | MCP | user file only | yes | yes |
-| `synt.mcp.env_passthrough` | MCP | user file only | yes | no: names of variables handed to stdio servers, secrets included; edit settings.json by hand |
-| `synt.mcp.servers` | MCP | user file only | yes | no: per-server write_tools/read_tools; read_tools weakens the guard, edit by hand |
-| `enabledMcpjsonServers` | MCP | layered (project if trusted) | yes | no: approving a project server lets a repository start a process; use --approve-mcp NAME@HASH |
-| `enableAllProjectMcpServers` | MCP | layered (project if trusted) | yes | no: lets any repository start processes; edit by hand |
-| `disabledMcpjsonServers` | MCP | layered (project may tighten) | yes | yes |
+| `synt.mcp.env_passthrough` | MCP | user file only | yes | list of variable names; adding asks |
+| `synt.mcp.servers` | MCP | user file only | yes | `read_tools` / `write_tools` edited per server in the MCP editor; weakening asks; the other keys by hand |
+| `enabledMcpjsonServers` | MCP | user and managed | yes | "Approve..." under Project servers (shows the exact definition, saved as `NAME@HASH`); remove to revoke |
+| `enableAllProjectMcpServers` | MCP | layered (project if trusted) | yes | no: the engine does not read it |
+| `disabledMcpjsonServers` | MCP | layered (project may tighten) | yes | yes; removing asks |
 | `synt.peers` | SUB-AGENTS | user file only | yes | no: messaging between sessions (off by default); edit settings.json by hand |
 | `synt.tui.logo` | INTERFACE | user file only | no | yes |
 | `synt.tui.show_thinking` | INTERFACE | user file only | no | yes |
@@ -536,9 +535,14 @@ also set it. Restart: a running session keeps the old value. Editable = the UI m
 | `synt.tui.copy_on_select` | INTERFACE | user file only | no | yes |
 | `synt.tui.panels.{session,mcp,tools,activity,status,tokens,topology,usage}` | INTERFACE | user file only | no | yes |
 
-Why the "no" keys: a project MCP approval, `env_passthrough` and `read_tools` widen what the agent may do or leak; hooks and
-verification checks run commands; browser secrets/profiles/pre-approvals are credential adjacent. A managed file that sets a key
-locks it (`Locked`), except the lists every layer adds to (below).
+Why the "no" keys: hooks and verification checks run commands; browser secrets/profiles/pre-approvals are credential adjacent. A
+managed file that sets a key locks it (`Locked`), except the lists every layer adds to (below).
+
+**MCP section** (`settings_view/mcp_ui.rs`, `synthesis_app::mcp_cfg`). Lists the user `synt.json` servers (turn on or off, edit,
+remove with their saved keys), an editor (name, stdio / http / sse, program and one argument per line or URL, plain env or headers,
+saved keys pasted into a masked field, read and write tool lists) and the project's servers with Approve / Revoke. Saving, turning on
+and removing show the exact program and arguments or address and wait for a second click. Not offered in WSL mode. See
+`settings-ui.md` slice 5 and `SECURITY.md`.
 
 **Permissions section** (`SettingsStore::edit_list`). Lists that every layer adds to (`permissions.allow|deny|ask|additionalDirectories`,
 `synt.secrets.deny`, the two `*McpjsonServers` lists) are edited one entry at a time in the USER file, applied to the file as it is at

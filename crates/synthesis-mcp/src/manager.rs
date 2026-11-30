@@ -292,6 +292,19 @@ impl Shared {
         })
     }
 
+    /// The configured headers, expanded, then the saved ones as they are.
+    fn headers(&self, cfg: &McpServerConfig) -> Result<Vec<(String, String)>, String> {
+        cfg.headers
+            .iter()
+            .map(|(k, v)| Ok((k.clone(), self.expand(cfg, v)?)))
+            .chain(
+                cfg.saved_headers
+                    .iter()
+                    .map(|(k, v)| Ok((k.clone(), v.clone()))),
+            )
+            .collect()
+    }
+
     fn secrets(&self, cfg: &McpServerConfig) -> Vec<String> {
         let env = &self.expansion_env(cfg);
         let mut v: Vec<String> = cfg
@@ -300,6 +313,14 @@ impl Shared {
             .chain(cfg.headers.values())
             .chain(cfg.url.iter())
             .filter_map(|s| expand_vars(s, env).ok()) // an unexpandable `${VAR}` is not a secret
+            .chain(cfg.saved_env.values().cloned())
+            .chain(cfg.saved_headers.values().cloned())
+            // the token alone of a saved `Bearer <token>`
+            .chain(
+                cfg.saved_headers
+                    .values()
+                    .filter_map(|v| v.split_once(' ').map(|(_, t)| t.to_string())),
+            )
             .collect();
         v.retain(|s| s.len() >= 4);
         v
@@ -520,11 +541,7 @@ impl Shared {
                     .as_deref()
                     .filter(|u| !u.is_empty())
                     .ok_or("ws server has no url")?;
-                let pairs = cfg
-                    .headers
-                    .iter()
-                    .map(|(k, v)| Ok((k.clone(), self.expand(cfg, v)?)))
-                    .collect::<Result<Vec<_>, String>>()?;
+                let pairs = self.headers(cfg)?;
                 let t = ws::connect(&self.expand(cfg, url)?, &pairs).await?;
                 (handler.serve(t).await.map_err(|e| e.to_string())?, None)
             }
@@ -562,6 +579,9 @@ impl Shared {
         let mut env = stdio_base_env(&self.opts.env);
         for (k, v) in &cfg.env {
             merge_env(&mut env, k, self.expand(cfg, v)?, cfg!(windows));
+        }
+        for (k, v) in &cfg.saved_env {
+            merge_env(&mut env, k, v.clone(), cfg!(windows));
         }
         // Windows `CreateProcess` does not resolve `.cmd` shims such as `npx`; Node's cross-spawn did.
         let program = if cfg!(windows) {
@@ -642,8 +662,7 @@ impl Shared {
             .ok_or("http server has no url")?;
         let mut c = StreamableHttpClientTransportConfig::with_uri(self.expand(cfg, url)?);
         let mut client = None;
-        for (k, v) in &cfg.headers {
-            let v = self.expand(cfg, v)?;
+        for (k, v) in self.headers(cfg)? {
             if k.eq_ignore_ascii_case("authorization") {
                 // rmcp reserves this header and sends `Authorization: Bearer <token>` itself;
                 // any other scheme (Basic, Token, ...) rides on a client that carries it as a
@@ -677,11 +696,7 @@ impl Shared {
             .as_deref()
             .filter(|u| !u.is_empty())
             .ok_or("sse server has no url")?;
-        let pairs = cfg
-            .headers
-            .iter()
-            .map(|(k, v)| Ok((k.clone(), self.expand(cfg, v)?)))
-            .collect::<Result<Vec<_>, String>>()?;
+        let pairs = self.headers(cfg)?;
         sse::connect(&self.expand(cfg, url)?, sse::header_map(&pairs)?).await
     }
 

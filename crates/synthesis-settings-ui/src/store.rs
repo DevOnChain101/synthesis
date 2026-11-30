@@ -237,6 +237,71 @@ impl SettingsStore {
         Ok(self.diagnostics.clone())
     }
 
+    /// The `read_tools` / `write_tools` lists of one MCP server in the USER file.
+    pub fn server_tools(&self, server: &str) -> (Vec<String>, Vec<String>) {
+        let doc = read_json(&self.user_path, "settings").ok().flatten();
+        let list = |k: &str| -> Vec<String> {
+            doc.as_ref()
+                .and_then(|d| d["synt"]["mcp"]["servers"][server][k].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        };
+        (list("read_tools"), list("write_tools"))
+    }
+
+    /// Replaces both tool lists of one server; its other keys stay. A tool added to `read_tools`
+    /// or taken from `write_tools` weakens the read-before-write guard and needs `confirmed`.
+    pub fn set_server_tools(
+        &mut self,
+        server: &str,
+        read: &[String],
+        write: &[String],
+        confirmed: bool,
+    ) -> Result<Vec<String>, SetError> {
+        let key = "synt.mcp.servers";
+        let bad = |why: &str| SetError::Invalid {
+            key: key.into(),
+            why: why.into(),
+        };
+        if !synthesis_mcp::valid_server_name(server) {
+            return Err(bad("invalid server name"));
+        }
+        if read.iter().chain(write).any(|t| {
+            t.is_empty()
+                || t.len() > 128
+                || !t
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-./:".contains(&b))
+        }) {
+            return Err(bad("a tool name is letters, digits and _ - . / :"));
+        }
+        let (old_read, old_write) = self.server_tools(server);
+        let weaker = read.iter().any(|t| !old_read.contains(t))
+            || old_write.iter().any(|t| !write.contains(t));
+        if weaker && !confirmed {
+            return Err(SetError::NeedsConfirmation {
+                key: key.into(),
+                reason: "a tool treated as read-only may write without having read first".into(),
+            });
+        }
+        edit_json_atomic(&self.user_path, "user settings", |doc| {
+            for (name, list) in [("read_tools", read), ("write_tools", write)] {
+                let value = (!list.is_empty()).then(|| serde_json::json!(list));
+                apply(doc, &["synt", "mcp", "servers", server, name], value)?;
+            }
+            Ok(())
+        })
+        .map_err(|e| SetError::Io {
+            key: key.into(),
+            msg: e.to_string(),
+        })?;
+        self.reload();
+        Ok(self.diagnostics.clone())
+    }
+
     /// Removes `key` from the USER file (back to the default or a lower layer). A permission or
     /// auto mode key needs [`Self::unset_confirmed`]: going back can widen what runs.
     pub fn unset(&mut self, key: &str) -> Result<Vec<String>, SetError> {

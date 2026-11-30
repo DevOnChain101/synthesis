@@ -616,12 +616,16 @@ fn saved_key_rows(cfg: &Config, secrets: &Secrets) -> Vec<(Level, String)> {
             format!("saved keys: no secure storage here ({})", san(&e)),
         ),
     }];
+    // the MCP servers of the user file hold their references as plain text
+    let servers: String = cfg.extra.values().map(|v| v.to_string()).collect();
     for (name, e) in &entries {
-        if !referred.contains(&name.as_str()) {
+        let used = referred.contains(&name.as_str())
+            || servers.contains(&synthesis_config::secrets::reference(name));
+        if !used {
             out.push((
                 Level::Warn,
                 format!(
-                    "saved keys: {} is saved but no provider refers to it",
+                    "saved keys: {} is saved but no provider or MCP server refers to it",
                     san(name)
                 ),
             ));
@@ -927,7 +931,11 @@ mod tests {
                 .map(|r| r.1)
                 .collect::<Vec<_>>()
         );
-        for want in ["no session bus", "no provider refers", "unencrypted"] {
+        for want in [
+            "no session bus",
+            "no provider or MCP server refers",
+            "unencrypted",
+        ] {
             assert!(text.contains(want), "{want}: {text}");
         }
         assert!(!text.contains("fake-doctor-key"));

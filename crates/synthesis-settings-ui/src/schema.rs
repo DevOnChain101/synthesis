@@ -86,6 +86,10 @@ pub enum ListItem {
     Rule { allow: bool },
     /// An existing folder, by its absolute path.
     Directory,
+    /// The name of an environment variable.
+    EnvName,
+    /// `NAME@HASH`: an approval bound to one definition of a project MCP server.
+    Approval,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -396,15 +400,18 @@ impl SettingsSchema {
             // ---- MCP
             Field::new("synt.mcp.toolSearch", Mcp, "MCP tool search", Enum(&["auto", "on", "off"]))
                 .def(json!("auto")).help("auto: defer MCP tool schemas behind ToolSearch once they take 10% of the context. on: always. off: send all."),
-            Field::new("synt.mcp.env_passthrough", Mcp, "Env passthrough to MCP servers", List(ListItem::Text))
-                .shown("names of variables handed to stdio servers, secrets included; edit settings.json by hand"),
-            Field::new("synt.mcp.servers", Mcp, "Read/write tool guard", ReadOnly)
-                .shown("per-server write_tools/read_tools; read_tools weakens the guard, edit by hand"),
-            Field::new("enabledMcpjsonServers", Mcp, "Approved project MCP servers", List(ListItem::ServerName)).scope(Scope::Layered)
-                .shown("approving a project server lets a repository start a process; use --approve-mcp NAME@HASH"),
+            Field::new("synt.mcp.env_passthrough", Mcp, "Env passthrough to MCP servers", List(ListItem::EnvName))
+                .help("Names of your environment variables that `${NAME}` in your own servers may read, secrets included.")
+                .edit(Edit::Confirm("your MCP servers will be able to read this variable, secret or not")),
+            Field::new("synt.mcp.servers", Mcp, "Per-server settings", ReadOnly)
+                .shown("read and write tool lists are edited in each server's editor below"),
+            Field::new("enabledMcpjsonServers", Mcp, "Approved project MCP servers", List(ListItem::Approval)).scope(Scope::UserManaged)
+                .help("Project servers you approved, each as NAME@HASH of the exact definition: any change of it needs a new approval. Approve from the list of project servers below.")
+                .edit(Edit::Confirm("this lets a project start this program or connect to this address")),
             Field::new("enableAllProjectMcpServers", Mcp, "Approve all project MCP servers", Bool).scope(Scope::Layered)
-                .shown("lets any repository start processes; edit by hand"),
+                .shown("Synthesis does not honour it: project servers are approved one by one"),
             Field::new("disabledMcpjsonServers", Mcp, "Disabled MCP servers", List(ListItem::ServerName)).scope(Scope::Tighten)
+                .removing("an approved project server of this name may start again")
                 .help("Project servers that never start (beats every approval)."),
             // ---- SUB-AGENTS
             Field::new("synt.peers", SubAgents, "Peer sessions", ReadOnly)
@@ -678,9 +685,10 @@ pub fn validate_kind(kind: Kind, v: &Value) -> Result<(), String> {
                         }
                         ListItem::ServerName => synthesis_mcp::valid_server_name(s),
                         // the two below say why in `validate_item`
-                        ListItem::Rule { .. } | ListItem::Directory => {
-                            validate_item(item, s).is_ok()
-                        }
+                        ListItem::Rule { .. }
+                        | ListItem::Directory
+                        | ListItem::EnvName
+                        | ListItem::Approval => validate_item(item, s).is_ok(),
                     })
                 })
             });
@@ -715,6 +723,24 @@ pub(crate) fn validate_item(item: ListItem, s: &str) -> Result<(), String> {
         return Err("it has invisible or control characters".into());
     }
     match item {
+        ListItem::EnvName => {
+            let mut c = s.chars();
+            let ok = s.len() <= 200
+                && c.next()
+                    .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
+                && c.all(|x| x.is_ascii_alphanumeric() || x == '_');
+            ok.then_some(())
+                .ok_or_else(|| "not the name of an environment variable".into())
+        }
+        ListItem::Approval => s
+            .split_once('@')
+            .filter(|(n, h)| {
+                synthesis_mcp::valid_server_name(n)
+                    && (24..=64).contains(&h.len())
+                    && h.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            .map(drop)
+            .ok_or_else(|| "an approval is NAME@HASH of one exact definition".into()),
         ListItem::Rule { allow } => {
             synthesis_permissions::Permissions::check_rule(s, allow).map_err(String::from)
         }

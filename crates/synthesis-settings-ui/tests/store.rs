@@ -236,7 +236,7 @@ fn sensitive_keys_need_confirmation_and_some_are_never_editable() {
         .unwrap();
     for k in [
         "hooks",
-        "synt.mcp.env_passthrough",
+        "synt.mcp.servers",
         "enableAllProjectMcpServers",
         "synt.browser.secrets",
         "synt.verification.checks",
@@ -698,4 +698,59 @@ fn a_managed_auto_mode_or_read_block_locks_the_whole_of_it() {
         ),
         Err(SetError::Locked { .. })
     ));
+}
+
+#[test]
+fn mcp_approvals_passthrough_and_tool_lists_ask_before_they_widen() {
+    let f = Fx::new();
+    f.write(
+        &f.user(),
+        json!({"synt": {"mcp": {"servers": {"docs": {"network": "full"}}}}}),
+    );
+    let mut st = f.open(ProjectTrust::Trusted);
+    let hash = "a".repeat(24);
+    for (k, v) in [
+        ("enabledMcpjsonServers", format!("repo@{hash}")),
+        ("synt.mcp.env_passthrough", "DOCS_TOKEN".into()),
+    ] {
+        assert!(matches!(
+            st.edit_list(k, &add(&v), false),
+            Err(SetError::NeedsConfirmation { .. })
+        ));
+        st.edit_list(k, &add(&v), true).unwrap();
+        st.edit_list(k, &remove(&v), false).unwrap();
+    }
+    // a bare name is not bound to a definition
+    assert!(
+        st.edit_list("enabledMcpjsonServers", &add("repo"), true)
+            .is_err()
+    );
+    assert!(
+        st.edit_list("synt.mcp.env_passthrough", &add("A B"), true)
+            .is_err()
+    );
+    st.edit_list("disabledMcpjsonServers", &add("repo"), false)
+        .unwrap();
+    assert!(
+        st.edit_list("disabledMcpjsonServers", &remove("repo"), false)
+            .is_err()
+    );
+
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    // more writes guarded: no question
+    st.set_server_tools("docs", &[], &s(&["save"]), false)
+        .unwrap();
+    for (read, write) in [(s(&["get"]), s(&["save"])), (vec![], vec![])] {
+        assert!(matches!(
+            st.set_server_tools("docs", &read, &write, false),
+            Err(SetError::NeedsConfirmation { .. })
+        ));
+    }
+    st.set_server_tools("docs", &s(&["get"]), &s(&["save"]), true)
+        .unwrap();
+    assert_eq!(
+        f.read()["synt"]["mcp"]["servers"]["docs"],
+        json!({"network": "full", "read_tools": ["get"], "write_tools": ["save"]})
+    );
+    assert_eq!(st.server_tools("docs"), (s(&["get"]), s(&["save"])));
 }

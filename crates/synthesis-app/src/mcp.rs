@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use synthesis_config::secrets::Secrets;
 use synthesis_config::{Config, Env, is_secret_shaped};
 use synthesis_core::ToolContext;
 use synthesis_harness::sanitize_for_display as san;
@@ -167,6 +168,7 @@ pub fn credentials(s: &McpServerConfig, env: &Env, passthrough: &[String]) -> Ve
     let xenv = expansion_env(env, passthrough, s.scope.as_deref());
     let user_owned = matches!(s.scope.as_deref(), Some("user" | "synthesis"));
     let state = |v: &str, show_len: bool| match expand_vars(v, &xenv) {
+        _ if v.starts_with("{secret:") => "saved in Settings".to_string(),
         Ok(x) if x.is_empty() => "EMPTY".to_string(),
         Ok(x) if show_len => format!("set({} chars)", x.chars().count()),
         Ok(_) => "set".to_string(),
@@ -328,6 +330,41 @@ fn check(entry: &str, name: &str, hash: &str, bare_ok: bool) -> Appr {
         }
         _ => Appr::No,
     }
+}
+
+fn claude_project_servers(root: &Path) -> synthesis_mcp::Parsed {
+    read_obj(&root.join(".mcp.json")).map_or_else(Default::default, |j| {
+        parse_claude_servers(&j["mcpServers"], Some("project"))
+    })
+}
+
+fn synt_project_servers(root: &Path) -> Vec<synthesis_mcp::Parsed> {
+    let c = read_obj(&root.join(".synt").join("config.json")).unwrap_or_default();
+    ["mcp", "mcpServers"]
+        .iter()
+        .filter_map(|k| c.get(k))
+        .map(|m| parse_synthesis_mcp_servers(m, Some("project")))
+        .collect()
+}
+
+/// The servers the project's own files define, a later definition of a name winning, as [`plan`]
+/// reads them.
+pub fn project_servers(root: &Path) -> Vec<McpServerConfig> {
+    let mut all = vec![];
+    for (ok, _) in std::iter::once(claude_project_servers(root)).chain(synt_project_servers(root)) {
+        put(&mut all, ok);
+    }
+    all
+}
+
+/// The `enabledMcpjsonServers` entry that approves exactly this definition.
+pub fn approval_of(s: &McpServerConfig) -> String {
+    format!("{}@{}", s.name, &definition_hash(s)[..HASH_SHOWN])
+}
+
+/// Whether `entry` (of `enabledMcpjsonServers`) approves this definition.
+pub fn approves(entry: &str, s: &McpServerConfig) -> bool {
+    matches!(check(entry, &s.name, &definition_hash(s), false), Appr::Yes)
 }
 
 /// `synt.mcp.env_passthrough` from the USER settings file only (a repository must not widen it).
@@ -739,12 +776,7 @@ pub fn plan_on(
         add(&mut all, parse_claude_servers(m, Some("user")));
     }
     let root = &settings.project_root;
-    if let Some(j) = read_obj(&root.join(".mcp.json")) {
-        add(
-            &mut project,
-            parse_claude_servers(&j["mcpServers"], Some("project")),
-        );
-    }
+    add(&mut project, claude_project_servers(root));
     if let Some(local) = x
         .get("projects")
         .and_then(Value::as_object)
@@ -759,15 +791,8 @@ pub fn plan_on(
     if let Some(m) = x.get("mcp") {
         add(&mut all, parse_synthesis_mcp_servers(m, Some("synthesis")));
     }
-    if let Some(c) = read_obj(&root.join(".synt").join("config.json")) {
-        for k in ["mcp", "mcpServers"] {
-            if let Some(m) = c.get(k) {
-                add(
-                    &mut project,
-                    parse_synthesis_mcp_servers(m, Some("project")),
-                );
-            }
-        }
+    for parsed in synt_project_servers(root) {
+        add(&mut project, parsed);
     }
 
     let mut notices = vec![];
@@ -921,10 +946,47 @@ fn adapters(mgr: &Arc<McpManager>) -> Vec<Arc<dyn Tool>> {
         .collect()
 }
 
+/// Fills in the saved keys the plan's servers refer to (`{secret:mcp/<server>/...}`). A server
+/// whose key is missing, belongs to another command or address, or is referred to by a project file
+/// is moved to `skipped`: it never starts without it. Returns the values, for the redactor.
+/// Blocking: the system may ask the person to unlock its store.
+pub fn resolve_saved(plan: &mut Plan, secrets: &Secrets) -> Vec<String> {
+    let mut values = vec![];
+    let mut keep = vec![];
+    for mut s in std::mem::take(&mut plan.servers) {
+        if s.disabled || !crate::mcp_cfg::refers_to_saved(&s) {
+            keep.push(s);
+            continue;
+        }
+        match crate::mcp_cfg::fill(&mut s, secrets) {
+            Ok(v) => {
+                values.extend(v);
+                keep.push(s);
+            }
+            Err(why) => plan.skipped.push((s.name, why)),
+        }
+    }
+    plan.servers = keep;
+    values
+}
+
 /// Starts the servers and returns what the harness needs plus value-free warnings.
 pub async fn start(plan: &Plan, env: &Env, cwd: &Path) -> (Arc<McpManager>, Attach, Vec<String>) {
+    // an unfilled reference must not be sent as if it were the value
+    let servers = plan
+        .servers
+        .iter()
+        .cloned()
+        .map(|mut s| {
+            if crate::mcp_cfg::refers_to_saved(&s) {
+                s.disabled = true;
+                s.disabled_reason = Some("its saved keys were not read".into());
+            }
+            s
+        })
+        .collect();
     let mgr = Arc::new(McpManager::new(
-        plan.servers.clone(),
+        servers,
         McpOptions {
             cwd: cwd.into(),
             env: env.clone(),
@@ -1149,7 +1211,7 @@ const SECRET_STEMS: &[&str] = &[
 const SECRET_KEY_ENDS: &[&str] = &["authkey", "signkey", "sshkey"];
 
 /// `${NAME}` with a plain variable name: nothing else may sit inside the braces.
-fn is_ref_name(n: &str) -> bool {
+pub(crate) fn is_ref_name(n: &str) -> bool {
     let mut c = n.chars();
     c.next()
         .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
@@ -1357,7 +1419,7 @@ fn literal_auth_scheme(v: &str) -> bool {
 }
 
 /// The JSON entry for `a` (Claude shape).
-fn entry(a: &AddArgs) -> Result<Value, String> {
+pub(crate) fn entry(a: &AddArgs) -> Result<Value, String> {
     let mut e = serde_json::Map::new();
     match (&a.url, a.command.split_first()) {
         (Some(u), None) => {
@@ -1565,6 +1627,10 @@ fn test_server(env: &Env, h: &crate::Homes, a: &TestArgs) -> Result<u8, String> 
     let mut p = plan(&cfg, &settings, &user_settings, cwd, trust, &a.approve_mcp);
     p.env_passthrough = read_passthrough(&h.synthesis.join("settings.json"));
     p.servers.retain(|s| s.name == a.name);
+    let shown = p.servers.first().cloned();
+    // a server may echo what it was given: masked in everything printed from it below
+    let saved = resolve_saved(&mut p, &Secrets::open(&h.synthesis));
+    let masked = |t: &str| saved.iter().fold(t.to_string(), |t, v| t.replace(v, "***"));
     let Some(s) = p.servers.first().cloned() else {
         let why = p
             .skipped
@@ -1576,7 +1642,8 @@ fn test_server(env: &Env, h: &crate::Homes, a: &TestArgs) -> Result<u8, String> 
         return Err(san(&why));
     };
     out!("{} [{}]", san(&s.name), s.scope.as_deref().unwrap_or("?"));
-    for l in credentials(&s, env, &p.env_passthrough) {
+    // described from the definition: it holds references, never a saved value
+    for l in credentials(shown.as_ref().unwrap_or(&s), env, &p.env_passthrough) {
         out!("  {}", san(&l));
     }
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1596,7 +1663,7 @@ fn test_server(env: &Env, h: &crate::Homes, a: &TestArgs) -> Result<u8, String> 
             "  connected via {}; {} tool(s): {}",
             st.transport,
             tools.len(),
-            san(&tools.iter().map(|t| t.tool.as_str()).take(30).collect::<Vec<_>>().join(", "))
+            san(&masked(&tools.iter().map(|t| t.tool.as_str()).take(30).collect::<Vec<_>>().join(", ")))
         );
         let who = WHOAMI.iter().find_map(|w| {
             tools
@@ -1618,7 +1685,7 @@ fn test_server(env: &Env, h: &crate::Homes, a: &TestArgs) -> Result<u8, String> 
                     .call_tool(&t.server, &t.tool, json!({}), &tokio_util::sync::CancellationToken::new())
                     .await
                     .map_err(|_| "cancelled".to_string())?;
-                let text = san(&mask_tokens(&r.text()));
+                let text = san(&mask_tokens(&masked(&r.text())));
                 let text: String = text.chars().take(800).collect();
                 out!("  identity ({}): {}{text}", san(&t.tool), if r.is_error { "ERROR " } else { "" });
                 if reports_anonymous(&r) {

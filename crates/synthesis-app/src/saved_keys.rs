@@ -83,12 +83,14 @@ impl Watch {
             }
             match self.secrets.reveal(&name) {
                 Ok(v) if v.expose().len() >= MIN => {
-                    if r.is_some_and(|r| r.add_secret_min(v.expose(), MIN).is_err()) {
-                        found
-                            .unmasked
-                            .push(format!("{}: could not be registered", san(&name)));
+                    for value in forms(v.expose()) {
+                        if r.is_some_and(|r| r.add_secret_min(value, MIN).is_err()) {
+                            found
+                                .unmasked
+                                .push(format!("{}: could not be registered", san(&name)));
+                        }
+                        found.values.push(value.to_string());
                     }
-                    found.values.push(v.expose().to_string());
                     seen.read.insert(name, entry);
                 }
                 Ok(_) => found
@@ -104,6 +106,16 @@ impl Watch {
     pub fn learn(&self, r: &Redactor) {
         warn(&self.look(Some(r)).unmasked);
     }
+}
+
+/// The value, and the token alone of a saved `Bearer <token>` header: output may show either.
+pub(crate) fn forms(v: &str) -> impl Iterator<Item = &str> {
+    let token = v
+        .split_once(' ')
+        .filter(|(s, _)| s.eq_ignore_ascii_case("bearer") || s.eq_ignore_ascii_case("basic"))
+        .map(|(_, t)| t.trim())
+        .filter(|t| t.len() >= MIN);
+    std::iter::once(v).chain(token)
 }
 
 /// Says which keys are only covered by the built-in patterns.

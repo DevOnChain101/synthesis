@@ -6,6 +6,7 @@
 //! a window; this file only paints it.
 
 mod keys;
+mod mcp_ui;
 pub mod model;
 mod models_ui;
 mod nav;
@@ -30,7 +31,7 @@ use synthesis_settings_ui::{Kind, ListItem, Origin, Section};
 
 use crate::theme::hsla;
 use crate::tui_view::layout::Hidden;
-use model::{Cfg, Change, Control, McpForm, Model, Outcome, Row};
+use model::{Cfg, Change, Control, Model, Outcome, Row};
 use nav::{NAV, Nav};
 
 /// The popup is 720 to 960 wide (75% of the area), at most 720 high (85%), and keeps a margin to the window.
@@ -247,9 +248,8 @@ pub struct SettingsView {
     search: Entity<InputState>,
     /// One input per number field and per list editor, by key.
     inputs: HashMap<String, Entity<InputState>>,
-    mcp_in: [Entity<InputState>; 5],
-    transport: &'static str,
-    mcp_error: Option<String>,
+    /// The MCP editor.
+    mcp: mcp_ui::McpUi,
     /// Provider form: name, base URL, key reference; headers and models (one per line); the protocol; the provider
     /// being edited (`None`: a new one).
     prov_in: [Entity<InputState>; 3],
@@ -296,14 +296,6 @@ pub struct SettingsView {
 impl EventEmitter<Close> for SettingsView {}
 impl EventEmitter<Applied> for SettingsView {}
 impl EventEmitter<Restart> for SettingsView {}
-
-const MCP_LABELS: [(&str, &str); 5] = [
-    ("Name", "docs"),
-    ("URL (http / sse)", "https://example.com/mcp"),
-    ("Command and arguments (stdio)", "npx -y @scope/server"),
-    ("Env KEY=VALUE (optional)", "TOKEN=${DOCS_TOKEN}"),
-    ("Header (optional)", "Authorization: Bearer ${DOCS_TOKEN}"),
-];
 
 /// The tool buttons under a rule input: label and the tool name a rule gets.
 const RULE_TOOLS: [(&str, &str); 5] = [
@@ -400,7 +392,9 @@ impl SettingsView {
                     ));
                     sliders.insert(f.key.clone(), st);
                 }
-                if matches!(f.edit, synthesis_settings_ui::Edit::No(_)) {
+                if matches!(f.edit, synthesis_settings_ui::Edit::No(_))
+                    || f.kind == Kind::List(ListItem::Approval)
+                {
                     continue;
                 }
                 let (placeholder, number) = match f.kind {
@@ -445,8 +439,7 @@ impl SettingsView {
                 inputs.insert(f.key.clone(), st);
             }
         }
-        let mcp_in =
-            MCP_LABELS.map(|(_, ph)| cx.new(|cx| InputState::new(window, cx).placeholder(ph)));
+        let mcp = mcp_ui::McpUi::new(window, cx);
         let prov_in =
             PROV_LABELS.map(|(_, ph)| cx.new(|cx| InputState::new(window, cx).placeholder(ph)));
         let area = |ph: &'static str, window: &mut Window, cx: &mut Context<Self>| {
@@ -478,9 +471,7 @@ impl SettingsView {
             err,
             search,
             inputs,
-            mcp_in,
-            transport: "http",
-            mcp_error: None,
+            mcp,
             prov_in,
             prov_headers,
             prov_models,
@@ -667,6 +658,7 @@ impl SettingsView {
     /// never released does not stay on the window.
     pub(crate) fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.keys.wipe(window, cx);
+        self.mcp.wipe(window, cx);
         self.show_persisted(window, cx);
     }
 
@@ -708,6 +700,7 @@ impl SettingsView {
         if self.keys.consent.take().is_some()
             || self.keys.import_ask.take().is_some()
             || self.remove_ask.take().is_some()
+            || self.mcp.ask.take().is_some()
         {
             cx.notify();
             return;
@@ -821,33 +814,6 @@ impl SettingsView {
             }
             self.after(&key, out, added, window, cx);
             return;
-        }
-        cx.notify();
-    }
-
-    fn mcp_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let v = |i: usize, cx: &mut Context<Self>| self.mcp_in[i].read(cx).value().to_string();
-        let form = McpForm {
-            name: v(0, cx),
-            transport: self.transport.into(),
-            url: v(1, cx),
-            command: v(2, cx),
-            env: v(3, cx),
-            header: v(4, cx),
-        };
-        let Some(m) = &mut self.model else { return };
-        match m.add_mcp(&form) {
-            Ok(()) => {
-                self.mcp_error = None;
-                self.notice = Some(format!(
-                    "Added MCP server {}. It starts with the next session.",
-                    form.name.trim()
-                ));
-                for i in &self.mcp_in {
-                    i.update(cx, |s, cx| s.set_value("", window, cx));
-                }
-            }
-            Err(e) => self.mcp_error = Some(e),
         }
         cx.notify();
     }
@@ -1211,18 +1177,6 @@ impl SettingsView {
             Ok(()) => format!("Revoked trust of {root}. It takes effect at the next engine start."),
             Err(e) => format!("Could not revoke: {e}"),
         });
-        cx.notify();
-    }
-
-    fn mcp_remove(&mut self, name: &str, cx: &mut Context<Self>) {
-        let Some(m) = &mut self.model else { return };
-        match m.remove_mcp(name) {
-            Ok(()) => {
-                self.mcp_error = None;
-                self.notice = Some(format!("Removed MCP server {name}."));
-            }
-            Err(e) => self.mcp_error = Some(e),
-        }
         cx.notify();
     }
 
@@ -1688,7 +1642,7 @@ impl SettingsView {
                 blocks.extend(self.models_blocks(m, cx));
                 blocks
             }
-            Nav::Mcp => vec![("Servers", self.mcp_block(m, cx))],
+            Nav::Mcp => self.mcp_blocks(m, cx),
             Nav::Permissions => {
                 // the rows above write this computer's file, which an engine in WSL does not read
                 let wsl = m.providers_in_wsl().then(|| {
@@ -2481,124 +2435,6 @@ impl SettingsView {
         out
     }
 
-    fn mcp_block(&self, m: &Model, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut out: Vec<AnyElement> = vec![
-            small("Configured servers", t::TEXT)
-                .mt(px(8.))
-                .into_any_element(),
-        ];
-        if m.mcp.is_empty() {
-            out.push(small("None configured.", t::MUTED).into_any_element());
-        }
-        for s in &m.mcp {
-            let name = s.name.clone();
-            let mut row = div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .py(px(3.))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(hsla(t::TEXT_STRONG))
-                        .child(s.name.clone()),
-                )
-                .child(badge(s.transport.clone(), t::MUTED))
-                .child(badge(s.scope.clone(), t::MUTED))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_size(px(11.))
-                        .text_color(hsla(t::MUTED))
-                        .overflow_hidden()
-                        .child(s.target.clone()),
-                );
-            if let Some(n) = s.tools {
-                row = row.child(small(format!("{n} tools"), t::MUTED));
-            }
-            if s.scope == "user" {
-                row = row.child(btn(format!("mcp-rm-{name}"), "Remove", false).on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| this.mcp_remove(&name, cx)),
-                ));
-            }
-            out.push(row.into_any_element());
-        }
-        out.push(
-            small("Add a server (saved in your user synt.json)", t::TEXT)
-                .mt(px(10.))
-                .into_any_element(),
-        );
-        let mut seg = div()
-            .flex()
-            .gap(px(2.))
-            .p(px(3.))
-            .rounded(px(9.))
-            .bg(alpha(t::TEXT, 0.07))
-            .w_full();
-        for o in ["stdio", "http", "sse"] {
-            let on = self.transport == o;
-            seg = seg.child(
-                div()
-                    .id(SharedString::from(format!("mcp-tr-{o}")))
-                    .flex_1()
-                    .flex()
-                    .justify_center()
-                    .py(px(4.))
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .text_size(px(11.5))
-                    .text_color(if on {
-                        hsla(t::TEXT_STRONG)
-                    } else {
-                        hsla(t::MUTED)
-                    })
-                    .when(on, |d| d.bg(alpha(t::ACCENT, 0.24)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.transport = o;
-                        cx.notify();
-                    }))
-                    .child(o),
-            );
-        }
-        out.push(seg.into_any_element());
-        for (i, (label, _)) in MCP_LABELS.iter().enumerate() {
-            let stdio = self.transport == "stdio";
-            // the field of the other transport is hidden
-            if (i == 1 && stdio) || (i == 2 && !stdio) {
-                continue;
-            }
-            out.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .mt(px(6.))
-                    .child(small(*label, t::MUTED))
-                    .child(Input::new(&self.mcp_in[i]))
-                    .into_any_element(),
-            );
-        }
-        out.push(
-            small("Secrets are never typed here. Write a ${VAR} reference (for example Authorization: Bearer ${DOCS_TOKEN}); the variable is read when the server starts, and a literal secret is refused.", t::MUTED)
-                .mt(px(6.))
-                .into_any_element(),
-        );
-        if let Some(e) = &self.mcp_error {
-            out.push(small(e.clone(), t::ERROR).mt(px(4.)).into_any_element());
-        }
-        out.push(
-            div()
-                .mt(px(8.))
-                .child(
-                    btn("mcp-add", "Add server", true)
-                        .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.mcp_add(w, cx))),
-                )
-                .into_any_element(),
-        );
-        out
-    }
-
     fn confirm_dialog(&self, avail: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.model.as_ref()?.pending.as_ref()?;
         Some(
@@ -2791,6 +2627,7 @@ impl SettingsView {
             m.filter.clear();
         }
         self.keys.wipe(window, cx);
+        self.mcp.wipe(window, cx);
         self.poll_prov_list(cx);
         self.scroll.set_offset(gpui::point(px(0.), px(0.)));
         if let Some(i) = NAV.iter().position(|x| *x == n) {
@@ -2985,7 +2822,8 @@ impl Render for SettingsView {
             .confirm_dialog(pw, cx)
             .or_else(|| self.consent_dialog(pw, cx))
             .or_else(|| self.import_dialog(pw, cx))
-            .or_else(|| self.remove_dialog(pw, cx));
+            .or_else(|| self.remove_dialog(pw, cx))
+            .or_else(|| self.mcp_dialog(pw, cx));
         let sw = (pw * 0.36).clamp(140., 300.);
 
         let header = div()
@@ -3034,6 +2872,8 @@ impl Render for SettingsView {
             .flex_col()
             .rounded(px(12.))
             .bg(crate::theme::solid(t::SURFACE))
+            // text typed in an input inherits it (the window's default is black)
+            .text_color(hsla(t::TEXT_STRONG))
             .border_1()
             .border_color(hsla(t::BORDER))
             .shadow_lg()
@@ -3878,6 +3718,71 @@ mod tests {
         assert!(text.contains("Bash(npm test)"), "{text}");
         ent.read_with(v, |s, cx| {
             assert_eq!(s.inputs["permissions.allow"].read(cx).value(), "")
+        });
+    }
+
+    #[gpui::test]
+    fn an_mcp_server_with_a_pasted_key_is_saved_only_after_its_command_was_shown(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::apply(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let c = cfg(dir.path());
+        let home = c.home.clone();
+        let secrets =
+            synthesis_config::secrets::Secrets::with_store(&home, Err("no session bus".into()));
+        let (ent, v) = cx.add_window_view(|window, cx| SettingsView::new(window, cx, Ok(c), 0.));
+        v.simulate_resize(size(px(1000.), px(900.)));
+        click(v, "nav-Mcp");
+        v.update(|window, cx| {
+            ent.update(cx, |s, cx| {
+                s.model.as_mut().unwrap().use_secrets(secrets.clone());
+                for (input, text) in [
+                    (&s.mcp.name, "docs"),
+                    (&s.mcp.command, "npx"),
+                    (&s.mcp.key, "DOCS_TOKEN"),
+                    (&s.mcp.value, "fake-mcp-token-0123456789"),
+                ] {
+                    input.update(cx, |i, cx| i.set_value(text, window, cx));
+                }
+                s.mcp_ask_save(window, cx);
+            })
+        });
+        v.run_until_parked();
+        assert!(v.debug_bounds("mcp-ask-preview").is_some());
+        ent.read_with(v, |s, cx| {
+            let ask = s.mcp.ask.as_ref().unwrap();
+            assert!(ask.preview.contains(r#"runs: ["npx"]"#), "{}", ask.preview);
+            assert!(!ask.preview.contains("fake-mcp-token"));
+            // the typed value left the input
+            assert_eq!(s.mcp.value.read(cx).value(), "");
+        });
+        assert!(!home.join("synt.json").exists());
+        // no secure store: a second question, still nothing written
+        click(v, "mcp-ask-yes");
+        v.run_until_parked();
+        assert!(!home.join("synt.json").exists() && secrets.entries().unwrap().is_empty());
+        click(v, "mcp-ask-yes");
+        v.run_until_parked();
+        let file = std::fs::read_to_string(home.join("synt.json")).unwrap();
+        assert!(file.contains("{secret:mcp/docs/env/DOCS_TOKEN}"), "{file}");
+        assert!(!file.contains("fake-mcp-token"));
+        // leaving the section drops a pasted value that was not saved
+        v.update(|window, cx| {
+            ent.update(cx, |s, cx| {
+                s.mcp
+                    .key
+                    .update(cx, |i, cx| i.set_value("OTHER", window, cx));
+                s.mcp
+                    .value
+                    .update(cx, |i, cx| i.set_value("fake-other-value-123", window, cx));
+                assert!(s.mcp_add_secret(window, cx));
+                s.set_tab(Nav::Appearance, window, cx);
+                assert!(s.mcp.pasted.is_empty() && s.mcp.ask.is_none());
+            })
         });
     }
 

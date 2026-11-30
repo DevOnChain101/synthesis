@@ -765,6 +765,57 @@ fn mcp_tool_is_callable_when_allowed_gated_otherwise_and_result_is_untrusted_dat
     assert!(!rig.mirror().contains("echo:hi"));
 }
 
+/// settings-ui.md slice 5: a server starts with the key saved in Settings, its output is masked,
+/// and a changed command gets nothing. The key is in the unencrypted file of the throwaway home,
+/// so no credential store of this computer is touched.
+#[cfg(unix)]
+#[test]
+fn a_saved_mcp_key_reaches_only_its_server_and_is_masked_in_the_tool_output() {
+    use synthesis_app::mcp_cfg::{Form, Pasted, save};
+    use synthesis_config::secrets::{SecretText, Secrets};
+    const KEY: &str = "fake-mcp-e2e-token-0123456789";
+    let rig = Rig::new();
+    // answers with the value of its environment variable, whole and split (the split one shows
+    // that the server really got it)
+    let server = ECHO_SERVER.replace(
+        r#""echo:" + t"#,
+        r#""key=" + os.environ.get("ECHO_TOKEN", "none") + " parts=" + "~".join(os.environ.get("ECHO_TOKEN", "none"))"#,
+    );
+    let srv = rig.write("echo_server.py", &server);
+    let home = rig.home();
+    std::fs::create_dir_all(&home).unwrap();
+    let secrets = Secrets::with_store(&home, Err("test".into()));
+    let form = Form {
+        name: "echo".into(),
+        command: "python3".into(),
+        args: srv.display().to_string(),
+        ..Form::default()
+    };
+    let pasted = [Pasted {
+        key: "ECHO_TOKEN".into(),
+        value: SecretText::new(KEY),
+    }];
+    save(&home, &secrets, &form, &pasted, None, true).unwrap();
+    rig.settings(json!({"permissions": {"allow": ["mcp__echo__echo"]}}));
+    let (o, ev) = rig.run(mcp_script(), &["--sandbox", "off"]);
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    let m = rig.mirror();
+    let spelled: Vec<String> = KEY.chars().map(String::from).collect();
+    assert!(m.contains(&spelled.join("~")), "the server got it: {m}");
+    let all = format!("{m}{err}{}{ev:?}", String::from_utf8_lossy(&o.stdout));
+    assert!(!all.contains(KEY), "{all}");
+
+    // the command changes by hand: the server does not start and gets nothing
+    let file = home.join("synt.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace("\"python3\"", "\"/usr/bin/env\"")).unwrap();
+    let (o, ev) = rig.run(mcp_script(), &["--sandbox", "off"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("another command or address"), "{err}");
+    assert!(!format!("{ev:?}{err}").contains(KEY));
+}
+
 #[cfg(unix)]
 #[test]
 fn untrusted_project_mcp_server_is_never_started() {

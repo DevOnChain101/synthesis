@@ -81,6 +81,15 @@ commands and file tools cannot read or write); no protocol method or tool does. 
 deny or ask rule, auto mode) shows the exact entry and waits for a second click. Entries of other layers are never copied into the
 user file. Managed rules cannot be removed, and a managed deny wins over any allow.
 
+**MCP servers from Settings.** Only a click in the desktop Settings writes a server into the USER `synt.json` or approves a project
+server, after showing the exact program and arguments or address; no protocol method added and no tool reaches these writers. A pasted
+env value or header is a saved key `mcp/<server>/env|header/<name>`, bound to the server name and a digest of transport, command,
+arguments, URL and plain env/header values: any change needs the value again. It is filled in memory just before the start, only for a
+definition of the user file, never `${VAR}`-expanded, never in the arguments; a server whose key is missing or does not fit does not
+start. Servers with saved keys may not use `${VAR}` in command, arguments or URL, and a remote one needs https (or this computer).
+Every saved value (and the token of a `Bearer` / `Basic` header) is masked in sessions. Limits: the binding names the program as
+written, not the file it resolves to; the server process and its children can do anything with a value they were given.
+
 **Masking.** Every saved key and header value (index entries and the user config's references) is registered with the session redactor at session
 start and again when a key is saved while the session runs, so a command that prints any of them returns `[REDACTED:secret]` to
 the model. A key that cannot be read at that moment is named in a warning and only the built-in patterns apply to it. Not covered:

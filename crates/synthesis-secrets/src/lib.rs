@@ -83,11 +83,12 @@ impl<'de> Deserialize<'de> for SecretText {
 /// What a saved key may be used for. All three must match what the provider will use.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binding {
-    /// Always `provider` today.
+    /// `provider` or `mcp`.
     pub kind: String,
     pub id: String,
+    /// For an MCP server: a digest of its command or URL and plain settings.
     pub base_url: String,
-    /// `anthropic` or `openai`.
+    /// `anthropic`, `openai` or `mcp`.
     pub protocol: String,
 }
 
@@ -100,6 +101,23 @@ impl Binding {
             protocol: protocol.into(),
         }
     }
+
+    /// An MCP server by name and the digest of what it runs or calls.
+    pub fn mcp(server: &str, definition: &str) -> Self {
+        Self {
+            kind: "mcp".into(),
+            id: server.into(),
+            base_url: definition.into(),
+            protocol: "mcp".into(),
+        }
+    }
+}
+
+/// An environment value (`header: false`) or header of an MCP server:
+/// `mcp/<server>/env/<VAR>`, `mcp/<server>/header/<Header-Name>`.
+pub fn mcp_name(server: &str, header: bool, key: &str) -> String {
+    let kind = if header { "header" } else { "env" };
+    format!("mcp/{server}/{kind}/{key}")
 }
 
 /// The key of a provider: `provider/<id>/apiKey`.
@@ -117,10 +135,10 @@ pub fn reference(name: &str) -> String {
     format!("{{secret:{name}}}")
 }
 
-/// `provider/...`, at most 128 of `A-Za-z0-9 . _ - /`.
+/// `provider/...` or `mcp/...`, at most 128 of `A-Za-z0-9 . _ - /`.
 pub fn valid_name(name: &str) -> bool {
     name.len() <= 128
-        && name.starts_with("provider/")
+        && (name.starts_with("provider/") || name.starts_with("mcp/"))
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))

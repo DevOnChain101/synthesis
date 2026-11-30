@@ -160,7 +160,8 @@ pub fn set_secret(
 
 /// `secret.delete`: the stored value, its index row and the reference in the user `synt.json`.
 pub fn delete_secret(home: &Path, secrets: &Secrets, name: &str) -> Result<(), String> {
-    if !valid_name(name) {
+    // provider keys only: the keys of MCP servers go with their server (`mcp_cfg`)
+    if !valid_name(name) || !name.starts_with("provider/") {
         return Err("not a saved key name".into());
     }
     secrets.delete(name)?;

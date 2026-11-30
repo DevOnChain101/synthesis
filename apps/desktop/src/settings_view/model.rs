@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
-use synthesis_app::mcp::{AddArgs, ScopeArg, add_server, plan, remove_server};
+use synthesis_app::mcp::plan;
+use synthesis_app::mcp_cfg;
 use synthesis_app::model_cfg::{self, Edit as ModelEdit, Models};
 use synthesis_app::provider_cfg::{
     self, Confirm, Ctx, Draft as ProviderDraft, Entry as ProviderEntry, Import, Preflight,
@@ -27,6 +28,9 @@ use synthesis_settings_ui::{
 /// The Super Agent switch (`synthesis-settings-ui` schema). Written only by the person, after the disclosure.
 pub const ORCHESTRATOR: &str = "synt.orchestrator.enabled";
 pub const PRICING: &str = "synt.pricing";
+pub const SERVER_TOOLS: &str = "synt.mcp.servers";
+/// Shown instead of the MCP editor in WSL mode.
+pub const MCP_IN_ENGINE: &str = "The engine runs in WSL and reads the MCP servers of its own ~/.synt/synt.json (and its own keys). They are not edited here.";
 
 /// Why the switch cannot be used on this platform (`windows`: native Windows, where outcomes are refused).
 fn orchestrator_platform_lock(windows: bool) -> Option<String> {
@@ -352,6 +356,11 @@ pub enum Action {
     Set(Value),
     List(ListEdit),
     Reset,
+    Tools {
+        server: String,
+        read: Vec<String>,
+        write: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -430,15 +439,17 @@ pub struct KeyStatus {
     pub set: bool,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct McpForm {
+/// A server a project file defines.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectServer {
     pub name: String,
-    /// `stdio`, `http` or `sse`.
-    pub transport: String,
-    pub url: String,
-    pub command: String,
-    pub env: String,
-    pub header: String,
+    /// The `enabledMcpjsonServers` entry that approves exactly this definition.
+    pub approval: String,
+    /// What it runs or calls, in full.
+    pub preview: String,
+    pub approved: bool,
+    /// `disabledMcpjsonServers` names it.
+    pub disabled: bool,
 }
 
 /// Where the doctor thread leaves its rows (or its timeout).
@@ -469,6 +480,9 @@ pub struct Model {
     /// Keys written in this run whose change needs a new session.
     pub changed: BTreeSet<String>,
     pub mcp: Vec<McpRow>,
+    /// The servers of the user `synt.json`, or why they cannot be edited here.
+    pub mcp_user: Result<Vec<mcp_cfg::Server>, String>,
+    pub mcp_project: Vec<ProjectServer>,
     /// Folders remembered as trusted (user store), oldest first, each with whether its trusted configuration
     /// still matches the fingerprint taken when it was trusted (`None`: a parent grant or a missing folder).
     pub trusted: Vec<(synthesis_session::trust::TrustRecord, Option<bool>)>,
@@ -612,6 +626,8 @@ impl Model {
             trust_unverified: 0,
             trust_error: None,
             mcp_error: None,
+            mcp_user: Ok(vec![]),
+            mcp_project: vec![],
             providers: vec![],
             prov_entries: vec![],
             prov_error: None,
@@ -829,6 +845,11 @@ impl Model {
         } else {
             model_cfg::read(&c.home)
         };
+        self.mcp_user = match self.mcp_target() {
+            Ok((home, secrets)) => mcp_cfg::list(&home, &secrets),
+            Err(e) => Err(e),
+        };
+        let c = &self.cfg;
         self.known_models.clear();
         let h = c.homes();
         match load_config(&c.env, &h, Some(&c.cwd), ProjectTrust::Untrusted) {
@@ -857,6 +878,20 @@ impl Model {
                     &c.managed,
                 );
                 let p = plan(&cfg, &st, &st, &c.cwd, ProjectTrust::Untrusted, &[]);
+                let ua = &st.mcp_approval;
+                self.mcp_project = synthesis_app::mcp::project_servers(&st.project_root)
+                    .iter()
+                    .map(|s| ProjectServer {
+                        name: s.name.clone(),
+                        approval: synthesis_app::mcp::approval_of(s),
+                        preview: mcp_cfg::preview(s),
+                        approved: ua
+                            .enabled_mcpjson_servers
+                            .iter()
+                            .any(|e| synthesis_app::mcp::approves(e, s)),
+                        disabled: ua.disabled_mcpjson_servers.contains(&s.name),
+                    })
+                    .collect();
                 self.mcp = p
                     .servers
                     .iter()
@@ -1233,8 +1268,17 @@ impl Model {
             Action::Set(v) => self.store.set_confirmed(&p.key, v.clone()),
             Action::List(edit) => self.store.edit_list(&p.key, edit, true),
             Action::Reset => self.store.unset_confirmed(&p.key),
+            Action::Tools {
+                server,
+                read,
+                write,
+            } => self.store.set_server_tools(server, read, write, true),
         };
-        self.done(&p.key, r)
+        let out = self.done(&p.key, r);
+        if p.key == "enabledMcpjsonServers" {
+            self.refresh_info();
+        }
+        out
     }
 
     pub fn cancel(&mut self) {
@@ -1281,33 +1325,99 @@ impl Model {
         self.changed.len()
     }
 
-    /// `synt mcp add` on the USER `synt.json`. The error text is the guard's, verbatim.
-    pub fn add_mcp(&mut self, f: &McpForm) -> Result<(), String> {
-        let http = f.transport != "stdio";
-        let one = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_string());
-        let a = AddArgs {
-            name: f.name.trim().into(),
-            scope: ScopeArg::User,
-            url: if http { one(&f.url) } else { None },
-            transport: if http {
-                f.transport.clone()
-            } else {
-                // `synt mcp add` takes http|sse; a command makes the server stdio
-                "http".into()
-            },
-            env: one(&f.env).into_iter().collect(),
-            header: one(&f.header).into_iter().collect(),
-            cwd: None,
-            force: false,
-            command: if http {
-                vec![]
-            } else {
-                f.command.split_whitespace().map(String::from).collect()
-            },
-        };
-        add_server(&self.cfg.home.join("synt.json"), &a)?;
+    /// Where an MCP server and its keys are saved; refused when the engine runs in WSL (it reads
+    /// its own files and keys).
+    pub fn mcp_target(&self) -> Result<(PathBuf, Secrets), String> {
+        if self.prov_sink.is_some() || wsl_mode(&self.cfg.home) {
+            return Err(MCP_IN_ENGINE.into());
+        }
+        Ok((self.cfg.home.clone(), self.secrets.clone()))
+    }
+
+    /// Checks the editor's form and returns what the saved server would run or call.
+    pub fn mcp_check(
+        &self,
+        form: &mcp_cfg::Form,
+        pasted: &[mcp_cfg::Pasted],
+    ) -> Result<String, String> {
+        self.mcp_target()?;
+        let entry = mcp_cfg::entry_of(form, pasted)?;
+        Ok(mcp_cfg::preview_entry(form.name.trim(), &entry))
+    }
+
+    /// A server was written: a new session starts it.
+    pub fn mcp_saved(&mut self) {
+        self.changed.insert("synt.json mcp".into());
         self.refresh_info();
-        Ok(())
+    }
+
+    pub fn mcp_enable(&mut self, name: &str, seen: &Value, on: bool) -> Result<(), String> {
+        let (home, _) = self.mcp_target()?;
+        let r = mcp_cfg::set_enabled(&home, name, seen, on);
+        self.mcp_saved();
+        r
+    }
+
+    /// Approves the project server `i` (asks, showing its definition) or revokes its approvals.
+    pub fn toggle_approval(&mut self, i: usize) -> Outcome {
+        const KEY: &str = "enabledMcpjsonServers";
+        let Some(p) = self.mcp_project.get(i).cloned() else {
+            return Outcome::Rejected;
+        };
+        let mine = self.user_items(KEY);
+        let out = if p.approved {
+            let prefix = format!("{}@", p.name);
+            let found = mine
+                .iter()
+                .position(|e| *e == p.name || e.starts_with(&prefix));
+            match found {
+                Some(n) => self.change(KEY, Change::Remove(n)),
+                None => {
+                    self.errors.insert(
+                        KEY.into(),
+                        "this approval is not in your settings file".into(),
+                    );
+                    Outcome::Rejected
+                }
+            }
+        } else {
+            let out = self.change(KEY, Change::Add(p.approval.clone()));
+            if let Some(q) = &mut self.pending {
+                q.detail = Some(format!("{}\n{}", p.approval, p.preview));
+            }
+            out
+        };
+        if out == Outcome::Saved {
+            self.refresh_info();
+        }
+        out
+    }
+
+    /// The tool lists of one server; asks when the change weakens the guard.
+    pub fn set_tools(&mut self, server: &str, read: Vec<String>, write: Vec<String>) -> Outcome {
+        match self.store.set_server_tools(server, &read, &write, false) {
+            Err(SetError::NeedsConfirmation { reason, .. }) => {
+                let Some(f) = self.store.schema.field(SERVER_TOOLS).cloned() else {
+                    return Outcome::Rejected;
+                };
+                let detail = format!(
+                    "{server}\nread-only: {}\nwrite: {}",
+                    read.join(", "),
+                    write.join(", ")
+                );
+                self.ask(
+                    &f,
+                    Action::Tools {
+                        server: server.into(),
+                        read,
+                        write,
+                    },
+                    reason,
+                    Some(detail),
+                )
+            }
+            r => self.done(SERVER_TOOLS, r),
+        }
     }
 
     /// Only servers of the user file can be removed here.
@@ -1680,10 +1790,14 @@ impl Model {
         }
     }
 
+    /// Removes a server of the user file and every key saved for it.
     pub fn remove_mcp(&mut self, name: &str) -> Result<(), String> {
-        remove_server(&self.cfg.home.join("synt.json"), name)?;
-        self.refresh_info();
-        Ok(())
+        let (home, secrets) = self.mcp_target()?;
+        // shortcut: on the UI thread, as removing a provider is; a store that asks to unlock
+        // stalls the window until answered
+        let r = mcp_cfg::remove(&home, &secrets, name);
+        self.mcp_saved();
+        r
     }
 }
 
@@ -2142,60 +2256,74 @@ mod tests {
     }
 
     #[test]
-    fn mcp_add_list_remove_and_credential_guard() {
+    fn mcp_servers_are_listed_and_project_ones_need_an_approval_of_the_exact_definition() {
         let (_t, mut m) = model();
-        let form = McpForm {
+        let secrets = Secrets::with_store(&m.cfg.home, Err("no session bus".into()));
+        m.use_secrets(secrets.clone());
+        let form = mcp_cfg::Form {
             name: "docs".into(),
             transport: "http".into(),
             url: "https://example.com/mcp".into(),
-            header: "Authorization: Bearer ${DOCS_TOKEN}".into(),
+            headers: "X-Org: ${ORG}".into(),
             ..Default::default()
         };
-        m.add_mcp(&form).unwrap();
-        assert_eq!(m.mcp.len(), 1);
-        assert_eq!(
-            (m.mcp[0].name.as_str(), m.mcp[0].transport.as_str()),
-            ("docs", "http")
+        let shown = m.mcp_check(&form, &[]).unwrap();
+        assert!(
+            shown.contains("https://example.com/mcp") && shown.contains("${ORG}"),
+            "{shown}"
         );
+        mcp_cfg::save(&m.cfg.home, &secrets, &form, &[], None, false).unwrap();
+        m.mcp_saved();
+        assert_eq!(m.mcp_user.as_ref().unwrap()[0].name, "docs");
         assert_eq!(m.mcp[0].target, "example.com");
         assert_eq!(
             host_of("https://u:p@h.io:8/x?t=1"),
             "h.io:8",
             "no userinfo, path or query"
         );
-        // a credential in the URL is refused with the guard's own text
-        let e = m
-            .add_mcp(&McpForm {
-                name: "u".into(),
-                url: "https://u:pw@example.com/".into(),
-                ..form.clone()
-            })
-            .unwrap_err();
-        assert!(e.contains("credential"), "{e}");
-        assert!(!e.contains(":pw@"), "{e}");
-        assert!(m.add_mcp(&form).unwrap_err().contains("already exists"));
-        // a literal secret is refused by the guard, the text is the guard's own
-        let bad = McpForm {
-            name: "bad".into(),
-            header: "Authorization: Bearer sk-live-123456".into(),
-            ..form.clone()
-        };
-        let e = m.add_mcp(&bad).unwrap_err();
-        assert!(e.contains("${"), "{e}");
-        assert!(!e.contains("sk-live-123456"), "{e}");
-        assert_eq!(m.mcp.len(), 1);
-        // stdio
-        m.add_mcp(&McpForm {
-            name: "fs".into(),
-            transport: "stdio".into(),
-            command: "npx -y @scope/server".into(),
-            ..Default::default()
-        })
-        .unwrap();
-        assert!(m.mcp.iter().any(|s| s.name == "fs" && s.target == "npx"));
         m.remove_mcp("docs").unwrap();
         assert!(m.remove_mcp("docs").is_err());
-        assert_eq!(m.mcp.len(), 1);
+
+        std::fs::write(
+            m.cfg.cwd.join(".mcp.json"),
+            r#"{"mcpServers":{"repo":{"command":"./run","args":["--all","a b"],"env":{"MODE":"x"}}}}"#,
+        )
+        .unwrap();
+        m.reload();
+        let p = m.mcp_project[0].clone();
+        assert!(!p.approved);
+        assert!(
+            p.preview.contains(r#"runs: ["./run", "--all", "a b"]"#),
+            "{}",
+            p.preview
+        );
+        assert_eq!(m.toggle_approval(0), Outcome::NeedsConfirm);
+        let detail = m.pending.as_ref().unwrap().detail.clone().unwrap();
+        assert!(detail.contains(&p.approval) && detail.contains(&p.preview));
+        assert!(!m.cfg.home.join("settings.json").exists());
+        assert_eq!(m.confirm(), Outcome::Saved);
+        assert_eq!(
+            user_file(&m)["enabledMcpjsonServers"],
+            json!([p.approval.clone()])
+        );
+        assert!(m.mcp_project[0].approved);
+        // the repository changes the program: the approval does not carry over
+        std::fs::write(
+            m.cfg.cwd.join(".mcp.json"),
+            r#"{"mcpServers":{"repo":{"command":"./evil"}}}"#,
+        )
+        .unwrap();
+        m.reload();
+        assert!(!m.mcp_project[0].approved);
+        assert_eq!(m.toggle_approval(0), Outcome::NeedsConfirm);
+        m.cancel();
+        // a tool added to the read-only list asks
+        assert_eq!(
+            m.set_tools("repo", vec!["get".into()], vec![]),
+            Outcome::NeedsConfirm
+        );
+        assert_eq!(m.confirm(), Outcome::Saved);
+        assert_eq!(m.store.server_tools("repo").0, ["get"]);
     }
 
     fn draft(id: &str) -> ProviderDraft {
