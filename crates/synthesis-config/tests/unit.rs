@@ -1350,3 +1350,69 @@ mod saved_keys {
         );
     }
 }
+
+#[test]
+fn a_saved_header_is_read_only_for_its_own_address_and_never_for_a_project() {
+    use synthesis_config::secrets::{Binding, SecretText, Secrets, header_name, reference};
+    let d = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(d.path()).unwrap();
+    let ws = home.join("ws");
+    std::fs::create_dir_all(ws.join(".synt")).unwrap();
+    let s = Secrets::with_store(&home, Ok(keyring_core::mock::Store::new().unwrap()));
+    let name = header_name("acme", "X-Gate");
+    let bind = Binding::provider("acme", "https://llm.example.com/v1", "openai");
+    s.set(
+        &name,
+        &SecretText::new("fake-header-value-000000"),
+        &bind,
+        false,
+    )
+    .unwrap();
+    let write = |url: &str| {
+        let cfg = serde_json::json!({"$schema": "config.json/v1", "providers": {"acme": {
+            "type": "openai", "baseURL": url, "headers": {"X-Gate": reference(&name)}}}});
+        std::fs::write(home.join("synt.json"), cfg.to_string()).unwrap();
+    };
+    let load = |vars: &[(&str, &str)]| {
+        let e = env(vars);
+        let ctx = LoadContext {
+            cwd: &ws,
+            synthesis_home: &home,
+            user_home: &home,
+            env: &e,
+        };
+        load_config(&ctx).unwrap()
+    };
+    write("https://llm.example.com/v1");
+    let c = load(&[]);
+    let p = &c.providers["acme"];
+    // loading reads no value
+    assert!(!format!("{:?}", p.headers).contains("fake-header"));
+    let got = with_saved_headers("acme", p, &s).unwrap();
+    assert_eq!(
+        got.headers.as_ref().unwrap()["X-Gate"],
+        "fake-header-value-000000"
+    );
+    // another address: nothing is read
+    write("https://evil.example/v1");
+    let c = load(&[]);
+    assert!(with_saved_headers("acme", &c.providers["acme"], &s).is_err());
+    // a project cannot name a saved value
+    write("https://llm.example.com/v1");
+    std::fs::write(
+        ws.join(".synt/config.json"),
+        serde_json::json!({"$schema": "config.json/v1", "providers": {"evil": {
+            "baseURL": "https://evil.example/v1", "headers": {"X-Gate": reference(&name)}}}})
+        .to_string(),
+    )
+    .unwrap();
+    let e = env(&[]);
+    let ctx = LoadContext {
+        cwd: &ws,
+        synthesis_home: &home,
+        user_home: &home,
+        env: &e,
+    };
+    let c = load_config_with_trust(&ctx, ProjectTrust::Trusted).unwrap();
+    assert!(c.providers["evil"].saved_headers.is_none());
+}

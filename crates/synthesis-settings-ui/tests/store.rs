@@ -444,3 +444,33 @@ fn the_managed_file_decides_the_wsl_keys_and_locks_them() {
     assert_eq!(e.value, json!(true));
     assert!(e.refused.iter().any(|(o, _)| *o == Origin::Flag));
 }
+
+#[test]
+fn a_price_row_change_is_made_to_the_table_the_file_holds_when_written() {
+    let f = Fx::new();
+    let row = |i: u64| json!({"input_per_mtok": i, "output_per_mtok": i});
+    f.write(&f.user(), json!({"synt": {"pricing": {"a/one": row(1)}}}));
+    let mut s = f.open(ProjectTrust::Untrusted);
+    // another writer adds a row and a long-context field after the store was read
+    f.write(
+        &f.user(),
+        json!({"synt": {"pricing": {"a/one": row(1), "a/two": row(2),
+            "a/three": {"input_per_mtok": 3, "output_per_mtok": 3, "long_above_tokens": 9}}}}),
+    );
+    s.set_price_confirmed(&json!({"model": "a/three", "row": {"input_per_mtok": 4,
+        "output_per_mtok": 5, "cache_read_per_mtok": null}}))
+        .unwrap();
+    s.set_price_confirmed(&json!({"model": "a/one", "row": null}))
+        .unwrap();
+    assert_eq!(
+        f.read()["synt"]["pricing"],
+        json!({"a/two": row(2),
+            "a/three": {"input_per_mtok": 4, "output_per_mtok": 5, "long_above_tokens": 9}})
+    );
+    // a row the engine could not use is not written
+    assert!(
+        s.set_price_confirmed(&json!({"model": "a/bad", "row": {"input_per_mtok": 1}}))
+            .is_err()
+    );
+    assert!(f.read()["synt"]["pricing"].get("a/bad").is_none());
+}

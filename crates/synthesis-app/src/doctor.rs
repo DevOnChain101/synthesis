@@ -299,6 +299,12 @@ pub fn rows(env: &Env, cwd: &Path, trusted: bool) -> Vec<Row> {
             }
             for (raw_id, p) in &cfg.providers {
                 let id = san(raw_id);
+                if let Err(e) = synthesis_config::with_saved_headers(raw_id, p, &secrets) {
+                    add(
+                        Level::Warn,
+                        format!("provider {id}: a saved header: {}", san(&e.to_string())),
+                    );
+                }
                 match try_credential(raw_id, Some(p), &secrets, env) {
                     Err(e) => add(
                         Level::Warn,
@@ -581,7 +587,13 @@ fn saved_key_rows(cfg: &Config, secrets: &Secrets) -> Vec<(Level, String)> {
     let referred: Vec<&str> = cfg
         .providers
         .values()
-        .filter_map(|p| saved_ref(p).map(|(_, n)| n))
+        .flat_map(|p| {
+            let headers = p.saved_headers.iter().flat_map(|h| h.values());
+            saved_ref(p)
+                .map(|(_, n)| n)
+                .into_iter()
+                .chain(headers.map(String::as_str))
+        })
         .collect();
     let entries = match secrets.entries() {
         Ok(e) => e,

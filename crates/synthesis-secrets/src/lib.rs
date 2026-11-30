@@ -17,6 +17,8 @@ use sha2::{Digest, Sha256};
 use synthesis_platform::write_private_atomic;
 use zeroize::{Zeroize, Zeroizing};
 
+/// Shortest value that is saved: a shorter one cannot be masked in a session's output.
+pub const MIN_SECRET: usize = 8;
 /// Biggest stored payload (and so the biggest key file), as `{file:}` credentials.
 pub const MAX_PAYLOAD: usize = 4096;
 /// Service name of every entry in the OS store: what Keychain Access / Credential Manager show.
@@ -100,9 +102,14 @@ impl Binding {
     }
 }
 
-/// The one name slice 1 writes: `provider/<id>/apiKey`.
+/// The key of a provider: `provider/<id>/apiKey`.
 pub fn api_key_name(id: &str) -> String {
     format!("provider/{id}/apiKey")
+}
+
+/// A header value of a provider: `provider/<id>/header/<Header-Name>`.
+pub fn header_name(id: &str, header: &str) -> String {
+    format!("provider/{id}/header/{header}")
 }
 
 /// The reference a synt.json holds.
@@ -331,6 +338,11 @@ impl Secrets {
             return Err(failed("not a saved key name".into()));
         }
         let value = value.checked().map_err(failed)?;
+        if value.expose().len() < MIN_SECRET {
+            return Err(failed(format!(
+                "the value is shorter than {MIN_SECRET} characters, so it could not be masked in a session; it was not saved"
+            )));
+        }
         let chars: Vec<char> = value.expose().chars().collect();
         let last4 =
             (chars.len() >= 16).then(|| chars[chars.len() - 4..].iter().collect::<String>());

@@ -10,6 +10,7 @@ mod schema;
 mod store;
 
 pub use schema::{
-    Edit, Field, Kind, ListItem, Scope, Section, SettingsSchema, group_of, validate_kind,
+    Edit, Field, Kind, ListItem, Scope, Section, SettingsSchema, group_of, merge_price,
+    validate_kind,
 };
 pub use store::{Entry, Origin, SetError, SettingsStore};

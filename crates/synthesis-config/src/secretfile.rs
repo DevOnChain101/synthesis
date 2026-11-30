@@ -59,7 +59,7 @@ fn under(path: &str, dir: &str) -> bool {
 
 /// Paths under the user's home that hold other tools' credentials (matched as a folder, a file or, for
 /// `.cargo/credentials`, a prefix: `credentials.toml`).
-const SECRET_PATHS: [&str; 19] = [
+const SECRET_PATHS: [&str; 22] = [
     // the saved keys of the default synt home, also when `SYNT_HOME` points elsewhere
     ".synt/secrets",
     ".synt/secrets.json",
@@ -80,6 +80,10 @@ const SECRET_PATHS: [&str; 19] = [
     ".pypirc",
     ".cargo/credentials",
     ".local/share/keyrings",
+    // other coding agents' logins: never reused (ADR-011)
+    ".claude/.credentials.json",
+    ".claude.json",
+    ".codex/auth.json",
 ];
 
 /// Folders whose children are accounts' homes.
@@ -255,6 +259,14 @@ mod tests {
         assert!(ck("c:/users/runneradmin/.ssh/id_rsa", t, "d:/other").is_err());
         assert!(ck("/home/me/.synt/keys/k", "/home/me/.synt", "/elsewhere").is_ok());
         assert!(ck("/home/me/.aws/credentials", "/home/me/.synt", "/elsewhere").is_err());
+        for other in [
+            ".claude/.credentials.json",
+            ".claude.json",
+            ".codex/auth.json",
+        ] {
+            let p = format!("/home/me/{other}");
+            assert!(ck(&p, "/home/me/.synt", "/home/me").is_err(), "{p}");
+        }
         // the account root or above it, or a system folder: no exemption
         assert!(ck("c:/users/bob/.ssh/id_rsa", "c:/users", "d:/other").is_err());
         assert!(ck("/home/bob/.ssh/id_rsa", "/home", "/home/me").is_err());

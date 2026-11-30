@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use synthesis_app::mcp::{AddArgs, ScopeArg, add_server, plan, remove_server};
+use synthesis_app::model_cfg::{self, Edit as ModelEdit, Models};
 use synthesis_app::provider_cfg::{
-    self, Confirm, Ctx, Draft as ProviderDraft, Entry as ProviderEntry, Preflight,
+    self, Confirm, Ctx, Draft as ProviderDraft, Entry as ProviderEntry, Import, Preflight,
 };
 use synthesis_app::{Homes, load_config};
 use synthesis_config::secrets::{Backend, Binding, SecretText, Secrets, SetError as KeyError};
@@ -19,10 +20,13 @@ use synthesis_config::{
     saved_ref,
 };
 use synthesis_settings::load_settings_with_managed;
-use synthesis_settings_ui::{Edit, Field, Kind, Origin, Section, SetError, SettingsStore};
+use synthesis_settings_ui::{
+    Edit, Field, Kind, Origin, Section, SetError, SettingsStore, merge_price,
+};
 
 /// The Super Agent switch (`synthesis-settings-ui` schema). Written only by the person, after the disclosure.
 pub const ORCHESTRATOR: &str = "synt.orchestrator.enabled";
+pub const PRICING: &str = "synt.pricing";
 
 /// Why the switch cannot be used on this platform (`windows`: native Windows, where outcomes are refused).
 fn orchestrator_platform_lock(windows: bool) -> Option<String> {
@@ -154,6 +158,29 @@ impl KeyStore {
                 provider_cfg::delete_secret(home, secrets, name)
             }
             KeyStore::Engine(s) => s.secret_delete(name),
+        }
+    }
+    /// Copies a key the person already has (variable, file, `auth.json`) into this computer's
+    /// store and points the provider at it. An engine in WSL has no such call.
+    pub fn import(&self, id: &str, hash: &str, allow_file: bool) -> Result<Stored, String> {
+        let KeyStore::Local {
+            home,
+            user_home,
+            env,
+            secrets,
+        } = self
+        else {
+            return Err("a key inside WSL is not imported here: paste it instead".into());
+        };
+        let ctx = Ctx {
+            home,
+            user_home,
+            env,
+        };
+        match provider_cfg::import_key(&ctx, secrets, id, hash, allow_file) {
+            Ok(b) => Ok(Stored::Saved(b)),
+            Err(KeyError::NoSecureStore(why)) => Ok(Stored::NoSecureStore(why)),
+            Err(KeyError::Failed(why)) => Err(why),
         }
     }
     /// The value, for the reveal control: read in this process, never over a link to an engine.
@@ -294,6 +321,8 @@ pub enum Change {
     /// One item typed into a list editor.
     Add(String),
     Remove(usize),
+    /// A whole value (the price table).
+    Json(Value),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -400,8 +429,20 @@ pub struct McpForm {
 /// Where the doctor thread leaves its rows (or its timeout).
 type DoctorSlot = Arc<Mutex<Option<Result<Vec<synthesis_app::doctor::Row>, String>>>>;
 
+/// The four prices of a row of `synt.pricing`, as typed (the cache ones may be empty).
+pub const PRICE_KEYS: [&str; 4] = [
+    "input_per_mtok",
+    "output_per_mtok",
+    "cache_read_per_mtok",
+    "cache_write_per_mtok",
+];
+
 pub struct Model {
     pub cfg: Cfg,
+    /// The model choices of the user `synt.json`, or why they cannot be edited here.
+    pub models: Result<Models, String>,
+    /// `provider/model` of the configured and discovered models, for the pickers.
+    pub known_models: Vec<String>,
     /// This computer's saved keys (tests put a fake store here).
     secrets: Secrets,
     pub store: SettingsStore,
@@ -425,6 +466,9 @@ pub struct Model {
     /// The custom providers of the user `synt.json` (raw entries, never a key), or why they cannot be listed or edited.
     pub prov_entries: Vec<ProviderEntry>,
     pub prov_error: Option<String>,
+    /// What "Save into secure storage" would copy, by provider id (or why it cannot); empty in
+    /// WSL mode.
+    pub imports: BTreeMap<String, Result<Import, String>>,
     /// The provider whose connection is being tested, and the last answer `(provider, text)`.
     pub prov_testing: Option<String>,
     pub prov_result: Option<(String, String)>,
@@ -490,6 +534,23 @@ pub fn show_value(v: &Value) -> String {
     }
 }
 
+/// Whether `path` may be handed to the system's "open": a regular file itself (never a link, which
+/// a repository can point anywhere), a Markdown or JSON name, and not executable (macOS `open` runs
+/// an executable in Terminal). Anything else is only shown in the file manager.
+pub fn openable(path: &std::path::Path) -> bool {
+    let Ok(m) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    if std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0 {
+        return false;
+    }
+    let text = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("json"));
+    m.file_type().is_file() && text
+}
+
 pub fn origin_label(o: Origin) -> &'static str {
     match o {
         Origin::Default => "default",
@@ -524,6 +585,8 @@ impl Model {
             secrets: Secrets::open(&cfg.home),
             cfg,
             store,
+            models: Ok(Models::default()),
+            known_models: vec![],
             filter: String::new(),
             errors: BTreeMap::new(),
             pending: None,
@@ -537,6 +600,7 @@ impl Model {
             providers: vec![],
             prov_entries: vec![],
             prov_error: None,
+            imports: BTreeMap::new(),
             prov_testing: None,
             prov_result: None,
             prov_slot: Arc::default(),
@@ -729,10 +793,44 @@ impl Model {
                 Err(e) => (vec![], Some(e)),
             }
         };
+        self.imports.clear();
+        if self.prov_sink.is_none() && self.prov_error.is_none() {
+            let ctx = Ctx {
+                home: &c.home,
+                user_home: &c.user_home,
+                env: &c.env,
+            };
+            let ids = provider_cfg::BUILTIN_IDS
+                .into_iter()
+                .chain(self.prov_entries.iter().map(|e| e.id.as_str()));
+            for id in ids {
+                if let Some(p) = provider_cfg::import_plan(&ctx, id) {
+                    self.imports.insert(id.to_string(), p);
+                }
+            }
+        }
+        self.models = if self.prov_sink.is_some() {
+            Err(PROVIDERS_IN_ENGINE.into())
+        } else {
+            model_cfg::read(&c.home)
+        };
+        self.known_models.clear();
         let h = c.homes();
         match load_config(&c.env, &h, Some(&c.cwd), ProjectTrust::Untrusted) {
             Err(e) => self.mcp_error = Some(e),
             Ok(cfg) => {
+                for (id, p) in &cfg.providers {
+                    let mut ids = p.models.clone().unwrap_or_default();
+                    if let Some(cache) = synthesis_app::models::cache_of(&c.home, id, p) {
+                        ids.extend(cache.models.into_keys());
+                    }
+                    ids.sort();
+                    ids.dedup();
+                    self.known_models
+                        .extend(ids.iter().map(|m| {
+                            synthesis_harness::sanitize_for_display(&format!("{id}/{m}"))
+                        }));
+                }
                 let st = load_settings_with_managed(
                     &LoadContext {
                         cwd: &c.cwd,
@@ -850,7 +948,8 @@ impl Model {
                 range: "name".into(),
             },
             Kind::List(_) => Control::List(self.list_items(&f.key)),
-            Kind::ReadOnly => Control::Static(show_value(value)),
+            // the price table is drawn by its own editor
+            Kind::ReadOnly | Kind::Prices => Control::Static(show_value(value)),
         }
     }
 
@@ -947,6 +1046,7 @@ impl Model {
                 .trim()
                 .parse::<u64>()
                 .map_or(Value::String(t), |n| json!(n)),
+            (Change::Json(v), Kind::Prices) => v,
             (Change::Text(t), Kind::Text) => Value::String(t.trim().into()),
             (Change::Text(t), Kind::Float { .. }) => t
                 .trim()
@@ -1019,7 +1119,11 @@ impl Model {
             );
             return Outcome::Rejected;
         }
-        let r = self.store.set_confirmed(&p.key, p.value);
+        let r = if p.key == PRICING {
+            self.store.set_price_confirmed(&p.value)
+        } else {
+            self.store.set_confirmed(&p.key, p.value)
+        };
         self.done(&p.key, r)
     }
 
@@ -1212,12 +1316,13 @@ impl Model {
         &self,
         d: &ProviderDraft,
         editing: bool,
+        name: &str,
         value: SecretText,
     ) -> Result<NewKey, String> {
         let id = d.id.trim();
         Ok(NewKey {
             bind: provider_cfg::binding_of(id, d.protocol, &d.base_url)?,
-            name: synthesis_config::secrets::api_key_name(id),
+            name: name.to_string(),
             draft: d.clone(),
             editing,
             value,
@@ -1234,8 +1339,112 @@ impl Model {
         }
     }
 
-    /// Removes the provider and its saved key.
-    pub fn remove_provider(&mut self, id: &str) -> Result<(), String> {
+    /// Whether provider `id` refers to a saved key or header value.
+    pub fn has_saved_values(&self, id: &str) -> bool {
+        let prefix = format!("provider/{id}/");
+        self.secrets
+            .entries()
+            .is_ok_and(|e| e.keys().any(|n| n.starts_with(&prefix)))
+    }
+
+    /// Writes a model choice to the user `synt.json`; a new session reads it.
+    pub fn edit_models(&mut self, e: &ModelEdit) -> Result<(), String> {
+        self.providers_writable()?;
+        model_cfg::apply(&self.cfg.home, e)?;
+        self.changed.insert("synt.json models".into());
+        self.refresh_info();
+        Ok(())
+    }
+
+    /// Forgets the model chosen with `/model`, so the default of `synt.json` is used.
+    pub fn use_default_model(&mut self) -> Result<(), String> {
+        self.providers_writable()?;
+        synthesis_config::clear_state_model(&self.cfg.home)
+            .map_err(|e| format!("state.json cannot be written: {}", e.kind()))?;
+        self.changed.insert("synt.json models".into());
+        self.refresh_info();
+        Ok(())
+    }
+
+    /// The rows of `synt.pricing` in the user file.
+    pub fn prices(&self) -> serde_json::Map<String, Value> {
+        self.store
+            .entry(PRICING)
+            .and_then(|e| e.value.as_object().cloned())
+            .unwrap_or_default()
+    }
+
+    /// Adds or changes the row of `model` (`None`: removes it); the write asks first. `prices`
+    /// as typed, in the order of [`PRICE_KEYS`].
+    pub fn set_price(&mut self, model: &str, prices: Option<[String; 4]>) -> Outcome {
+        let fields = prices.map(|typed| {
+            PRICE_KEYS
+                .iter()
+                .zip(typed)
+                .map(|(key, text)| {
+                    let text = text.trim();
+                    // not a number: the schema's own message names the field
+                    let v = text.parse::<f64>().ok().filter(|n| n.is_finite());
+                    let v = if text.is_empty() {
+                        Value::Null
+                    } else {
+                        v.map_or(json!(text), |n| json!(n))
+                    };
+                    ((*key).to_string(), v)
+                })
+                .collect::<serde_json::Map<_, _>>()
+        });
+        // one row's change: it is applied to the file as it is when the person confirms
+        let change = json!({"model": model.trim(), "row": fields});
+        // checked before the question: a confirmation is not asked for a row that cannot be saved
+        let mut table = self.prices();
+        merge_price(&mut table, &change);
+        if let Err(why) = synthesis_settings_ui::validate_kind(Kind::Prices, &Value::Object(table))
+        {
+            self.errors.insert(PRICING.into(), why);
+            return Outcome::Rejected;
+        }
+        self.change(PRICING, Change::Json(change))
+    }
+
+    /// Reads every file again: they may have been edited outside the app.
+    pub fn reload(&mut self) {
+        self.store.reload();
+        self.refresh_info();
+    }
+
+    /// Runs the doctor checks again.
+    pub fn rerun_doctor(&mut self) {
+        self.doctor = None;
+        self.doctor_error = None;
+        self.start_doctor();
+    }
+
+    /// `settings.json` or `synt.json` of the synt home, for the person's own editor: a missing one
+    /// is started empty.
+    pub fn ensure_file(&self, name: &str) -> Result<PathBuf, String> {
+        let path = self.cfg.home.join(name);
+        if !path.exists() {
+            let text = if name == "synt.json" {
+                format!(
+                    "{{\n  \"$schema\": \"{}\"\n}}\n",
+                    synthesis_config::SCHEMA_V1
+                )
+            } else {
+                "{}\n".to_string()
+            };
+            synthesis_settings::edit_json_atomic(&path, name, |v| {
+                *v = serde_json::from_str(&text)?;
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(path)
+    }
+
+    /// Removes the provider; `delete_keys` also removes its saved key and header values (an engine
+    /// in WSL always does).
+    pub fn remove_provider(&mut self, id: &str, delete_keys: bool) -> Result<(), String> {
         if let Some(s) = self.prov_sink.clone() {
             s.remove(id)?;
             self.relist_provider();
@@ -1244,7 +1453,11 @@ impl Model {
         self.providers_writable()?;
         // shortcut: on the UI thread, as the file edit is; a store that asks to unlock stalls the
         // window until answered
-        let r = provider_cfg::remove_with_key(&self.cfg.home, &self.secrets, id);
+        let r = if delete_keys {
+            provider_cfg::remove_with_key(&self.cfg.home, &self.secrets, id)
+        } else {
+            provider_cfg::remove(&self.cfg.home, id)
+        };
         self.prov_result = None;
         self.refresh_info();
         r
@@ -1821,6 +2034,7 @@ mod tests {
             models: "m1 | Model One | 128k | 8k | low,high".into(),
             headers: String::new(),
             confirmed: String::new(),
+            auth_header: String::new(),
         }
     }
 
@@ -1868,8 +2082,8 @@ mod tests {
             std::fs::read_to_string(m.cfg.home.join("synt.json")).unwrap(),
             before
         );
-        m.remove_provider("acme").unwrap();
-        assert!(m.prov_entries.is_empty() && m.remove_provider("acme").is_err());
+        m.remove_provider("acme", true).unwrap();
+        assert!(m.prov_entries.is_empty() && m.remove_provider("acme", true).is_err());
     }
 
     /// The engine inside the distro, as far as Settings can tell: its own home, reached only through the sink.
@@ -1969,7 +2183,7 @@ mod tests {
         let mut http = draft("plain");
         http.base_url = "http://llm.example.com/v1".into();
         assert!(m.save_provider(&http, false).is_err());
-        m.remove_provider("acme").unwrap();
+        m.remove_provider("acme", true).unwrap();
         assert!(m.prov_entries.is_empty());
         // Test connection stays native-only
         assert!(m.provider_preflight("acme").is_err());
@@ -1990,7 +2204,9 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(m.provider_confirmation(&d), Ok(None));
-        let key = m.new_key(&d, true, SecretText::new(KEY)).unwrap();
+        let key = m
+            .new_key(&d, true, "provider/openai/apiKey", SecretText::new(KEY))
+            .unwrap();
         assert_eq!(key.bind.base_url, "https://api.openai.com/v1");
         let keys = m.key_store().unwrap();
         let name = "provider/openai/apiKey";
@@ -2015,7 +2231,9 @@ mod tests {
         m.save_provider(&draft("acme"), false).unwrap();
         let mut again = draft("acme");
         again.api_key = "{secret:provider/acme/apiKey}".into();
-        let new = m.new_key(&again, false, SecretText::new(KEY)).unwrap();
+        let new = m
+            .new_key(&again, false, "provider/acme/apiKey", SecretText::new(KEY))
+            .unwrap();
         let e = keys.set(&new, true).unwrap_err();
         assert!(e.contains("already exists"), "{e}");
     }

@@ -10,7 +10,7 @@ use synthesis_settings::{
     UiSettings, edit_json_atomic, load_settings_layers, local_settings_path, read_json,
 };
 
-use crate::schema::{Edit, Field, Kind, Scope, SettingsSchema, validate_kind};
+use crate::schema::{Edit, Field, Kind, Scope, SettingsSchema, merge_price, validate_kind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
@@ -185,6 +185,45 @@ impl SettingsStore {
     /// [`Self::set`] after the person confirmed the [`Edit::Confirm`] reason.
     pub fn set_confirmed(&mut self, key: &str, value: Value) -> Result<Vec<String>, SetError> {
         self.write(key, Some(value), true)
+    }
+
+    /// The confirmed change of one `synt.pricing` row (see [`merge_price`]), made to the table the
+    /// file holds at the moment of writing: rows changed elsewhere meanwhile stay.
+    pub fn set_price_confirmed(&mut self, change: &Value) -> Result<Vec<String>, SetError> {
+        let key = "synt.pricing";
+        let bad = |why: String| SetError::Invalid {
+            key: key.into(),
+            why,
+        };
+        self.reload();
+        if self.entry(key).is_some_and(|e| e.origin == Origin::Managed) {
+            return Err(SetError::Locked { key: key.into() });
+        }
+        edit_json_atomic(&self.user_path, "user settings", |doc| {
+            let mut table = match doc.pointer("/synt/pricing") {
+                None => Map::new(),
+                Some(Value::Object(t)) => t.clone(),
+                Some(_) => return Err(invalid(format!("{key}: it is not a table"))),
+            };
+            merge_price(&mut table, change);
+            let table = Value::Object(table);
+            validate_kind(Kind::Prices, &table).map_err(invalid)?;
+            if has_secret_literal(&table) {
+                return Err(invalid(
+                    "looks like a credential; settings never hold credentials".into(),
+                ));
+            }
+            apply(doc, &["synt", "pricing"], Some(table))
+        })
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::InvalidInput => bad(e.to_string()),
+            _ => SetError::Io {
+                key: key.into(),
+                msg: e.to_string(),
+            },
+        })?;
+        self.reload();
+        Ok(self.diagnostics.clone())
     }
 
     /// Removes `key` from the USER file (back to the default or a lower layer).

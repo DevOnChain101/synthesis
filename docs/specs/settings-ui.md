@@ -454,6 +454,14 @@ Command fields (class X) use the same confirm. `synt.verification.checks`: rows 
 "Advanced > Open settings.json" opens the file in the default editor; the popup reloads on focus (`SettingsStore::reload`). It is
 optional; nothing in this spec requires it.
 
+**As built (slices 2 and 3, 2026-11-30).** Narrower or different from the text above:
+- Sections without settings yet (Notifications) are not listed. Keys of later slices stay read-only rows in their section.
+- Import runs only in the desktop process (no engine method), so it is not offered in WSL mode. A custom entry must name its
+  protocol; a literal key in `synt.json` is not imported (that would remove the source). "Delete all saved keys" is not built.
+- Profiles are `{candidates: [...]}` as `config.json/v1` allows (no small model or effort), and the engine does not read them.
+- `synt.pricing` edits the four per-token prices; long-context fields written by hand are kept.
+- One pasted secret per Save; the provider's `Models` list stays a text area (rows are not built).
+
 ## 5. Phased plan (one PR per slice)
 
 Every slice: `cargo fmt --all --check`, clippy and tests on the workspace and `-p synthesis-desktop`, 3-OS CI green; docs updated

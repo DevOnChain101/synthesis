@@ -69,5 +69,7 @@ libc = "0.2"
 rustix = { version = "1", features = ["termios", "stdio", "fs"] }
 
 [dev-dependencies]
+# its mock store only: tests never reach a real keychain
+keyring-core = "1.1.0"
 synthesis-app = { path = ".", features = ["inproc-test", "click-test"] }
 time = { version = "0.3", features = ["formatting", "macros"] }
