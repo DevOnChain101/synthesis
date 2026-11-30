@@ -748,6 +748,12 @@ mod side {
         assert!(panes(&sa, v)[1].is_empty());
         // alone it takes the whole column
         assert!((height(v, "sa-pane-details") - height(v, "sa-side")).abs() < 1.);
+        // a narrow window floats the column under the title row: its buttons stay reachable
+        v.simulate_resize(size(px(1000.), px(800.)));
+        v.run_until_parked();
+        assert!(v.debug_bounds("sa-side").unwrap().top() >= px(TITLE_ROW_H));
+        click(v, "sa-dock-terminal");
+        assert_eq!(shown(&sa, v), [Segment::Terminal, Segment::Details]);
         finish(&f, &sa, v);
     }
 

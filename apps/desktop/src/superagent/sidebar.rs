@@ -14,7 +14,7 @@ use gpui::{
 use super::frames::Frame;
 use super::kit;
 use super::tokens::{self as t, hsla};
-use super::{SuperAgentView, ib};
+use super::{SuperAgentView, TITLE_ROW_H, ib};
 use crate::tui_view::ChatTab;
 
 pub const DEFAULT_W: f32 = 340.;
@@ -554,7 +554,8 @@ impl SuperAgentView {
         Some(if overlay {
             div()
                 .absolute()
-                .top_0()
+                // under the title row: its buttons open and close the panes
+                .top(px(TITLE_ROW_H))
                 .right_0()
                 .bottom(px(t::S2))
                 .pr(px(t::S2))
