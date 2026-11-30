@@ -610,6 +610,7 @@ mod tests {
     #[test]
     fn one_line_waits_for_the_engine_and_a_refused_start_holds_none() {
         let (_t, mut c) = ctl();
+        c.live.starting = false;
         assert_eq!(c.hold("first"), Hold::Open(String::new()));
         // the surface could not start anything: the line is not kept
         assert!(c.start_refused() && c.after_start.is_none());
@@ -659,13 +660,14 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_sent_or_stamped_without_an_engine() {
+    fn without_an_engine_nothing_is_closed_or_followed_up_and_an_ended_turn_counts_as_activity() {
         let (_t, mut c) = ctl();
         c.interrupt();
         c.inject("main".into(), "x".into());
+        let a = c.apply(vec![]);
+        assert!(!a.ended && c.activity.get() == 0 && !c.follow_up());
         let a = c.apply(vec![UiMsg::Stopped]);
-        assert!(a.stopped.is_none() && !c.follow_up());
-        assert_eq!(c.activity.get(), 0);
+        assert!(a.stopped.is_none() && a.ended && c.activity.get() > 0);
     }
 
     /// The store's refusal text is the one `locked_hint` matches.
