@@ -72,6 +72,8 @@ read at the resolved path the dialog named and refused if the path resolves else
 and `CODEX_*` variables are not imported, and `{file:}` may not name `~/.claude/.credentials.json`, `~/.claude.json` or
 `~/.codex/auth.json`. A value under 8 characters is not saved (it could not be masked).
 
+**Links and images in model and repository text (desktop).** Every markdown view goes through `widgets/mdsafe.rs`: no image is ever loaded from a path or a URL (set explicitly, not by the lack of an HTTP client). The Super Agent chats never open a link. The TUI view's chat, its plan dialog and the file explorer preview (the Super Agent sidebar shows the same one) open nothing on a click: a native dialog shows the real address (invisible characters escaped, cut after 600) with Cancel first, so Return opens nothing; Open is offered only for an `http(s)` address the terminal pane would offer (at most 200 ASCII characters, no userinfo, plain host); any other address (`file:`, app schemes, UNC and relative paths) can only be copied, in the escaped form shown. The terminal pane's own link bar is unchanged; the browser pane's "Open in your browser" is offered only for an address the person typed.
+
 **Opening files from Settings.** "Open" is offered only for a regular, non-executable `.md` / `.json` file that is not a link
 (checked again at the click); anything else is only revealed in the file manager, so a repository's `AGENTS.md` cannot start a
 program.

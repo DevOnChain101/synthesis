@@ -1818,9 +1818,11 @@ impl AssistantMd {
 
 impl RenderOnce for AssistantMd {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        gpui_base::TextView::markdown(self.id, self.text)
-            .style(assistant_style(cx.theme()))
-            .selectable(true)
+        crate::widgets::mdsafe::guarded(
+            gpui_base::TextView::markdown(self.id, self.text)
+                .style(assistant_style(cx.theme()))
+                .selectable(true),
+        )
     }
 }
 
