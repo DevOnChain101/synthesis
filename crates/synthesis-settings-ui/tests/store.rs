@@ -241,11 +241,7 @@ fn sensitive_keys_need_confirmation_and_some_are_never_editable() {
             "{k}"
         );
     }
-    for k in [
-        "synt.mcp.servers",
-        "enableAllProjectMcpServers",
-        "synt.browser.secrets",
-    ] {
+    for k in ["synt.mcp.servers", "enableAllProjectMcpServers"] {
         assert!(
             matches!(st.set(k, json!([])), Err(SetError::NotEditable { .. })),
             "{k}"

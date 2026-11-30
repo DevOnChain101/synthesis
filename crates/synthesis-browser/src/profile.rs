@@ -220,6 +220,20 @@ pub fn registrable_domain(host: &str) -> String {
     psl::domain_str(&h).map_or(h.clone(), str::to_owned)
 }
 
+/// A host a person may add to a profile: a domain somebody registered (never a bare suffix such
+/// as `com` or `co.uk`), `localhost` or an IP address.
+pub fn is_site(host: &str) -> bool {
+    host == "localhost" || host.parse::<IpAddr>().is_ok() || {
+        let labels = host.split('.').all(|l| {
+            !l.is_empty()
+                && !l.starts_with('-')
+                && l.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        });
+        labels && host.contains('.') && psl::domain_str(host).is_some()
+    }
+}
+
 /// What the person logged in to, recorded per profile (no credentials).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Meta {

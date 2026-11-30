@@ -83,12 +83,13 @@ impl<'de> Deserialize<'de> for SecretText {
 /// What a saved key may be used for. All three must match what the provider will use.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binding {
-    /// `provider` or `mcp`.
+    /// `provider`, `mcp` or `browser`.
     pub kind: String,
     pub id: String,
-    /// For an MCP server: a digest of its command or URL and plain settings.
+    /// For an MCP server: a digest of its command or URL and plain settings. For a browser
+    /// login: the origins it may be typed into and the kind of field.
     pub base_url: String,
-    /// `anthropic`, `openai` or `mcp`.
+    /// `anthropic`, `openai`, `mcp` or `browser`.
     pub protocol: String,
 }
 
@@ -99,6 +100,20 @@ impl Binding {
             id: id.into(),
             base_url: base_url.into(),
             protocol: protocol.into(),
+        }
+    }
+
+    /// A browser login: its name, the normalised origins it may be typed into (any order) and
+    /// the field it may be typed into (empty: any).
+    pub fn browser(name: &str, origins: &[String], field: &str) -> Self {
+        let mut origins = origins.to_vec();
+        origins.sort();
+        origins.dedup();
+        Self {
+            kind: "browser".into(),
+            id: name.into(),
+            base_url: format!("{} {field}", origins.join(",")),
+            protocol: "browser".into(),
         }
     }
 
@@ -130,15 +145,22 @@ pub fn header_name(id: &str, header: &str) -> String {
     format!("provider/{id}/header/{header}")
 }
 
+/// The saved value of a browser login: `browser/<name>`.
+pub fn browser_name(name: &str) -> String {
+    format!("browser/{name}")
+}
+
 /// The reference a synt.json holds.
 pub fn reference(name: &str) -> String {
     format!("{{secret:{name}}}")
 }
 
-/// `provider/...` or `mcp/...`, at most 128 of `A-Za-z0-9 . _ - /`.
+/// `provider/...`, `mcp/...` or `browser/...`, at most 128 of `A-Za-z0-9 . _ - /`.
 pub fn valid_name(name: &str) -> bool {
     name.len() <= 128
-        && (name.starts_with("provider/") || name.starts_with("mcp/"))
+        && ["provider/", "mcp/", "browser/"]
+            .iter()
+            .any(|p| name.starts_with(p))
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
@@ -242,6 +264,12 @@ enum Os {
 pub struct Secrets {
     home: PathBuf,
     os: Os,
+}
+
+impl std::fmt::Debug for Secrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Secrets({:?})", self.home)
+    }
 }
 
 impl Secrets {

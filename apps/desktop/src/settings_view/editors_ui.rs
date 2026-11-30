@@ -1,5 +1,5 @@
 //! The editors of settings that are not one value (docs/specs/settings-ui.md 4.6, 4.7): hooks,
-//! required checks and notifications. `synthesis_settings_ui` checks and writes; this file holds
+//! required checks and notifications (the browser's are in `browser_ui`). `synthesis_settings_ui` checks and writes; this file holds
 //! the inputs and paints. A change that runs something is written only after the dialog that shows
 //! it was read to its end.
 
@@ -15,6 +15,7 @@ use synthesis_settings_ui::{
     CheckForm, Compound, HOOK_EVENTS, HookAt, HookForm, NotifyForm, Origin,
 };
 
+use super::browser_ui::BrowserEditors;
 use super::model::{Model, Outcome, origin_label};
 use super::{SettingsView, btn, ring, small, switch};
 
@@ -187,6 +188,7 @@ pub(super) struct Editors {
     pub notify_timeout: Entity<InputState>,
     pub network: bool,
     pub include_text: bool,
+    pub browser: BrowserEditors,
 }
 
 impl Editors {
@@ -208,6 +210,7 @@ impl Editors {
             notify_timeout: line("10", window, cx),
             network: false,
             include_text: false,
+            browser: BrowserEditors::new(window, cx),
         }
     }
 }
@@ -253,6 +256,7 @@ impl SettingsView {
     ) {
         let Some(m) = &mut self.model else { return };
         self.notice = None;
+        self.editors.browser.allow_file = false;
         if m.compound(c.clone()) == Outcome::Saved {
             self.compound_saved(&c, window, cx);
         }
@@ -269,6 +273,9 @@ impl SettingsView {
             Compound::Hook { .. } => self.hook_clear(window, cx),
             Compound::Check { .. } => self.check_clear(window, cx),
             Compound::Notify(_) => self.editors_seed(window, cx),
+            Compound::Login { .. } => self.login_saved(c, window, cx),
+            Compound::Profile { .. } => self.profile_clear(window, cx),
+            Compound::Approve { .. } => {}
         }
     }
 
@@ -383,7 +390,7 @@ impl SettingsView {
         self.ask_compound(Compound::Notify(Some(form)), window, cx);
     }
 
-    fn error_of(&self, m: &Model, key: &str) -> Option<AnyElement> {
+    pub(super) fn error_of(&self, m: &Model, key: &str) -> Option<AnyElement> {
         m.errors.get(key).map(|e| {
             small(san(e), t::ERROR)
                 .debug_selector({

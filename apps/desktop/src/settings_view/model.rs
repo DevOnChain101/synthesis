@@ -1324,6 +1324,30 @@ impl Model {
         }
     }
 
+    pub fn home(&self) -> &std::path::Path {
+        &self.cfg.home
+    }
+
+    /// What the index says about the saved value of a browser login. Reads no value.
+    pub fn saved_login_state(&self, name: &str, entry: &Value) -> String {
+        let mut one = serde_json::Map::new();
+        one.insert(name.into(), entry.clone());
+        let spec = synthesis_browser::secret::parse_secrets(&one)
+            .0
+            .remove(name);
+        match self
+            .secrets
+            .entry(&synthesis_config::secrets::browser_name(name))
+        {
+            None => "no value is saved: edit and paste it".into(),
+            Some(e) if spec.is_none_or(|s| s.binding(name) != e.bind) => {
+                "the saved value was saved for other addresses or fields: edit and paste it again"
+                    .into()
+            }
+            Some(e) => format!("value saved ({})", e.backend.label()),
+        }
+    }
+
     pub fn trusted_project(&self) -> bool {
         self.cfg.trust == ProjectTrust::Trusted
     }

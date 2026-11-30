@@ -6,6 +6,8 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
+use synthesis_browser::secret::{SecretSpec, Source, parse_secrets};
+use synthesis_config::secrets::{Binding, browser_name, reference};
 use synthesis_harness::sanitize_for_display;
 use synthesis_mcp::Workspace;
 
@@ -64,6 +66,28 @@ pub struct NotifyForm {
     pub include_text: bool,
 }
 
+/// A browser login as typed. The value itself is never here: a pasted one goes to the key
+/// store, and the file holds a reference.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LoginForm {
+    pub name: String,
+    /// One origin per line.
+    pub origins: String,
+    /// `password`, `username`, `totp` or empty (any field).
+    pub field: String,
+    /// `{env:SYNT_...}` or `{file:/...}`; empty: the pasted value, or what the file holds.
+    pub reference: String,
+}
+
+/// A use of a login that needs no question (for runs nobody can answer).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Approval {
+    /// Browsing with a saved profile.
+    Profile(String),
+    /// Typing a login's value into one of its origins.
+    Secret { secret: String, origin: String },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Compound {
     /// Adds (`old: None`), replaces or removes (`new: None`) one hook.
@@ -78,6 +102,192 @@ pub enum Compound {
     },
     /// Writes the notification settings, or removes them (`None`).
     Notify(Option<NotifyForm>),
+    /// Adds, replaces or removes one `synt.browser.secrets` entry. `pasted`: its value was just
+    /// pasted and is saved in the key store before this is written.
+    Login {
+        old: Option<(String, Value)>,
+        new: Option<LoginForm>,
+        pasted: bool,
+    },
+    /// Sets the extra domains of one browser profile (one per line), or removes its entry.
+    Profile {
+        name: String,
+        old: Option<Value>,
+        domains: Option<String>,
+    },
+    /// Adds or removes one pre-approval.
+    Approve { what: Approval, add: bool },
+}
+
+fn lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().map(str::trim).filter(|l| !l.is_empty())
+}
+
+/// `entry` as the engine reads it, or why it would be skipped.
+fn login_spec(name: &str, entry: &Value) -> Result<SecretSpec, String> {
+    let mut one = Map::new();
+    one.insert(name.into(), entry.clone());
+    let (mut ok, diag) = parse_secrets(&one);
+    ok.remove(name).ok_or_else(|| {
+        diag.first()
+            .map(|d| d.trim_end_matches(", skipped").to_string())
+            .unwrap_or_else(|| "the entry is not valid".into())
+    })
+}
+
+/// The checked entry of a login form: `base` (what it replaces) with the form's keys over it.
+fn login_entry(
+    f: &LoginForm,
+    base: Option<&Value>,
+    pasted: bool,
+    guard: &Guard,
+) -> Result<(Value, SecretSpec), String> {
+    let name = f.name.as_str();
+    let reference_typed = f.reference.trim();
+    let old_source = base.and_then(|b| b["source"].as_str());
+    let source = match (pasted, reference_typed) {
+        (true, "") => reference(&browser_name(name)),
+        (true, _) => return Err("give a pasted value or a reference, not both".into()),
+        (false, "") => old_source
+            .ok_or("paste the value, or give an {env:...} or {file:...} reference")?
+            .to_string(),
+        (false, r) if r.starts_with("{secret:") && Some(r) != old_source => {
+            return Err("reference: use {env:SYNT_...} or {file:/...}, or paste the value".into());
+        }
+        (false, r) => r.to_string(),
+    };
+    plain("reference", &source, 4096)?;
+    let mut origins = vec![];
+    for o in lines(&f.origins) {
+        plain("origins", o, 512)?;
+        origins.push(o);
+    }
+    let mut e = base.and_then(Value::as_object).cloned().unwrap_or_default();
+    e.insert("source".into(), json!(source));
+    e.insert("origins".into(), json!(origins));
+    match f.field.as_str() {
+        "" => e.shift_remove("field_kind"),
+        k => e.insert("field_kind".into(), json!(k)),
+    };
+    let mut e = Value::Object(e);
+    let spec = login_spec(name, &e)?;
+    // what is written is what the engine compares: the normalised origins
+    e["origins"] = json!(spec.origins);
+    match &spec.source {
+        Source::File(p) if guard.names(&p.to_string_lossy(), false) => {
+            return Err(
+                "reference: the file is inside the workspace; a project would decide the value"
+                    .into(),
+            );
+        }
+        Source::Saved(_) if !pasted => {
+            let before = base.and_then(|b| login_spec(name, b).ok());
+            if before.is_none_or(|b| b.binding(name) != spec.binding(name)) {
+                return Err(
+                    "a saved value is only typed where it was saved for. Paste the value again"
+                        .into(),
+                );
+            }
+        }
+        _ => {}
+    }
+    Ok((e, spec))
+}
+
+fn login_lines(name: &str, entry: &Value, pasted: bool) -> String {
+    let shown = |v: &Value| sanitize_for_display(v.as_str().unwrap_or("?"));
+    let mut out = vec![format!("login: {}", sanitize_for_display(name))];
+    for o in entry["origins"].as_array().into_iter().flatten() {
+        out.push(format!("may be typed into: {}", shown(o)));
+    }
+    out.push(match entry["field_kind"].as_str() {
+        Some(k) => format!("only into a {} field", sanitize_for_display(k)),
+        None => "into any text field".into(),
+    });
+    let source = shown(&entry["source"]);
+    out.push(if source.starts_with("{secret:") {
+        if pasted {
+            "value: the one pasted now, saved on this computer".into()
+        } else {
+            "value: the one saved on this computer".into()
+        }
+    } else {
+        format!("value read from: {source}")
+    });
+    out.join("\n")
+}
+
+/// Keeps the pre-approved (login, origin) pairs `keep` accepts.
+fn retain_approvals(doc: &mut Value, keep: impl Fn(&Value) -> bool) {
+    if let Some(a) = doc
+        .pointer_mut("/synt/browser/approved/secrets")
+        .and_then(Value::as_array_mut)
+    {
+        a.retain(|x| keep(x));
+    }
+}
+
+/// `synt.browser.<table>.<name>`, only if it still holds `old`.
+fn change_entry(
+    doc: &mut Value,
+    table: &str,
+    name: &str,
+    old: Option<&Value>,
+    new: Option<&Value>,
+) -> Result<(), String> {
+    let now = doc
+        .get("synt")
+        .and_then(|s| s.get("browser"))
+        .and_then(|b| b.get(table))
+        .and_then(|t| t.get(name));
+    if now != old {
+        return Err(match old {
+            Some(_) => GONE.into(),
+            None => format!("{name}: there is already an entry of this name; edit it"),
+        });
+    }
+    apply(doc, &["synt", "browser", table, name], new.cloned()).map_err(|e| e.to_string())
+}
+
+fn change_approval(doc: &mut Value, what: &Value, list: &str, add: bool) -> Result<(), String> {
+    let path = ["synt", "browser", "approved", list];
+    let mut all = match path.iter().try_fold(&*doc, |d, s| d.get(s)) {
+        None => vec![],
+        Some(Value::Array(a)) => a.clone(),
+        Some(_) => return Err("synt.browser.approved: it is not a list in the file".into()),
+    };
+    // an entry of the file may carry keys of its own
+    let same = |x: &Value| match what.as_object() {
+        Some(o) => o.iter().all(|(k, v)| x.get(k) == Some(v)),
+        None => x == what,
+    };
+    if add {
+        if !all.iter().any(same) {
+            all.push(what.clone());
+        }
+    } else {
+        all.retain(|x| !same(x));
+    }
+    apply(doc, &path, Some(Value::Array(all))).map_err(|e| e.to_string())
+}
+
+impl Compound {
+    /// The store name and binding a pasted login value must be saved under.
+    pub fn saved_binding(&self) -> Option<(String, Binding)> {
+        let Compound::Login {
+            new: Some(f),
+            pasted: true,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let name = browser_name(&f.name);
+        let e = json!({"source": reference(&name), "origins": lines(&f.origins).collect::<Vec<_>>(),
+            "field_kind": Some(f.field.as_str()).filter(|k| !k.is_empty())});
+        let spec = login_spec(&f.name, &e).ok()?;
+        Some((name, spec.binding(&f.name)))
+    }
 }
 
 /// What the person is asked before a [`Compound`] is written.
@@ -604,6 +814,170 @@ impl SettingsStore {
                         confirm: true,
                     },
                     edit: Box::new(move |doc| change_checks(doc, old.as_ref(), new.as_ref())),
+                })
+            }
+            Compound::Login { old, new, pasted } => {
+                let key = "synt.browser.secrets";
+                let name = match (old, new) {
+                    (Some((n, _)), Some(f)) if *n != f.name => {
+                        return Err(bad(key)("a login is not renamed; add another".into()));
+                    }
+                    (Some((n, _)), _) => n.clone(),
+                    (None, Some(f)) => f.name.clone(),
+                    (None, None) => return Err(bad(key)("nothing to change".into())),
+                };
+                let old = old.as_ref().map(|(_, v)| v.clone());
+                let new = new
+                    .as_ref()
+                    .map(|f| login_entry(f, old.as_ref(), *pasted, &guard))
+                    .transpose()
+                    .map_err(bad(key))?;
+                let (reason, detail) = match (&new, &old) {
+                    (Some((e, _)), _) => (
+                        "The agent will be able to have this value typed into pages of these addresses (it never sees the value)",
+                        login_lines(&name, e, *pasted),
+                    ),
+                    (None, Some(e)) => (
+                        "The login and its pre-approvals are removed, and a value saved for it is deleted",
+                        login_lines(&name, e, false),
+                    ),
+                    (None, None) => return Err(bad(key)("nothing to change".into())),
+                };
+                Ok(Plan {
+                    question: Question {
+                        key,
+                        label: "browser logins",
+                        reason: reason.into(),
+                        detail,
+                        confirm: true,
+                    },
+                    edit: Box::new(move |doc| {
+                        let entry = new.as_ref().map(|(e, _)| e);
+                        change_entry(doc, "secrets", &name, old.as_ref(), entry)?;
+                        // an approval never outlives the origin it was given for, nor comes
+                        // back with a later login of the same name
+                        retain_approvals(doc, |a| {
+                            a["secret"].as_str() != Some(name.as_str())
+                                || (old.is_some()
+                                    && new.as_ref().is_some_and(|(_, s)| {
+                                        a["origin"].as_str().is_some_and(|o| {
+                                            synthesis_browser::secret::origin_allowed(o, s)
+                                        })
+                                    }))
+                        });
+                        Ok(())
+                    }),
+                })
+            }
+            Compound::Profile { name, old, domains } => {
+                let key = "synt.browser.profiles";
+                synthesis_browser::profile::validate_name(name)
+                    .map_err(|e| bad(key)(e.to_string()))?;
+                let new = match domains {
+                    None => None,
+                    Some(text) => {
+                        let mut list = vec![];
+                        for d in lines(text) {
+                            let d = d.to_ascii_lowercase();
+                            if !synthesis_browser::profile::is_site(&d) {
+                                return Err(bad(key)(format!(
+                                    "{}: write a domain such as example.com, without scheme, path or *",
+                                    sanitize_for_display(&d)
+                                )));
+                            }
+                            list.push(d);
+                        }
+                        if list.is_empty() {
+                            return Err(bad(key)("domains: give at least one".into()));
+                        }
+                        let mut o = old
+                            .as_ref()
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        o.insert("allow_domains".into(), json!(list));
+                        Some(Value::Object(o))
+                    }
+                };
+                let mut detail = vec![format!("profile: {name}")];
+                for d in new
+                    .as_ref()
+                    .or(old.as_ref())
+                    .and_then(|v| v["allow_domains"].as_array())
+                    .into_iter()
+                    .flatten()
+                {
+                    detail.push(format!(
+                        "domain (and its subdomains): {}",
+                        sanitize_for_display(d.as_str().unwrap_or("?"))
+                    ));
+                }
+                let (name, old) = (name.clone(), old.clone());
+                Ok(Plan {
+                    question: Question {
+                        key,
+                        label: "browser profiles",
+                        reason: "A browser signed in with this profile may also open pages of these domains".into(),
+                        detail: detail.join("\n"),
+                        confirm: new.is_some(),
+                    },
+                    edit: Box::new(move |doc| {
+                        change_entry(doc, "profiles", &name, old.as_ref(), new.as_ref())
+                    }),
+                })
+            }
+            Compound::Approve { what, add } => {
+                let key = "synt.browser.approved";
+                let add = *add;
+                let (list, value, detail) = match what {
+                    Approval::Profile(name) => {
+                        if add {
+                            synthesis_browser::profile::validate_name(name)
+                                .map_err(|e| bad(key)(e.to_string()))?;
+                        }
+                        (
+                            "profiles",
+                            json!(name),
+                            format!(
+                                "browse with the saved login: {}",
+                                sanitize_for_display(name)
+                            ),
+                        )
+                    }
+                    Approval::Secret { secret, origin } => {
+                        if add {
+                            let doc = self.user_doc(key)?;
+                            let bound =
+                                login_spec(secret, &doc["synt"]["browser"]["secrets"][secret])
+                                    .is_ok_and(|s| {
+                                        synthesis_browser::secret::origin_allowed(origin, &s)
+                                    });
+                            if !bound {
+                                return Err(bad(key)(
+                                    "no login of this name is bound to this address".into(),
+                                ));
+                            }
+                        }
+                        (
+                            "secrets",
+                            json!({"secret": secret, "origin": origin}),
+                            format!(
+                                "type the login: {}\ninto: {}",
+                                sanitize_for_display(secret),
+                                sanitize_for_display(origin)
+                            ),
+                        )
+                    }
+                };
+                Ok(Plan {
+                    question: Question {
+                        key,
+                        label: "browser pre-approvals",
+                        reason: "From now on the agent does this without asking you, also in unattended runs".into(),
+                        detail,
+                        confirm: add,
+                    },
+                    edit: Box::new(move |doc| change_approval(doc, &value, list, add)),
                 })
             }
             Compound::Notify(form) => {

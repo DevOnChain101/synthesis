@@ -77,6 +77,9 @@ pub struct BrowserOptions {
     /// The default browser context is used (cookies survive), the directory is locked while the
     /// browser runs and is never deleted.
     pub profile: Option<PathBuf>,
+    /// The browser the person chose (`synt.browser.path`); `SYNT_BROWSER_PATH` wins over it.
+    /// Unset: the standard locations.
+    pub executable: Option<PathBuf>,
 }
 
 /// How the CDP connection is made.
@@ -109,6 +112,7 @@ impl BrowserOptions {
             event_capacity: 8192,
             headless: true,
             profile: None,
+            executable: None,
         }
     }
 }
@@ -874,7 +878,18 @@ impl BrowserRuntime {
                 "persistent profiles and the visible login window are unsupported with the TCP DevTools transport (Windows) until the pipe transport exists".into(),
             ));
         }
-        let exe = discover(env, Os::current(), &|p| p.is_file())?;
+        let exe = match &opts.executable {
+            Some(p) if env.get_nonempty("SYNT_BROWSER_PATH").is_none() => {
+                if !p.is_file() {
+                    return Err(BrowserError::NotFound(format!(
+                        "synt.browser.path={} does not exist",
+                        p.display()
+                    )));
+                }
+                p.clone()
+            }
+            _ => discover(env, Os::current(), &|p| p.is_file())?,
+        };
         let profile_lock = opts.profile.as_deref().map(profile::lock).transpose()?;
         let profile = tempfile::Builder::new()
             .prefix("synthesis-browser-")

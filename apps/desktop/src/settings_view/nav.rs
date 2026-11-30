@@ -123,6 +123,11 @@ impl Nav {
             Nav::Interface => &["panels"],
             Nav::Hooks => &["hooks pretooluse posttooluse stop"],
             Nav::Execution => &["synt.verification.checks required checks"],
+            Nav::Browser => &[
+                "synt.browser.secrets saved logins password",
+                "synt.browser.profiles domains",
+                "synt.browser.approved pre-approvals",
+            ],
             Nav::Notifications => &[
                 "synt.notify.kind",
                 "synt.notify.command",

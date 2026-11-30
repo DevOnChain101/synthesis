@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use synthesis_config::{Env, LoadContext, ProjectTrust};
 use synthesis_settings_ui::{
-    CheckForm, Compound, HookAt, HookForm, NotifyForm, SetError, SettingsStore,
+    Approval, CheckForm, Compound, HookAt, HookForm, LoginForm, NotifyForm, SetError, SettingsStore,
 };
 
 struct Fx {
@@ -296,4 +296,152 @@ fn a_program_setting_is_confirmed_and_lies_outside_the_workspace() {
     // the editors' keys are not written as one value, nor removed whole
     assert!(s.set_confirmed("hooks", json!({})).is_err());
     assert!(s.unset_confirmed("hooks").is_err());
+}
+
+#[test]
+fn a_browser_login_is_a_reference_bound_to_its_origins() {
+    let fx = Fx::new();
+    let mut s = fx.open();
+    let form = |origins: &str| LoginForm {
+        name: "acme".into(),
+        origins: origins.into(),
+        field: "password".into(),
+        reference: String::new(),
+    };
+    let add = Compound::Login {
+        old: None,
+        new: Some(form("https://App.acme.com:443/")),
+        pasted: true,
+    };
+    let (name, bind) = add.saved_binding().unwrap();
+    assert_eq!(name, "browser/acme");
+    assert_eq!(bind.base_url, "https://app.acme.com password");
+    let q = s.question(&add).unwrap();
+    assert!(
+        q.detail
+            .contains("may be typed into: https://app.acme.com\n"),
+        "{}",
+        q.detail
+    );
+    assert!(s.commit(&add, false).is_err());
+    s.commit(&add, true).unwrap();
+    let entry = fx.read()["synt"]["browser"]["secrets"]["acme"].clone();
+    assert_eq!(
+        entry,
+        json!({"source": "{secret:browser/acme}", "origins": ["https://app.acme.com"], "field_kind": "password"})
+    );
+    // approvals: only for a bound origin
+    let approve = |origin: &str, add| Compound::Approve {
+        what: Approval::Secret {
+            secret: "acme".into(),
+            origin: origin.into(),
+        },
+        add,
+    };
+    assert!(s.commit(&approve("https://evil.com", true), true).is_err());
+    assert!(
+        s.commit(&approve("https://app.acme.com", true), false)
+            .is_err()
+    );
+    s.commit(&approve("https://app.acme.com", true), true)
+        .unwrap();
+    let edit = |new, pasted| Compound::Login {
+        old: Some(("acme".into(), entry.clone())),
+        new: Some(new),
+        pasted,
+    };
+    // another address needs the value again; a reference never names a project file or another key
+    assert!(
+        s.commit(&edit(form("https://evil.com"), false), true)
+            .is_err()
+    );
+    for bad in [
+        format!("{{file:{}}}", fx.path("proj/hook.py")),
+        "{secret:provider/openai/apiKey}".into(),
+        "hunter2".into(),
+        "{env:HOME}".into(),
+    ] {
+        let mut f = form("https://app.acme.com");
+        f.reference = bad.clone();
+        assert!(s.commit(&edit(f, false), true).is_err(), "{bad}");
+    }
+    for bad in ["http://app.acme.com", "https://a.com/login", ""] {
+        assert!(s.commit(&edit(form(bad), true), true).is_err(), "{bad:?}");
+    }
+    // same address: kept without pasting, and the approval stays
+    s.commit(&edit(form("https://app.acme.com"), false), true)
+        .unwrap();
+    assert_eq!(
+        fx.read()["synt"]["browser"]["approved"]["secrets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // a pasted value for another address drops the approval of the old one
+    s.commit(&edit(form("https://other.acme.com"), true), true)
+        .unwrap();
+    let now = fx.read()["synt"]["browser"]["secrets"]["acme"].clone();
+    assert_eq!(
+        fx.read()["synt"]["browser"]["approved"]["secrets"],
+        json!([])
+    );
+    s.commit(
+        &Compound::Login {
+            old: Some(("acme".into(), now)),
+            new: None,
+            pasted: false,
+        },
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        fx.read()["synt"]["browser"]
+            .get("secrets")
+            .and_then(|v| v.get("acme")),
+        None
+    );
+}
+
+#[test]
+fn profiles_take_domains_only_and_keep_what_they_hold() {
+    let fx = Fx::new();
+    fx.write(
+        &fx.user(),
+        json!({"synt": {"browser": {"profiles": {"acme": {"note": 1, "allow_domains": []}}, "later": true}}}),
+    );
+    let mut s = fx.open();
+    let old = Some(json!({"note": 1, "allow_domains": []}));
+    let set = |domains: &str| Compound::Profile {
+        name: "acme".into(),
+        old: old.clone(),
+        domains: Some(domains.into()),
+    };
+    for bad in ["com", "co.uk", "https://a.com", "*.a.com", "a.com/x", ""] {
+        assert!(s.commit(&set(bad), true).is_err(), "{bad:?}");
+    }
+    assert!(s.commit(&set("cdn.acme.com"), false).is_err());
+    s.commit(&set("CDN.acme.com\nlocalhost"), true).unwrap();
+    let v = fx.read();
+    assert_eq!(v["synt"]["browser"]["later"], true);
+    assert_eq!(
+        v["synt"]["browser"]["profiles"]["acme"],
+        json!({"note": 1, "allow_domains": ["cdn.acme.com", "localhost"]})
+    );
+    let approve = Compound::Approve {
+        what: Approval::Profile("acme".into()),
+        add: true,
+    };
+    assert!(s.commit(&approve, false).is_err());
+    s.commit(&approve, true).unwrap();
+    // taking it back narrows: no question
+    let take = Compound::Approve {
+        what: Approval::Profile("acme".into()),
+        add: false,
+    };
+    s.commit(&take, false).unwrap();
+    assert_eq!(
+        fx.read()["synt"]["browser"]["approved"]["profiles"],
+        json!([])
+    );
 }

@@ -335,14 +335,24 @@ impl SettingsSchema {
             Field::new("synt.browser.screenshots", Execution, "Browser screenshots to the model", Enum(&["withhold_when_secrets", "allow"]))
                 .scope(Scope::UserManaged).def(json!("withhold_when_secrets"))
                 .help("Applies to browser screenshots only. withhold_when_secrets (safe): the model gets no screenshot image, only a text summary of the page. allow: browser screenshots are sent to the model even when a secret is registered or a login page is open. Pixels cannot be redacted: text from the page (DOM, console, network) is still redacted and password-like inputs and textareas are shown as ***, but anything else on screen (a username or one-time code you typed, a visible token, contenteditable or canvas content) can reach the model and the provider. Pasted images, image files and MCP images stay withheld when secrets are registered. A project file cannot set this."),
-            Field::new("synt.browser.allow_unsandboxed", Execution, "Browser without sandbox", Bool).def(json!(false))
-                .shown("turns the browser sandbox off; edit settings.json by hand"),
-            Field::new("synt.browser.secrets", Execution, "Browser login secrets", ReadOnly)
-                .shown("references to credentials; edit settings.json by hand ({env:} / {file:} only)"),
-            Field::new("synt.browser.profiles", Execution, "Browser profiles", ReadOnly)
-                .shown("decides which domains a login may browse; edit settings.json by hand"),
-            Field::new("synt.browser.approved", Execution, "Browser pre-approvals", ReadOnly)
-                .shown("pre-approves logins for unattended runs; edit settings.json by hand"),
+            b("synt.browser.allow_unsandboxed", Execution, "Saved logins without the sandbox", false)
+                .help("Off: browser_fill_secret and saved profiles refuse to run unless the agent's commands are sandboxed, because they could read the logins. On: they run anyway.")
+                .edit(Edit::Confirm("commands outside the sandbox will be able to read your saved logins")),
+            b("synt.browser.allow_with_mcp", Execution, "Saved logins with local MCP servers", false)
+                .help("Off: saved logins and secrets are refused while a local (stdio) MCP server runs, because it is outside the sandbox. On: they are used anyway.")
+                .edit(Edit::Confirm("local MCP servers will be able to read your saved logins")),
+            Field::new("synt.browser.path", Execution, "Browser program", Program)
+                .help("Absolute path of the Chrome, Chromium or Edge the agent starts. It receives your logins and runs outside the sandbox. Unset: the standard locations. SYNT_BROWSER_PATH in the environment wins.")
+                .edit(Edit::Confirm("Synthesis will run this program and type your logins into it")),
+            Field::new("synt.browser.secrets", Execution, "Browser logins", Editor)
+                .help("Values the agent can have typed into the pages they are bound to; the file holds references only.")
+                .edit(Edit::Confirm("decides what is typed into which pages")),
+            Field::new("synt.browser.profiles", Execution, "Browser profiles", Editor)
+                .help("Extra domains a saved login may browse.")
+                .edit(Edit::Confirm("decides which domains a login may browse")),
+            Field::new("synt.browser.approved", Execution, "Browser pre-approvals", Editor)
+                .help("Logins used without a question.")
+                .edit(Edit::Confirm("pre-approves logins for unattended runs")),
             Field::new("synt.pricing", Execution, "Model prices", Prices)
                 .help("USD per million tokens, keyed by provider/model (or model). A model with no row uses the built-in price, if there is one.")
                 .edit(Edit::Confirm("prices decide what the spend limits count")),

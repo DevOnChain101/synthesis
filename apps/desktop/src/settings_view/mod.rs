@@ -5,6 +5,7 @@
 //! `synthesis-settings-ui` (docs/specs/desktop.md section 6). `model` holds all the logic and is tested without
 //! a window; this file only paints it.
 
+mod browser_ui;
 mod editors_ui;
 mod keys;
 mod mcp_ui;
@@ -679,6 +680,7 @@ impl SettingsView {
     pub(crate) fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.keys.wipe(window, cx);
         self.mcp.wipe(window, cx);
+        self.editors.browser.wipe(window, cx);
         self.show_persisted(window, cx);
     }
 
@@ -900,6 +902,13 @@ impl SettingsView {
                 model::Action::List(synthesis_settings_ui::ListEdit::Add(_))
             )
         });
+        // a pasted login value goes to the key store first (off this thread)
+        if yes && editor.as_ref().is_some_and(|c| c.saved_binding().is_some()) {
+            if let Some(c) = editor {
+                self.login_store(c, window, cx);
+            }
+            return;
+        }
         if !yes {
             m.cancel();
         } else if let Some(key) = key {
@@ -1746,6 +1755,13 @@ impl SettingsView {
                 .chain([("Hooks of each event", self.hooks_block(m, cx))])
                 .collect(),
             Nav::Execution => vec![("Required checks", self.checks_block(m, cx))],
+            Nav::Browser => Self::wsl_note(m)
+                .into_iter()
+                .chain([
+                    ("Saved logins", self.logins_block(m, cx)),
+                    ("Profiles and pre-approvals", self.profiles_block(m, cx)),
+                ])
+                .collect(),
             Nav::Notifications => Self::wsl_note(m)
                 .into_iter()
                 .chain([("Notification command", self.notify_block(m, cx))])
@@ -2602,14 +2618,22 @@ impl SettingsView {
                                     |this, _: &ClickEvent, w, cx| this.confirm(false, w, cx),
                                 )))
                                 .child(
-                                    btn("confirm-yes", "Change it", true)
-                                        .when(p.detail.is_some() && self.unread() > 0, |b| {
-                                            b.opacity(0.45).cursor_default()
-                                        })
-                                        .debug_selector(|| "confirm-yes-button".to_string())
-                                        .on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
-                                            this.confirm(true, w, cx)
-                                        })),
+                                    btn(
+                                        "confirm-yes",
+                                        if self.editors.browser.allow_file {
+                                            "Save unencrypted"
+                                        } else {
+                                            "Change it"
+                                        },
+                                        true,
+                                    )
+                                    .when(p.detail.is_some() && self.unread() > 0, |b| {
+                                        b.opacity(0.45).cursor_default()
+                                    })
+                                    .debug_selector(|| "confirm-yes-button".to_string())
+                                    .on_click(cx.listener(
+                                        |this, _: &ClickEvent, w, cx| this.confirm(true, w, cx),
+                                    )),
                                 ),
                         ),
                 )
@@ -2728,6 +2752,7 @@ impl SettingsView {
         }
         self.keys.wipe(window, cx);
         self.mcp.wipe(window, cx);
+        self.editors.browser.wipe(window, cx);
         self.editors_seed(window, cx);
         self.poll_prov_list(cx);
         self.scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -4026,6 +4051,80 @@ mod tests {
             })
         });
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
+
+    #[gpui::test]
+    fn a_browser_login_is_saved_by_consent_as_a_reference_and_its_value_never_shown(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::apply(cx);
+        });
+        const VALUE: &str = "fake-login-value-0123456789";
+        let dir = tempfile::tempdir().unwrap();
+        let c = cfg(dir.path());
+        let home = c.home.clone();
+        let secrets =
+            synthesis_config::secrets::Secrets::with_store(&home, Err("no session bus".into()));
+        let (ent, v) = cx.add_window_view(|window, cx| SettingsView::new(window, cx, Ok(c), 0.));
+        v.simulate_resize(size(px(1000.), px(900.)));
+        click(v, "nav-Browser");
+        v.update(|window, cx| {
+            ent.update(cx, |s, cx| {
+                s.model.as_mut().unwrap().use_secrets(secrets.clone());
+                let b = &s.editors.browser;
+                let (name, origins, value) = (b.name.clone(), b.origins.clone(), b.value.clone());
+                name.update(cx, |i, cx| i.set_value("acme", window, cx));
+                origins.update(cx, |i, cx| i.set_value("https://app.acme.com", window, cx));
+                value.update(cx, |i, cx| i.set_value(VALUE, window, cx));
+                s.login_save(window, cx);
+                let detail = s.model.as_ref().unwrap().pending.as_ref().unwrap();
+                let detail = detail.detail.clone().unwrap();
+                assert!(detail.contains("https://app.acme.com") && !detail.contains(VALUE));
+            })
+        });
+        v.run_until_parked();
+        v.update(|window, cx| window.simulate_next_frame(cx));
+        v.run_until_parked();
+        let file = home.join("settings.json");
+        assert!(!file.exists() && secrets.entries().unwrap().is_empty());
+        // no secure store: a second question, still nothing written
+        click(v, "confirm-yes-button");
+        v.run_until_parked();
+        assert!(!file.exists() && secrets.entries().unwrap().is_empty());
+        v.update(|window, cx| window.simulate_next_frame(cx));
+        v.run_until_parked();
+        click(v, "confirm-yes-button");
+        v.run_until_parked();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("{secret:browser/acme}") && !text.contains(VALUE));
+        assert!(secrets.entry("browser/acme").is_some());
+        ent.read_with(v, |s, cx| {
+            assert_eq!(s.editors.browser.value.read(cx).value(), "");
+        });
+        // removing it deletes the saved value too
+        let old: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let old = old["synt"]["browser"]["secrets"]["acme"].clone();
+        v.update(|window, cx| {
+            ent.update(cx, |s, cx| {
+                let c = synthesis_settings_ui::Compound::Login {
+                    old: Some(("acme".into(), old.clone())),
+                    new: None,
+                    pasted: false,
+                };
+                s.ask_compound(c, window, cx);
+                s.confirm(true, window, cx);
+                // the short question was not laid out yet: nothing happened
+                assert!(s.model.as_ref().unwrap().pending.is_some());
+            })
+        });
+        v.run_until_parked();
+        v.update(|window, cx| window.simulate_next_frame(cx));
+        v.run_until_parked();
+        click(v, "confirm-yes-button");
+        v.run_until_parked();
+        assert!(secrets.entries().unwrap().is_empty());
     }
 
     #[test]

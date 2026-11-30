@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+synthesis-browser = { path = "../synthesis-browser" }
 synthesis-config = { path = "../synthesis-config" }
 # AutoCompact, ToolSearchMode, ShellSettings: the loaders' own validators (harness depends on
 # synthesis-settings, so this cannot live inside it)
