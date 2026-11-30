@@ -7,13 +7,14 @@ fn main() {
     let dir = std::env::args().nth(1).unwrap_or_else(|| ".".into());
     for (name, scene) in [
         ("chathost", Scene::Permission),
+        ("chathost-edit", Scene::Edit),
         ("chathost-question", Scene::Question),
         ("chathost-plan", Scene::Plan),
         ("chathost-idle", Scene::Idle),
         ("chathost-markdown", Scene::Markdown),
     ] {
         let p = std::path::Path::new(&dir).join(format!("{name}.png"));
-        if let Err(e) = render(&p, scene, (900., 820.)) {
+        if let Err(e) = render(&p, scene, (900., 1000.)) {
             eprintln!("chathost_shot: {name}: {e}");
         }
     }

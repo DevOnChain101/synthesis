@@ -7,8 +7,10 @@ use gpui::{
     StyleRefinement, Styled as _, Window, px,
 };
 use gpui_component::ActiveTheme as _;
+use synthesis_view::codeblock::{self as cb, Seg};
 
 use super::tokens::{self as t, hsla};
+use crate::widgets::codeplan::has_blocks;
 
 /// Bold and headings are Medium in the strong text colour (no heavy weight), headings step down gently in size,
 /// the table head sits on a faint ground, inline `code` is the accent on a faint ground.
@@ -83,8 +85,18 @@ impl RenderOnce for Md {
 }
 
 /// The plan of a plan card (model text too).
+/// Its fenced blocks are drawn coloured (no Run), unless one is longer than a block shows: an approver reads it all.
 pub(crate) fn plan(plan: String) -> AnyElement {
-    md("sa-plan", &plan).into_any_element()
+    let segs = cb::split(&plan);
+    let whole = segs
+        .iter()
+        .all(|s| !matches!(s, Seg::Block(b) if b.body.lines().count() > cb::MAX_LINES));
+    if !whole || !has_blocks(&segs) {
+        return md("sa-plan", &plan).into_any_element();
+    }
+    let mut prose = |i: usize, s: String| md(("sa-plan-md", i), &s).into_any_element();
+    super::code::message("sa-plan", &segs, false, &mut prose, &mut |_, _, _| None)
+        .into_any_element()
 }
 
 /// Bidi, zero-width and control characters (but not newline or tab) become visible `\u{..}` escapes.

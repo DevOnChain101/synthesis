@@ -33,8 +33,48 @@ const KEYWORDS: &[&str] = &[
     "null",
 ];
 
+/// The colours of the two scanners: each view brings its own.
+pub struct Palette {
+    pub comment: Hsla,
+    pub string: Hsla,
+    pub number: Hsla,
+    pub keyword: Hsla,
+    pub call: Hsla,
+    pub command: Hsla,
+    pub argument: Hsla,
+    pub flag: Hsla,
+    pub path: Hsla,
+    pub operator: Hsla,
+    pub variable: Hsla,
+    /// Keywords beyond [`KEYWORDS`].
+    pub extra_keywords: &'static [&'static str],
+}
+
+/// The TUI view's palette.
+fn tui() -> Palette {
+    Palette {
+        comment: hsla(t::MUTED),
+        string: hsla(t::DIFF_ADD),
+        number: hsla(t::WARN),
+        keyword: hsla(t::ACCENT_LIGHT),
+        call: hsla(t::INFO),
+        command: hsla(t::INFO),
+        // arguments are green, the command name blue
+        argument: hsla(t::DIFF_ADD),
+        flag: hsla(t::DIFF_ADD),
+        path: hsla(t::CYAN),
+        operator: hsla(t::ACCENT),
+        variable: hsla(t::WARN),
+        extra_keywords: &[],
+    }
+}
+
 /// The coloured byte ranges of `line` (everything else keeps the text colour).
 pub fn highlights(line: &str) -> Vec<(Range<usize>, HighlightStyle)> {
+    highlights_with(&tui(), line)
+}
+
+fn highlights_with(p: &Palette, line: &str) -> Vec<(Range<usize>, HighlightStyle)> {
     let bytes = line.as_bytes();
     let (mut i, mut out) = (0, Vec::new());
     let ch = |i: usize| line[i..].chars().next().map_or(1, char::len_utf8);
@@ -42,7 +82,7 @@ pub fn highlights(line: &str) -> Vec<(Range<usize>, HighlightStyle)> {
         let start = i;
         let colour: Option<Hsla> = if line[i..].starts_with("//") {
             i = bytes.len();
-            Some(hsla(t::MUTED))
+            Some(p.comment)
         } else if matches!(bytes[i], b'\'' | b'"' | b'`') {
             let quote = bytes[i];
             i += 1;
@@ -59,13 +99,13 @@ pub fn highlights(line: &str) -> Vec<(Range<usize>, HighlightStyle)> {
                     i += ch(i);
                 }
             }
-            Some(hsla(t::DIFF_ADD))
+            Some(p.string)
         } else if bytes[i].is_ascii_digit() {
             i += 1;
             while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
                 i += 1;
             }
-            Some(hsla(t::WARN))
+            Some(p.number)
         } else if bytes[i].is_ascii_alphabetic() || matches!(bytes[i], b'_' | b'$') {
             i += 1;
             while i < bytes.len()
@@ -73,10 +113,11 @@ pub fn highlights(line: &str) -> Vec<(Range<usize>, HighlightStyle)> {
             {
                 i += 1;
             }
-            if KEYWORDS.contains(&&line[start..i]) {
-                Some(hsla(t::ACCENT_LIGHT))
+            let w = &line[start..i];
+            if KEYWORDS.contains(&w) || p.extra_keywords.contains(&w) {
+                Some(p.keyword)
             } else if bytes.get(i) == Some(&b'(') {
-                Some(hsla(t::INFO))
+                Some(p.call)
             } else {
                 None
             }
@@ -95,6 +136,10 @@ pub fn highlights(line: &str) -> Vec<(Range<usize>, HighlightStyle)> {
 /// flags and strings (green), operators, `$vars`, paths and `#` comments. shortcut: no heredocs, `case` or `$(...)` nesting across lines;
 /// upgrade to a real grammar only if blocks outgrow one-liners.
 pub fn shell_highlights(line: &str) -> Vec<(Range<usize>, HighlightStyle)> {
+    shell_with(&tui(), line)
+}
+
+fn shell_with(p: &Palette, line: &str) -> Vec<(Range<usize>, HighlightStyle)> {
     let (mut i, mut out, mut cmd) = (0, Vec::new(), true);
     let mut push = |r: Range<usize>, c: Hsla| out.push((r, HighlightStyle::color(c)));
     while i < line.len() {
@@ -105,7 +150,7 @@ pub fn shell_highlights(line: &str) -> Vec<(Range<usize>, HighlightStyle)> {
             c if c.is_whitespace() => {}
             '#' => {
                 i = line.len();
-                push(start..i, hsla(t::MUTED));
+                push(start..i, p.comment);
             }
             '\'' | '"' => {
                 while i < line.len() {
@@ -117,14 +162,14 @@ pub fn shell_highlights(line: &str) -> Vec<(Range<usize>, HighlightStyle)> {
                         break;
                     }
                 }
-                push(start..i.min(line.len()), hsla(t::DIFF_ADD));
+                push(start..i.min(line.len()), p.string);
                 cmd = false;
             }
             '|' | '&' | ';' | '<' | '>' | '(' | ')' => {
                 while i < line.len() && matches!(line.as_bytes()[i], b'|' | b'&' | b'>') {
                     i += 1;
                 }
-                push(start..i, hsla(t::ACCENT));
+                push(start..i, p.operator);
                 cmd = matches!(c, '|' | '&' | ';' | '(');
             }
             _ => {
@@ -136,17 +181,17 @@ pub fn shell_highlights(line: &str) -> Vec<(Range<usize>, HighlightStyle)> {
                 }
                 let w = &line[start..i];
                 let colour = if w.starts_with('$') {
-                    Some(hsla(t::WARN))
+                    Some(p.variable)
                 } else if w.starts_with('-') && w.len() > 1 {
-                    Some(hsla(t::DIFF_ADD))
+                    Some(p.flag)
                 } else if w.contains('=') && cmd {
                     None // VAR=value stays plain and keeps the command position
                 } else if cmd {
-                    Some(hsla(t::INFO))
+                    Some(p.command)
                 } else if w.contains('/') || w.starts_with('~') || w.starts_with('.') {
-                    Some(hsla(t::CYAN))
+                    Some(p.path)
                 } else {
-                    Some(hsla(t::DIFF_ADD)) // arguments are green, the command name blue
+                    Some(p.argument)
                 };
                 if let Some(col) = colour {
                     push(start..i, col);
@@ -164,10 +209,20 @@ pub fn block_highlights(
     lang: &str,
     line: &str,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
+    block_highlights_with(&tui(), command, lang, line)
+}
+
+/// [`block_highlights`] in the caller's colours.
+pub fn block_highlights_with(
+    p: &Palette,
+    command: bool,
+    lang: &str,
+    line: &str,
+) -> Vec<(Range<usize>, HighlightStyle)> {
     if command || matches!(lang, "sh" | "bash" | "zsh" | "shell" | "console") {
-        shell_highlights(line)
+        shell_with(p, line)
     } else {
-        highlights(line)
+        highlights_with(p, line)
     }
 }
 

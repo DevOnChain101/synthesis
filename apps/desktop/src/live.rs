@@ -14,6 +14,7 @@ use synthesis_permissions::{Mode, Suggestion};
 use synthesis_tools::{NeedsUser, Question};
 use synthesis_view::convo::Item;
 use synthesis_view::state::ViewState;
+use synthesis_view::toolview::Tone;
 
 use crate::engine::{AskApproval, Choice, Engine, McpInfo, UiMsg, is_command};
 use crate::models::ModelRow;
@@ -3529,10 +3530,17 @@ fn question_options_of(k: &DialogKind) -> Vec<(String, String)> {
 /// The input of a tool call as the dialog shows it: every line visible (nothing hidden behind an
 /// escape or a blank run), long bodies cut with a count of what was left out.
 pub fn input_lines(tool: &str, input: &Value, max_lines: usize) -> Vec<String> {
+    let lines = toned_input_lines(tool, input, max_lines);
+    lines.into_iter().map(|(_, l)| l).collect()
+}
+
+/// [`input_lines`] with each line's part in a change: removed (`old_string`), added (`new_string`, `content`) or
+/// neither.
+pub fn toned_input_lines(tool: &str, input: &Value, max_lines: usize) -> Vec<(Tone, String)> {
     let s = |k: &str| input.get(k).and_then(Value::as_str);
-    let mut out: Vec<String> = vec![];
+    let mut out: Vec<(Tone, String)> = vec![];
     // line by line: `sanitize_for_display` turns a newline itself into an escape
-    let mut push = |label: &str, body: &str| {
+    let mut push = |tone: Tone, label: &str, body: &str| {
         let mut lines = body
             .replace("\r\n", "\n")
             .split('\n')
@@ -3540,33 +3548,40 @@ pub fn input_lines(tool: &str, input: &Value, max_lines: usize) -> Vec<String> {
             .collect::<Vec<_>>()
             .into_iter();
         if let Some(first) = lines.next() {
-            out.push(if label.is_empty() {
+            let first = if label.is_empty() {
                 first
             } else {
                 format!("{label}: {first}")
-            });
+            };
+            out.push((tone, first));
         }
-        out.extend(lines);
+        out.extend(lines.map(|l| (tone, l)));
     };
     match tool {
-        "Bash" => push("", s("command").unwrap_or("")),
+        "Bash" => push(Tone::Text, "", s("command").unwrap_or("")),
         "Edit" | "MultiEdit" | "Write" => {
-            push("file", s("file_path").unwrap_or(""));
-            for k in ["old_string", "new_string", "content"] {
+            push(Tone::Text, "file", s("file_path").unwrap_or(""));
+            for (k, tone) in [
+                ("old_string", Tone::Del),
+                ("new_string", Tone::Add),
+                ("content", Tone::Add),
+            ] {
                 if let Some(v) = s(k) {
-                    push(k, v);
+                    push(tone, k, v);
                 }
             }
         }
-        _ => push("", &serde_json::to_string_pretty(input).unwrap_or_default()),
+        _ => push(
+            Tone::Text,
+            "",
+            &serde_json::to_string_pretty(input).unwrap_or_default(),
+        ),
     }
     if out.len() > max_lines {
         let more = out.len() - max_lines;
         out.truncate(max_lines);
-        out.push(format!(
-            "\u{2026} {more} more line{}",
-            if more == 1 { "" } else { "s" }
-        ));
+        let s = if more == 1 { "" } else { "s" };
+        out.push((Tone::Dim, format!("\u{2026} {more} more line{s}")));
     }
     out
 }
