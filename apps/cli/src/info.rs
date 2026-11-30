@@ -5,7 +5,11 @@ use std::path::Path;
 
 use clap::Args;
 use serde_json::json;
-use synthesis_config::{Config, Env, ProjectTrust, list_models, resolve_credential};
+use synthesis_config::secrets::Secrets;
+use synthesis_config::{
+    Config, Env, ProjectTrust, env_credential, env_credential_blocked, list_models,
+    provider_binding, saved_ref, try_credential,
+};
 use synthesis_harness::sanitize_for_display as san;
 use synthesis_sandbox::SandboxBackend;
 
@@ -17,11 +21,39 @@ pub fn auth_status(env: &Env, cwd: Option<&Path>) -> Result<u8, String> {
     let flat = env.get_nonempty("SYNT_PROVIDER").unwrap_or("anthropic");
     out!("SYNT_HOME: {}", h.synthesis.display());
     out!("flat SYNT_API_KEY / SYNT_AUTH_TOKEN apply to provider: {flat}");
+    let secrets = Secrets::open(&h.synthesis);
+    // the last four characters of a saved key are for the person at the terminal, not for a pipe
+    let tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
     for (id, p) in &cfg.providers {
-        match resolve_credential(id, Some(p), &h.synthesis, env) {
-            Some(c) => out!("{id}: {} (source: {})", c.masked(), c.source),
-            None if p.is_no_auth() => out!("{id}: no authentication required"),
-            None => out!("{id}: not configured"),
+        // a saved key is described from the index: its value is not read
+        let by_env = env_credential(id, env).is_some() && !env_credential_blocked(id, Some(p), env);
+        if let Some((_, name)) = saved_ref(p).filter(|_| !by_env) {
+            match secrets.entry(name) {
+                Some(e) if e.bind == provider_binding(id, p) => {
+                    let last4 = e
+                        .last4
+                        .filter(|_| tty)
+                        .map_or_else(String::new, |l| format!(", ends in {}", san(&l)));
+                    out!(
+                        "{id}: saved key (source: {}) for {}, saved {}{last4}",
+                        e.backend.label(),
+                        san(&e.bind.base_url),
+                        san(&e.saved_at)
+                    )
+                }
+                Some(e) => out!(
+                    "{id}: saved key for another address ({}); enter it again in Settings",
+                    san(&e.bind.base_url)
+                ),
+                None => out!("{id}: the saved key is missing; enter it again in Settings"),
+            }
+            continue;
+        }
+        match try_credential(id, Some(p), &secrets, env) {
+            Ok(Some(c)) => out!("{id}: {} (source: {})", c.masked(), c.source),
+            Ok(None) if p.is_no_auth() => out!("{id}: no authentication required"),
+            Ok(None) => out!("{id}: not configured"),
+            Err(e) => out!("{id}: {e}"),
         }
     }
     Ok(0)

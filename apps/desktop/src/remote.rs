@@ -1476,6 +1476,13 @@ impl Remote {
                     .take(100)
                     .map(text)
                     .collect(),
+                saved: e["saved"]
+                    .is_object()
+                    .then(|| synthesis_app::provider_cfg::SavedKey {
+                        last4: e["saved"]["last4"].as_str().map(clean),
+                        unencrypted: e["saved"]["unencrypted"] == true,
+                        bound: e["saved"]["bound"] == true,
+                    }),
             })
             .collect())
     }
@@ -1539,6 +1546,34 @@ impl Remote {
 
     pub fn provider_remove(&self, id: &str) -> Result<(), String> {
         self.store_call(Call::ProviderRemove { id: id.into() })
+            .map(|_| ())
+    }
+
+    /// Saves a key in the engine's store (the Settings view only).
+    pub fn secret_set(
+        &self,
+        k: &crate::settings_view::model::NewKey,
+        allow_file: bool,
+    ) -> Result<crate::settings_view::model::Stored, String> {
+        use crate::settings_view::model::Stored;
+        let v = self.store_call(Call::SecretSet {
+            name: k.name.clone(),
+            value: k.value.clone(),
+            bind: k.bind.clone(),
+            allow_file,
+            form: Box::new(Self::provider_form(&k.draft)),
+            editing: k.editing,
+        })?;
+        if let Some(why) = v["no_secure_store"].as_str() {
+            return Ok(Stored::NoSecureStore(clean(why)));
+        }
+        serde_json::from_value(v["saved"].clone())
+            .map(Stored::Saved)
+            .map_err(|_| "the engine did not say where the key went".into())
+    }
+
+    pub fn secret_delete(&self, name: &str) -> Result<(), String> {
+        self.store_call(Call::SecretDelete { name: name.into() })
             .map(|_| ())
     }
 

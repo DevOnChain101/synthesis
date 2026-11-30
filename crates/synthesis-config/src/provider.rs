@@ -265,9 +265,28 @@ fn braced<'a>(raw: &'a str, prefix: &str) -> Option<&'a str> {
     (!inner.is_empty() && !inner.contains('}')).then_some(inner)
 }
 
-/// `{env:NAME}` / `{file:path}` / plain string. Warnings name the variable or
-/// path, never a value.
+/// `{env:NAME}` / `{file:path}` / `{secret:NAME}` / plain string. Warnings name the variable or
+/// path, never a value. A `{secret:}` yields no value here, only its source: the saved key is read
+/// when the credential is used (`resolve_credential`), where the address it is bound to is known.
 pub fn substitute_string(raw: &str, ctx: &SubstCtx<'_>) -> Substituted {
+    if let Some(name) = braced(raw, "{secret:") {
+        let warn = |w: &str| Substituted {
+            warning: Some(w.into()),
+            ..Default::default()
+        };
+        // the name is not repeated: a key may have been typed in its place
+        if !synthesis_secrets::valid_name(name) {
+            return warn("{secret:...} is not the name of a saved key");
+        }
+        // the project layer: a repository must never pick which saved key is used
+        if !ctx.allow_file {
+            return warn("{secret:...} is not allowed in project config");
+        }
+        return Substituted {
+            source: Some(raw.to_string()),
+            ..Default::default()
+        };
+    }
     if let Some(name) = braced(raw, "{env:") {
         // a key typed in place of a name must not be repeated in a diagnostic
         if crate::env::looks_like_key(name) {
@@ -424,7 +443,7 @@ fn subst_field(
     id: &str,
     ctx: &SubstCtx<'_>,
     warnings: &mut Vec<String>,
-) -> Option<(String, Option<String>)> {
+) -> (Option<String>, Option<String>) {
     let r = substitute_string(raw, ctx);
     if let Some(w) = r.warning {
         warnings.push(format!("provider \"{id}\" {label}: {w}"));
@@ -437,9 +456,9 @@ fn subst_field(
         warnings.push(format!(
             "provider \"{id}\" {label}: the value has a control character; ignored"
         ));
-        return None;
+        return (None, None);
     }
-    r.value.map(|v| (v, r.source))
+    (r.value, r.source)
 }
 
 pub fn normalize_provider_entry(
@@ -489,10 +508,9 @@ pub fn normalize_provider_entry(
         };
         match api_raw {
             Some(Value::String(r)) => {
-                if let Some((v, src)) = subst_field(r, "apiKey", id, ctx, warnings) {
-                    out.api_key = Some(ApiKey::Value(v));
-                    out.api_key_source = src;
-                }
+                let (v, src) = subst_field(r, "apiKey", id, ctx, warnings);
+                out.api_key = v.map(ApiKey::Value);
+                out.api_key_source = src;
             }
             Some(Value::Bool(false)) => out.api_key = Some(ApiKey::Disabled),
             _ => {}
@@ -500,10 +518,9 @@ pub fn normalize_provider_entry(
         if let Some(r) = rawv("authToken")
             .or(opt("authToken"))
             .and_then(Value::as_str)
-            && let Some((v, src)) = subst_field(r, "authToken", id, ctx, warnings)
         {
-            out.auth_token = Some(v);
-            out.auth_token_source = src;
+            (out.auth_token, out.auth_token_source) =
+                subst_field(r, "authToken", id, ctx, warnings);
         }
     }
 
@@ -513,6 +530,11 @@ pub fn normalize_provider_entry(
         for (k, v) in h {
             if let Some(raw_v) = v.as_str() {
                 let r = substitute_string(raw_v, ctx);
+                if r.value.is_none() && r.warning.is_none() {
+                    warnings.push(format!(
+                        "provider \"{id}\" header \"{k}\": saved keys are not supported in headers; ignored"
+                    ));
+                }
                 if let Some(w) = r.warning {
                     warnings.push(format!("provider \"{id}\" header \"{k}\": {w}"));
                 }

@@ -1153,6 +1153,9 @@ fn scan_into(cmd: &str, worktree: bool, cwd: &Path, depth: u8, ctx: &mut Ctx, ou
             let name = base(first);
             let args = &u[1..];
             runs |= is_interpreter(name);
+            if reads_credential_store(name, args) {
+                out.push(hit(CREDENTIAL_STORE, "reads the system's credential store"));
+            }
             match name {
                 "git" => git(args, worktree, out),
                 "gh" => match sub(args) {
@@ -1326,6 +1329,33 @@ fn scan_into(cmd: &str, worktree: bool, cwd: &Path, depth: u8, ctx: &mut Ctx, ou
     // download-and-run: a downloader next to a shell/interpreter (`curl x | sh`, `sh -c "$(curl x)"`)
     if downloads && runs {
         out.push(hit("curl | sh", "downloads code and runs it"));
+    }
+}
+
+/// The key of the credential-store hits: no rule lifts them.
+pub const CREDENTIAL_STORE: &str = "credential store";
+
+/// The command-line readers of the OS credential stores. Catches the obvious prompt injection; it
+/// is not a boundary (the redactor masks a saved key in whatever a command prints).
+fn reads_credential_store(name: &str, args: &[String]) -> bool {
+    let name = name.to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    let first = sub(args).map(|(s, _)| s);
+    match name {
+        "security" => matches!(
+            first,
+            Some("find-generic-password" | "find-internet-password" | "dump-keychain")
+        ),
+        "secret-tool" => matches!(first, Some("lookup" | "search")),
+        "keyring" => first == Some("get"),
+        "cmdkey" => args
+            .iter()
+            .any(|a| a.to_ascii_lowercase().starts_with("/list")),
+        "get-storedcredential" => true,
+        "powershell" | "pwsh" => args
+            .iter()
+            .any(|a| a.to_ascii_lowercase().contains("get-storedcredential")),
+        _ => false,
     }
 }
 

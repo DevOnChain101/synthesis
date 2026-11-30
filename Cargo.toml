@@ -24,6 +24,7 @@ default-members = [
     "crates/synthesis-platform",
     "crates/synthesis-providers",
     "crates/synthesis-sandbox",
+    "crates/synthesis-secrets",
     "crates/synthesis-session",
     "crates/synthesis-settings",
     "crates/synthesis-settings-ui",

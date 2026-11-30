@@ -4,7 +4,8 @@
 
 use std::path::Path;
 
-use synthesis_config::{Env, ProjectTrust, resolve_credential};
+use synthesis_config::secrets::{Backend, Secrets};
+use synthesis_config::{Config, Env, ProjectTrust, saved_ref, try_credential};
 use synthesis_harness::sanitize_for_display as san;
 use synthesis_settings::{LoadContext, load_settings};
 
@@ -292,25 +293,33 @@ pub fn rows(env: &Env, cwd: &Path, trusted: bool) -> Vec<Row> {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
-            for (id, p) in &cfg.providers {
-                let id = san(id);
-                match resolve_credential(&id, Some(p), &h.synthesis, env) {
-                    Some(c) => add(
+            let secrets = Secrets::open(&h.synthesis);
+            for (level, text) in saved_key_rows(&cfg, &secrets) {
+                add(level, text);
+            }
+            for (raw_id, p) in &cfg.providers {
+                let id = san(raw_id);
+                match try_credential(raw_id, Some(p), &secrets, env) {
+                    Err(e) => add(
+                        Level::Warn,
+                        format!("provider {id}: {}", san(&e.to_string())),
+                    ),
+                    Ok(Some(c)) => add(
                         Level::Ok,
                         format!("provider {id}: credential from {}", san(&c.source)),
                     ),
-                    None if p.is_no_auth() => add(
+                    Ok(None) if p.is_no_auth() => add(
                         Level::Ok,
                         format!("provider {id}: no authentication required"),
                     ),
-                    None if synthesis_config::env_credential_blocked(&id, Some(p), env) => add(
+                    Ok(None) if synthesis_config::env_credential_blocked(&id, Some(p), env) => add(
                         Level::Warn,
                         format!(
                             "provider {id}: {}",
                             synthesis_config::ENV_CREDENTIAL_BLOCKED
                         ),
                     ),
-                    None => add(
+                    Ok(None) => add(
                         Level::Warn,
                         format!(
                             "provider {id}: no credential (SYNT_API_KEY, or an {{env:NAME}} reference in synt.json)"
@@ -564,6 +573,71 @@ pub fn rows(env: &Env, cwd: &Path, trusted: bool) -> Vec<Row> {
         );
     }
     v
+}
+
+/// The saved keys as a whole: whether the secure store can be opened, keys nothing refers to and
+/// fallback files others can read. Silent when no key is saved or referred to; reads no value.
+fn saved_key_rows(cfg: &Config, secrets: &Secrets) -> Vec<(Level, String)> {
+    let referred: Vec<&str> = cfg
+        .providers
+        .values()
+        .filter_map(|p| saved_ref(p).map(|(_, n)| n))
+        .collect();
+    let entries = match secrets.entries() {
+        Ok(e) => e,
+        Err(e) => return vec![(Level::Fail, format!("saved keys: {}", san(&e)))],
+    };
+    if entries.is_empty() && referred.is_empty() {
+        return vec![];
+    }
+    let mut out = vec![match secrets.probe() {
+        Ok(()) => (
+            Level::Ok,
+            format!(
+                "saved keys: {} saved, {} is available",
+                entries.len(),
+                Backend::Os.label()
+            ),
+        ),
+        Err(e) => (
+            Level::Warn,
+            format!("saved keys: no secure storage here ({})", san(&e)),
+        ),
+    }];
+    for (name, e) in &entries {
+        if !referred.contains(&name.as_str()) {
+            out.push((
+                Level::Warn,
+                format!(
+                    "saved keys: {} is saved but no provider refers to it",
+                    san(name)
+                ),
+            ));
+        }
+        if e.backend == Backend::File {
+            #[cfg(unix)]
+            let wide = std::fs::metadata(secrets.file_of(name)).is_ok_and(|m| {
+                std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o077 != 0
+            });
+            #[cfg(not(unix))]
+            let wide = false;
+            out.push(if wide {
+                (
+                    Level::Warn,
+                    format!(
+                        "saved keys: the unencrypted file of {} can be read by others: chmod 600 it",
+                        san(name)
+                    ),
+                )
+            } else {
+                (
+                    Level::Warn,
+                    format!("saved keys: {} is saved unencrypted", san(name)),
+                )
+            });
+        }
+    }
+    out
 }
 
 /// `synt.secrets.deny`: what is configured, which patterns were dropped, and which of them the OS sandbox
@@ -820,6 +894,33 @@ pub fn legacy_notes(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn saved_key_rows_report_orphans_and_unencrypted_files_without_values() {
+        use synthesis_config::secrets::{Binding, SecretText};
+        let d = tempfile::tempdir().unwrap();
+        let s = Secrets::with_store(d.path(), Err("no session bus".into()));
+        let cfg = Config::default();
+        assert!(super::saved_key_rows(&cfg, &s).is_empty());
+        s.set(
+            "provider/old/apiKey",
+            &SecretText::new("fake-doctor-key-0123456789"),
+            &Binding::provider("old", "https://old.example/", "openai"),
+            true,
+        )
+        .unwrap();
+        let text = format!(
+            "{:?}",
+            super::saved_key_rows(&cfg, &s)
+                .into_iter()
+                .map(|r| r.1)
+                .collect::<Vec<_>>()
+        );
+        for want in ["no session bus", "no provider refers", "unencrypted"] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+        assert!(!text.contains("fake-doctor-key"));
+    }
+
     use super::*;
 
     fn wsl_text(rows: &[(Level, String)]) -> String {
