@@ -516,7 +516,8 @@ Goal: a Super Agent frame holds a session controller, not a `TuiView`. No visual
 | Slice | What moves | State |
 |---|---|---|
 | A1 | The security rules, out of `tui_view` into `session/` (no view, no window): `asks` (dialog keys, arming, engagement, click, popover/dialog coexistence), `run` (Run availability, button, quiet rule, click gate and its clock), `conductor` (the read report). `TuiView` holds one `Asks` and one `RunGate` and calls them for both surfaces | done |
-| A2 | `Entity<SessionController>`: `Live`, `LiveCfg`, the prompt state and the session tasks (`launch`, `build` hand-over, `EngineRx`, pump, `engine_ready`, `apply_batch`, submit, hold-for-engine, send, inject, queue), conductor send, interrupt and first message. What a view must do itself (scroll, tabs, panels, folder picker, quit, `/resume` in another frame) leaves it as events. Replaces the `Owner` re-pointing of `driver/swap.rs`: a mode switch hands over the entity | open |
+| A2a | `session/controller.rs`: `SessionController`, a plain struct inside `LiveUi` (which derefs to it), owns `Live`, `LiveCfg` and the session's own state (model override, session trust and the rows to undo, the held line, activity, last-active bookkeeping) and every rule of the lifecycle that needs no view: prepare a start, attach or refuse the build (`EngineRx`, close off the thread), apply a batch, follow-up, send, inject, queue row, hold-for-engine, conductor send, interrupt, close. What the view must do next is returned to it and done in the same update; the tasks and `swap.rs`'s `Owner` are unchanged | done |
+| A2b | `Entity<SessionController>`: the controller takes the prompt state (box, completion, history, search) and the session tasks (build hand-over, pump, detached work), so what it returns today becomes events (scroll, tabs, panels, store reads, `/resume` in another frame, quit). Replaces the `Owner` re-pointing of `driver/swap.rs`: a mode switch hands over the entity; the `Deref` goes | open |
 | A3 | `run_action` split into session actions (controller) and view actions (events); `SessionHost` creates the controller and `ChatHost` reads it, with its own `Asks`, `RunGate` and key interceptor | open |
 | B | Terminal, Browser, Files and Diff panes as entities of their own (they need the controller, not the view); then no `TuiView` is created for a frame and `Embed` goes | open |
 
@@ -528,7 +529,7 @@ Invariants every slice keeps:
 - The conductor reads no tool input, and writes only with `PersonApproved`.
 - A session is in exactly one place; its engine is closed when nobody can take it, never dropped open.
 
-Tests: the unit tests of `session/*` (no window); the existing `tui_view`, `superagent` and `driver/swap` tests unchanged apart from the source scan of `run_block`, which now covers `session/run.rs` too; before and after shots of the TUI view and the Super Agent chat. A2 adds: a task spawned before a hand-over reports to the new surface, and dropping the last holder closes the engine.
+Tests: the unit tests of `session/*` (no window); the existing `tui_view`, `superagent` and `driver/swap` tests unchanged apart from the source scan of `run_block`, which now covers `session/run.rs` too; before and after shots of the TUI view and the Super Agent chat. A2a adds the window-less tests of `session/controller.rs`. A2b adds: a task spawned before a hand-over reports to the new surface, and dropping the last holder closes the engine.
 
 ## 5a. Limit by turns, not by money (owner decision 2026-11-25)
 
