@@ -678,6 +678,9 @@ pub struct ProviderForm {
     pub headers: String,
     pub models: String,
     pub confirmed: String,
+    /// `bearer`, `x-api-key`, `auto` or empty (unchanged).
+    #[serde(default)]
+    pub auth_header: String,
 }
 
 /// The answer to a plan or question dialog.

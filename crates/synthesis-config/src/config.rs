@@ -298,6 +298,7 @@ fn load_config_file(
         "projects",
         "claude",
         "fallback",
+        "fallbackReprobeMinutes",
     ]
     .iter()
     .filter_map(|k| raw.get(*k).map(|v| (k.to_string(), v.clone())))

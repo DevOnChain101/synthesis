@@ -133,6 +133,9 @@ pub struct Provider {
     pub auth_token_source: Option<String>,
     pub auth_header: Option<String>,
     pub headers: Option<IndexMap<String, String>>,
+    /// Headers whose value is a saved secret: header name to `{secret:}` name. Their values join
+    /// `headers` only where the request is made ([`crate::with_saved_headers`]).
+    pub saved_headers: Option<IndexMap<String, String>>,
     pub models: Option<Vec<String>>,
     pub models_meta: Option<IndexMap<String, ModelMeta>>,
     pub discover: Option<bool>,
@@ -206,6 +209,12 @@ impl Provider {
             auth_token_source: pick!(auth_token_source),
             auth_header: pick!(auth_header),
             headers: pick!(headers),
+            // a layer that sets headers replaces the saved ones with them
+            saved_headers: if later.headers.is_some() {
+                later.saved_headers.clone()
+            } else {
+                self.saved_headers.clone()
+            },
             models: pick!(models),
             models_meta: pick!(models_meta),
             discover: pick!(discover),
@@ -527,13 +536,12 @@ pub fn normalize_provider_entry(
     let headers = rawv("headers").filter(|h| h.is_object()).or(opt("headers"));
     if let Some(h) = headers.and_then(Value::as_object) {
         let mut out_h = IndexMap::new();
+        let mut saved = IndexMap::new();
         for (k, v) in h {
             if let Some(raw_v) = v.as_str() {
                 let r = substitute_string(raw_v, ctx);
-                if r.value.is_none() && r.warning.is_none() {
-                    warnings.push(format!(
-                        "provider \"{id}\" header \"{k}\": saved keys are not supported in headers; ignored"
-                    ));
+                if let Some(name) = r.source.as_deref().and_then(crate::secret_name) {
+                    saved.insert(k.clone(), name.to_string());
                 }
                 if let Some(w) = r.warning {
                     warnings.push(format!("provider \"{id}\" header \"{k}\": {w}"));
@@ -550,6 +558,7 @@ pub fn normalize_provider_entry(
             }
         }
         out.headers = Some(out_h);
+        out.saved_headers = (!saved.is_empty()).then_some(saved);
     }
 
     if let Some(m) = raw.get("models") {

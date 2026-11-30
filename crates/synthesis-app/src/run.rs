@@ -3230,7 +3230,11 @@ pub fn start_model_info(
             active.1.clone()
         } else {
             let cred = resolve_credential(id, Some(p), synthesis_home, env);
-            let spec = ProviderSpec::from_config(id, p, cred.as_ref());
+            let secrets = synthesis_config::secrets::Secrets::open(synthesis_home);
+            let Ok(p) = synthesis_config::with_saved_headers(id, p, &secrets) else {
+                continue; // a saved header that cannot be used
+            };
+            let spec = ProviderSpec::from_config(id, &p, cred.as_ref());
             let cache = synthesis_providers::modelinfo::cache_path(synthesis_home, id);
             match spec
                 .and_then(|s| s.connect_cached(env, &net, RetryPolicy::default(), Some(cache)))
@@ -3345,7 +3349,7 @@ pub fn resolve_provider(
             "no API key for provider \"{id}\": {e}, or set SYNT_API_KEY (when SYNT_PROVIDER={id})"
         )
     })?;
-    let secrets = cred.iter().map(|c| c.secret.clone()).collect();
+    let mut secrets: Vec<String> = cred.iter().map(|c| c.secret.clone()).collect();
     if cred.is_none() && !p.is_no_auth() {
         // Name the variable the provider's config points at (the warning only carries the name).
         let var = cfg
@@ -3367,7 +3371,14 @@ pub fn resolve_provider(
     let parsed = parsed.ok_or_else(|| {
         format!("no model for provider \"{id}\": pass --model {id}/<model> or set SYNT_MODEL")
     })?;
-    let provider = ProviderSpec::from_config(&id, p, cred.as_ref())
+    let p = synthesis_config::with_saved_headers(&id, p, &saved)
+        .map_err(|e| format!("provider \"{id}\": a saved header: {e}"))?;
+    // saved header values are masked like the key
+    for header in p.saved_headers.iter().flat_map(|h| h.keys()) {
+        let value = p.headers.as_ref().and_then(|h| h.get(header));
+        secrets.extend(value.filter(|v| v.len() >= 8).cloned());
+    }
+    let provider = ProviderSpec::from_config(&id, &p, cred.as_ref())
         .and_then(|s| {
             s.connect_cached(
                 env,

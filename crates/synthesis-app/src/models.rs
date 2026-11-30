@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use synthesis_config::secrets::Secrets;
-use synthesis_config::{Config, Env, Protocol, Provider, try_credential};
+use synthesis_config::{Config, Env, Protocol, Provider, try_credential, with_saved_headers};
 use synthesis_providers::{
     ErrorKind, ModelProvider, NetSettings, ProviderError, ProviderSpec, RetryPolicy, modelinfo,
 };
@@ -36,7 +36,8 @@ pub fn refresh_provider(
     // a saved key that cannot be used is the answer: never an unauthenticated request in its place
     let cred = try_credential(id, Some(p), &Secrets::open(synthesis_home), env)
         .map_err(|e| e.to_string())?;
-    let prov = ProviderSpec::from_config(id, p, cred.as_ref())
+    let p = with_saved_headers(id, p, &Secrets::open(synthesis_home)).map_err(|e| e.to_string())?;
+    let prov = ProviderSpec::from_config(id, &p, cred.as_ref())
         .and_then(|s| {
             s.connect_cached(
                 env,

@@ -100,9 +100,14 @@ impl Binding {
     }
 }
 
-/// The one name slice 1 writes: `provider/<id>/apiKey`.
+/// The key of a provider: `provider/<id>/apiKey`.
 pub fn api_key_name(id: &str) -> String {
     format!("provider/{id}/apiKey")
+}
+
+/// A header value of a provider: `provider/<id>/header/<Header-Name>`.
+pub fn header_name(id: &str, header: &str) -> String {
+    format!("provider/{id}/header/{header}")
 }
 
 /// The reference a synt.json holds.

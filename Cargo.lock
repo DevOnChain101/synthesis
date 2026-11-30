@@ -7402,6 +7402,7 @@ dependencies = [
  "futures-util",
  "globset",
  "jsonschema",
+ "keyring-core",
  "libc",
  "rusqlite",
  "rustix",

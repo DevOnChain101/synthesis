@@ -229,6 +229,19 @@ impl ProviderSpec {
                 Auth::ApiKey(secret)
             }
         };
+        // a caller that skipped `with_saved_headers` must not send the request without them
+        let unread = p.saved_headers.iter().flat_map(|h| h.keys()).find(|k| {
+            !p.headers
+                .iter()
+                .flat_map(|h| h.keys())
+                .any(|have| have.eq_ignore_ascii_case(k))
+        });
+        if let Some(h) = unread {
+            return Err(ProviderError::new(
+                ErrorKind::Auth,
+                format!("provider \"{id}\": the saved value of header \"{h}\" was not read"),
+            ));
+        }
         Ok(Self {
             id: id.to_string(),
             protocol,

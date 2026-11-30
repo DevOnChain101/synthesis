@@ -46,10 +46,15 @@ impl Watch {
         let mut found = watch.look(None);
         let known = watch.secrets.entries().unwrap_or_default();
         for p in user.providers.values() {
-            if let Some((_, name)) = saved_ref(p)
-                && !known.contains_key(name)
+            let headers = p.saved_headers.iter().flat_map(|h| h.values());
+            for name in saved_ref(p)
+                .map(|(_, n)| n)
+                .into_iter()
+                .chain(headers.map(String::as_str))
             {
-                found.unmasked.push(format!("{}: not saved", san(name)));
+                if !known.contains_key(name) {
+                    found.unmasked.push(format!("{}: not saved", san(name)));
+                }
             }
         }
         (watch, found)

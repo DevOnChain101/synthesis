@@ -79,6 +79,10 @@ impl Provider {
                 )
             }),
         );
+        put(
+            "savedHeaders",
+            self.saved_headers.as_ref().map(|h| json!(h)),
+        );
         put("models", self.models.as_ref().map(|m| json!(m)));
         put(
             "modelsMeta",
@@ -121,6 +125,11 @@ impl Provider {
             auth_token_source: s("authTokenSource"),
             auth_header: s("authHeader"),
             headers: v.get("headers").and_then(Value::as_object).map(|h| {
+                h.iter()
+                    .filter_map(|(k, x)| x.as_str().map(|x| (k.clone(), x.to_string())))
+                    .collect()
+            }),
+            saved_headers: v.get("savedHeaders").and_then(Value::as_object).map(|h| {
                 h.iter()
                     .filter_map(|(k, x)| x.as_str().map(|x| (k.clone(), x.to_string())))
                     .collect()

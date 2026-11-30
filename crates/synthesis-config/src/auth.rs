@@ -4,6 +4,7 @@
 use crate::env::Env;
 use crate::provider::{ApiKey, Protocol, Provider};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::path::Path;
 use synthesis_secrets::{Binding, ReadError, Secrets};
 
@@ -170,6 +171,30 @@ pub fn saved_ref(p: &Provider) -> Option<(CredentialKind, &str)> {
         return Some((CredentialKind::Api, n));
     }
     None
+}
+
+/// `p` with the values of its saved headers read in, each only if it was saved for the address
+/// and protocol `p` has now. A header the environment already set keeps the environment's value.
+/// One that cannot be read is an error: no request goes out without it. Blocking like
+/// [`try_credential`].
+pub fn with_saved_headers<'a>(
+    id: &str,
+    p: &'a Provider,
+    secrets: &Secrets,
+) -> Result<Cow<'a, Provider>, ReadError> {
+    let Some(saved) = &p.saved_headers else {
+        return Ok(Cow::Borrowed(p));
+    };
+    let mut out = p.clone();
+    let headers = out.headers.get_or_insert_with(Default::default);
+    for (header, name) in saved {
+        if headers.keys().any(|k| k.eq_ignore_ascii_case(header)) {
+            continue;
+        }
+        let (value, _) = secrets.read(name, &provider_binding(id, p))?;
+        headers.insert(header.clone(), value.expose().to_string());
+    }
+    Ok(Cow::Owned(out))
 }
 
 /// env (gated to `SYNT_PROVIDER`) > provider config `authToken`/`apiKey` (already

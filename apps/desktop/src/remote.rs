@@ -1502,6 +1502,7 @@ impl Remote {
             headers: text(&f["headers"]),
             models: text(&f["models"]),
             confirmed: String::new(),
+            auth_header: text(&f["auth_header"]),
         })
     }
 
@@ -1514,6 +1515,7 @@ impl Remote {
             headers: d.headers.clone(),
             models: d.models.clone(),
             confirmed: d.confirmed.clone(),
+            auth_header: d.auth_header.clone(),
         }
     }
 
