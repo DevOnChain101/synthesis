@@ -609,7 +609,7 @@ Nothing runs on `auto_eligible` today (`Confirm::Auto` only marks it). Before an
 | 6.3 `held` | `command.status` computes it on read from the row; nothing stores it |
 | 9 settings read by `outcome_policy.rs` | `synthesis-settings`, like `one_tap`; a managed unknown key still switches one-tap off and gives the default window |
 | 9 Desktop Settings group (P5) | only the generic settings row for `undo_seconds`, beside `one_tap` |
-| 7.1 toast | at the foot of the home, outside the scrolled column; one line: what, state, goal, "N more held". The newest held answer only; U undoes that one |
+| 7.1 toast | at the foot of the home, outside the scrolled column; one line: what, state, goal (cut at 48 characters), "N more held". The newest held answer only; U undoes that one |
 | 7.1, 7.2 Undo and U | the same rules as A: no card, picker, dialog, menu, chat ask or answer in flight; U needs the home to hold the keyboard and the toast to have offered that answer for `ARM_MS`; a click needs a real click and the same delay; a change of window activation starts both again; a held key does nothing |
 | A row with a held answer | "Answer held" in place of Review, no one-tap, and its open card closes. A contract row still opens its outcome |
 | 7.4 the approve dialog gains the hold | after Approve the goal form returns to its review (new idempotency key), the home is shown with the toast, and the form's tab closes when the approval is applied. After an Undo the person can approve again from that tab. If the tab was closed, the desktop has no other way to approve a stored draft (as before P3): `synt outcome approve` |
