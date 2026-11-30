@@ -7915,6 +7915,7 @@ dependencies = [
  "serde_json",
  "synthesis-config",
  "synthesis-harness",
+ "synthesis-hooks",
  "synthesis-mcp",
  "synthesis-permissions",
  "synthesis-settings",

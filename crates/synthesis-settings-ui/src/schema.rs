@@ -114,6 +114,10 @@ pub enum Kind {
     Text,
     /// An object or list the UI shows but never writes.
     ReadOnly,
+    /// Written by its own editor (see `Compound`), never by `set`.
+    Editor,
+    /// A program file by its absolute path, outside the workspace.
+    Program,
     /// `synt.pricing`: `{"<provider/model>" or "<model>": {input_per_mtok, output_per_mtok, ...}}`.
     Prices,
 }
@@ -284,8 +288,9 @@ impl SettingsSchema {
                 .def(json!("cap_unverified")).scope(Scope::Layered)
                 .help("cap_unverified: a task with only inferred checks stays unverified. allow_passed: it may pass.")
                 .edit(Edit::Confirm("allow_passed lets inferred checks alone mark a task passed")),
-            Field::new("synt.verification.checks", Execution, "Required checks", ReadOnly).scope(Scope::Layered)
-                .shown("each check is a shell command the verifier runs; edit settings.json by hand"),
+            Field::new("synt.verification.checks", Execution, "Required checks", Editor).scope(Scope::Layered)
+                .help("Commands that must pass before a task counts as verified. A trusted project's list replaces yours.")
+                .edit(Edit::Confirm("each check is a shell command the verifier runs")),
             b("synt.context.auto_compact", Execution, "Auto-compact context", true)
                 .help("Compact the conversation before the context window fills."),
             Field::new("synt.context.auto_compact_threshold", Execution, "Compact at", Float { min: 0.5, max: 0.95 })
@@ -392,8 +397,9 @@ impl SettingsSchema {
                 .help("provider/model that judges actions in auto mode. Unset: the small model.")
                 .edit(Edit::Confirm(AUTO_CONFIRM)),
             // ---- HOOKS
-            Field::new("hooks", Hooks, "Hooks", ReadOnly).scope(Scope::Layered)
-                .shown("hooks are commands run with your privileges; edit settings.json by hand"),
+            Field::new("hooks", Hooks, "Hooks", Editor).scope(Scope::Layered)
+                .help("Commands run on agent events, with your rights. Hooks of every file run; a trusted project adds its own.")
+                .edit(Edit::Confirm("hooks are commands run with your privileges")),
             Field::new("disableAllHooks", Hooks, "Disable all hooks", Bool).def(json!(false)).scope(Scope::Layered)
                 .help("Run no hooks at all.")
                 .edit(Edit::Confirm("this also switches off hooks you rely on as safeguards")),
@@ -457,6 +463,36 @@ impl SettingsSchema {
                 .def(json!(2_000_000))
                 .scope(Scope::UserManaged)
                 .help("Total tokens (input, output and cache) one Super Agent attempt may use, from the provider's own counts (default 2,000,000, at most 20,000,000; never unlimited). A managed settings file wins."),
+        );
+        // ---- NOTIFICATIONS (user and managed files; a managed block replaces yours as a whole)
+        for (k, l) in [
+            ("kind", "Notification kind"),
+            ("command", "Notification command"),
+            ("timeout_secs", "Notification timeout (s)"),
+            ("network", "Notification command may use the network"),
+            ("include_text", "Send the stop reason text"),
+        ] {
+            f.push(
+                Field::new(format!("synt.notify.{k}"), Execution, l, Editor)
+                    .scope(Scope::UserManaged)
+                    .help("Notifications of unattended runs.")
+                    .edit(Edit::Confirm(
+                        "this decides what unattended runs start and tell",
+                    )),
+            );
+        }
+        // ---- WORKTREE
+        f.push(
+            Field::new("synt.worktree.gitPath", Execution, "Git program for worktrees", Program)
+                .scope(Scope::UserManaged)
+                .help("Absolute path of the git the worktree code runs, outside the sandbox. Unset: the git on PATH. Not a file of the workspace.")
+                .edit(Edit::Confirm("Synthesis will run this program with your rights")),
+        );
+        f.push(
+            b("synt.worktree.submodules", Execution, "Check out submodules in worktrees", false)
+                .scope(Scope::UserManaged)
+                .help("Runs git submodule update in a new worktree (https and ssh URLs only). The URLs come from the repository's .gitmodules.")
+                .edit(Edit::Confirm("this fetches from addresses the repository chose")),
         );
         // ---- APPEARANCE
         f.push(
@@ -626,6 +662,8 @@ pub fn group_of(key: &str, section: Section) -> &'static str {
             "Limits"
         }
         Execution if key.starts_with("synt.verification.") => "Verification",
+        Execution if key.starts_with("synt.notify.") => "Notifications",
+        Execution if key.starts_with("synt.worktree.") => "Worktree",
         Execution
             if key.starts_with("synt.context.")
                 || key.starts_with("synt.modelInfo.")
@@ -710,6 +748,15 @@ pub fn validate_kind(kind: Kind, v: &Value) -> Result<(), String> {
             _ => Err("must be a name of up to 255 characters, not starting with `-`".into()),
         },
         Kind::ReadOnly => Err("is read-only".into()),
+        Kind::Editor => Err("is changed in its own editor".into()),
+        Kind::Program => match v.as_str() {
+            Some(s)
+                if std::path::Path::new(s).is_absolute() && std::path::Path::new(s).is_file() =>
+            {
+                Ok(())
+            }
+            _ => Err("not an existing program file given by its absolute path".into()),
+        },
         Kind::Prices => validate_prices(v),
     }
 }

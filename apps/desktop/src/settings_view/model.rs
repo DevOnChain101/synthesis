@@ -22,7 +22,8 @@ use synthesis_config::{
 };
 use synthesis_settings::load_settings_with_managed;
 use synthesis_settings_ui::{
-    Edit, Field, Kind, ListEdit, ListItem, Origin, Section, SetError, SettingsStore, merge_price,
+    Compound, Edit, Field, Kind, ListEdit, ListItem, Origin, Section, SetError, SettingsStore,
+    merge_price,
 };
 
 /// The Super Agent switch (`synthesis-settings-ui` schema). Written only by the person, after the disclosure.
@@ -356,6 +357,7 @@ pub enum Action {
     Set(Value),
     List(ListEdit),
     Reset,
+    Compound(Box<Compound>),
     Tools {
         server: String,
         read: Vec<String>,
@@ -1013,8 +1015,13 @@ impl Model {
             },
             Kind::List(_) if locked => Control::List(self.list_items(&f.key)),
             Kind::List(_) => Control::List(self.user_items(&f.key)),
-            // the price table is drawn by its own editor
-            Kind::ReadOnly | Kind::Prices => Control::Static(show_value(value)),
+            // a program path is typed like a number
+            Kind::Program => Control::Number {
+                text: value.as_str().unwrap_or_default().into(),
+                range: "absolute path".into(),
+            },
+            // the price table and the editors are drawn by their own code
+            Kind::ReadOnly | Kind::Prices | Kind::Editor => Control::Static(show_value(value)),
         }
     }
 
@@ -1144,7 +1151,7 @@ impl Model {
                 .parse::<u64>()
                 .map_or(Value::String(t), |n| json!(n)),
             (Change::Json(v), Kind::Prices) => v,
-            (Change::Text(t), Kind::Text) => Value::String(t.trim().into()),
+            (Change::Text(t), Kind::Text | Kind::Program) => Value::String(t.trim().into()),
             (Change::Text(t), Kind::Float { .. }) => t
                 .trim()
                 .parse::<f64>()
@@ -1276,6 +1283,7 @@ impl Model {
             Action::Set(v) => self.store.set_confirmed(&p.key, v.clone()),
             Action::List(edit) => self.store.edit_list(&p.key, edit, true),
             Action::Reset => self.store.unset_confirmed(&p.key),
+            Action::Compound(c) => self.store.commit(c, true),
             Action::Tools {
                 server,
                 read,
@@ -1287,6 +1295,37 @@ impl Model {
             self.refresh_info();
         }
         out
+    }
+
+    /// A change of an editor (hooks, checks, ...): asked about with the exact text when it runs
+    /// something or removes a safeguard.
+    pub fn compound(&mut self, c: Compound) -> Outcome {
+        match self.store.question(&c) {
+            Err(e) => {
+                let key = e.key().to_string();
+                self.errors.insert(key, e.to_string());
+                Outcome::Rejected
+            }
+            Ok(q) if q.confirm => {
+                self.errors.remove(q.key);
+                self.pending = Some(Pending {
+                    key: q.key.into(),
+                    label: q.label.into(),
+                    action: Action::Compound(Box::new(c)),
+                    reason: q.reason,
+                    detail: Some(q.detail),
+                });
+                Outcome::NeedsConfirm
+            }
+            Ok(q) => {
+                let r = self.store.commit(&c, false);
+                self.done(q.key, r)
+            }
+        }
+    }
+
+    pub fn trusted_project(&self) -> bool {
+        self.cfg.trust == ProjectTrust::Trusted
     }
 
     pub fn cancel(&mut self) {
@@ -1317,7 +1356,7 @@ impl Model {
             Ok(d) => {
                 self.errors.remove(key);
                 self.diag = d;
-                if self.store.schema.field(key).is_some_and(|f| f.restart) {
+                if self.store.schema.field(key).is_none_or(|f| f.restart) {
                     self.changed.insert(key.into());
                 }
                 Outcome::Saved
@@ -1913,9 +1952,8 @@ mod tests {
             row(&m, "synt.memory.disabled_workspaces").control,
             Control::List(ref l) if l.is_empty()
         ));
-        let r = row(&m, "hooks");
-        assert!(matches!(r.control, Control::Static(_)));
-        assert!(r.locked.as_deref().unwrap().contains("by hand"));
+        let r = row(&m, "enableAllProjectMcpServers");
+        assert!(r.locked.as_deref().unwrap().contains("does not honour"));
         assert_eq!(r.origin, Origin::Default);
     }
 

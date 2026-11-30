@@ -5,6 +5,7 @@
 //! `synthesis-settings-ui` (docs/specs/desktop.md section 6). `model` holds all the logic and is tested without
 //! a window; this file only paints it.
 
+mod editors_ui;
 mod keys;
 mod mcp_ui;
 pub mod model;
@@ -250,6 +251,8 @@ pub struct SettingsView {
     inputs: HashMap<String, Entity<InputState>>,
     /// The MCP editor.
     mcp: mcp_ui::McpUi,
+    /// The editors of hooks, checks and notifications.
+    editors: editors_ui::Editors,
     /// What the open question writes, and how far its box is scrolled.
     read: (String, ScrollHandle),
     /// Provider form: name, base URL, key reference; headers and models (one per line); the protocol; the provider
@@ -406,6 +409,7 @@ impl SettingsView {
                 let (placeholder, number) = match f.kind {
                     Kind::Text if f.key == "autoMode.model" => ("provider/model", true),
                     Kind::Int { .. } | Kind::Float { .. } => ("unset", true),
+                    Kind::Program => ("/absolute/path/to/program, then Enter", true),
                     Kind::Text => ("default distro", true),
                     Kind::List(ListItem::Rule { .. }) => (
                         "Tool(pattern), for example Bash(npm run test:*), then Enter",
@@ -446,6 +450,7 @@ impl SettingsView {
             }
         }
         let mcp = mcp_ui::McpUi::new(window, cx);
+        let editors = editors_ui::Editors::new(window, cx);
         let prov_in =
             PROV_LABELS.map(|(_, ph)| cx.new(|cx| InputState::new(window, cx).placeholder(ph)));
         let area = |ph: &'static str, window: &mut Window, cx: &mut Context<Self>| {
@@ -478,6 +483,7 @@ impl SettingsView {
             search,
             inputs,
             mcp,
+            editors,
             read: Default::default(),
             prov_in,
             prov_headers,
@@ -507,6 +513,7 @@ impl SettingsView {
             _subs: subs,
         };
         view.poll_doctor(cx);
+        view.editors_seed(window, cx);
         view
     }
 
@@ -557,7 +564,10 @@ impl SettingsView {
             .keys()
             .map(|k| (k.clone(), text(m, k)))
             .collect();
+        let notify = |m: &Model| format!("{:?}", m.store.layers(&["synt", "notify"]));
+        let notified = notify(m);
         m.reload();
+        let notified = notified != notify(m);
         for (key, old) in before {
             let new = text(m, &key);
             if new != old
@@ -572,6 +582,9 @@ impl SettingsView {
         }
         self.poll_prov_list(cx);
         cx.notify();
+        if notified {
+            self.editors_seed(window, cx);
+        }
     }
 
     /// Looks every 250 ms for the engine's provider list (WSL mode, first call) until it is in, then redraws.
@@ -876,6 +889,10 @@ impl SettingsView {
             return;
         }
         let key = m.pending.as_ref().map(|p| p.key.clone());
+        let editor = m.pending.as_ref().and_then(|p| match &p.action {
+            model::Action::Compound(c) => Some((**c).clone()),
+            _ => None,
+        });
         // a confirmed addition empties its input, like one that needs no question
         let added = m.pending.as_ref().is_some_and(|p| {
             matches!(
@@ -890,7 +907,10 @@ impl SettingsView {
             if key == model::PRICING && out == Outcome::Saved {
                 self.price_saved(window, cx);
             }
-            self.after(&key, out, added, window, cx);
+            self.after(&key, out.clone(), added, window, cx);
+            if let (Some(c), Outcome::Saved) = (editor, out) {
+                self.compound_saved(&c, window, cx);
+            }
             return;
         }
         cx.notify();
@@ -1721,6 +1741,15 @@ impl SettingsView {
                 blocks
             }
             Nav::Mcp => self.mcp_blocks(m, cx),
+            Nav::Hooks => Self::wsl_note(m)
+                .into_iter()
+                .chain([("Hooks of each event", self.hooks_block(m, cx))])
+                .collect(),
+            Nav::Execution => vec![("Required checks", self.checks_block(m, cx))],
+            Nav::Notifications => Self::wsl_note(m)
+                .into_iter()
+                .chain([("Notification command", self.notify_block(m, cx))])
+                .collect(),
             Nav::Permissions => {
                 // the rows above write this computer's file, which an engine in WSL does not read
                 let wsl = m.providers_in_wsl().then(|| {
@@ -2699,6 +2728,7 @@ impl SettingsView {
         }
         self.keys.wipe(window, cx);
         self.mcp.wipe(window, cx);
+        self.editors_seed(window, cx);
         self.poll_prov_list(cx);
         self.scroll.set_offset(gpui::point(px(0.), px(0.)));
         if let Some(i) = NAV.iter().position(|x| *x == n) {
@@ -2738,7 +2768,14 @@ impl SettingsView {
                 .iter()
                 .flat_map(|g| g.rows.iter().map(move |r| (g.section, r)))
                 // the price table has its own editor below
-                .filter(|(s, r)| Nav::of(&r.key, *s) == n && r.key != model::PRICING);
+                .filter(|(s, r)| {
+                    Nav::of(&r.key, *s) == n
+                        && r.key != model::PRICING
+                        && m.store
+                            .schema
+                            .field(&r.key)
+                            .is_none_or(|f| f.kind != Kind::Editor)
+                });
             for (_, r) in rows {
                 match cards.iter_mut().find(|(g, _)| *g == r.group) {
                     Some((_, v)) => v.push(r),
@@ -3917,6 +3954,78 @@ mod tests {
         click(v, "mcp-ask-yes");
         v.run_until_parked();
         assert!(home.join("synt.json").exists());
+    }
+
+    #[gpui::test]
+    fn a_long_hook_is_read_to_its_end_then_saved_and_checks_and_notify_ask(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::apply(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let c = cfg(dir.path());
+        let file = c.home.join("settings.json");
+        let (ent, v) = cx.add_window_view(|window, cx| SettingsView::new(window, cx, Ok(c), 0.));
+        v.simulate_resize(size(px(1000.), px(900.)));
+        click(v, "nav-Hooks");
+        let long = format!("logger {}", "word ".repeat(400));
+        v.update(|window, cx| {
+            ent.update(cx, |s, cx| {
+                s.editors
+                    .command
+                    .update(cx, |i, cx| i.set_value(long.clone(), window, cx));
+                s.hook_save(window, cx);
+            })
+        });
+        v.run_until_parked();
+        v.update(|window, cx| window.simulate_next_frame(cx));
+        v.run_until_parked();
+        assert!(v.debug_bounds("read-more").is_some());
+        click(v, "confirm-yes-button");
+        assert!(!file.exists(), "clipped: not confirmable");
+        v.update(|_, cx| {
+            ent.update(cx, |s, cx| {
+                let end = s.read.1.max_offset().y;
+                s.read.1.set_offset(gpui::point(px(0.), -end));
+                cx.notify();
+            })
+        });
+        v.run_until_parked();
+        click(v, "confirm-yes-button");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.contains("PreToolUse") && text.contains("logger word"),
+            "{text}"
+        );
+        ent.read_with(v, |s, cx| {
+            assert_eq!(s.editors.command.read(cx).value(), "")
+        });
+        click(v, "nav-Execution");
+        v.update(|window, cx| {
+            ent.update(cx, |s, cx| {
+                s.editors
+                    .check_command
+                    .update(cx, |i, cx| i.set_value("cargo test", window, cx));
+                s.check_save(window, cx);
+                assert!(s.model.as_ref().unwrap().pending.is_some());
+                s.confirm(false, window, cx);
+            })
+        });
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        v.update(|window, cx| {
+            ent.update(cx, |s, cx| {
+                s.set_tab(Nav::Notifications, window, cx);
+                s.editors
+                    .notify_command
+                    .update(cx, |i, cx| i.set_value("./here", window, cx));
+                s.notify_save(window, cx);
+                let m = s.model.as_ref().unwrap();
+                assert!(m.pending.is_none() && m.errors["synt.notify"].contains("workspace"));
+            })
+        });
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
     }
 
     #[test]

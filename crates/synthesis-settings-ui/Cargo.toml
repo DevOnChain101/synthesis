@@ -13,6 +13,7 @@ synthesis-config = { path = "../synthesis-config" }
 # AutoCompact, ToolSearchMode, ShellSettings: the loaders' own validators (harness depends on
 # synthesis-settings, so this cannot live inside it)
 synthesis-harness = { path = "../synthesis-harness" }
+synthesis-hooks = { path = "../synthesis-hooks" }
 synthesis-mcp = { path = "../synthesis-mcp" }
 synthesis-permissions = { path = "../synthesis-permissions" }
 synthesis-settings = { path = "../synthesis-settings" }

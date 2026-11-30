@@ -6,9 +6,11 @@
 //! which depends on `synthesis-settings`. MCP servers are not edited here: call
 //! `synthesis_app::mcp::{add_server, remove_server}` (credential guards, atomic write).
 
+mod compound;
 mod schema;
 mod store;
 
+pub use compound::{CheckForm, Compound, HOOK_EVENTS, HookAt, HookForm, NotifyForm, Question};
 pub use schema::{
     Edit, Field, Kind, ListItem, Scope, Section, SettingsSchema, group_of, merge_price,
     validate_kind,
