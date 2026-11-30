@@ -617,4 +617,15 @@ Nothing runs on `auto_eligible` today (`Confirm::Auto` only marks it). Before an
 | 10 `run/orch.log` lines per held and reverted command | not added: the audit is the chained events (`command.finished`, `approval.reverted`) |
 | 11 E2E with a scripted provider | not written; the owner function is covered by `ap-undo-*` tests in `outcome_proto.rs` |
 
+After the security review of #310:
+
+| Rule | Code |
+|---|---|
+| one held answer per target | a held `decision.resolve` or `outcome.contract.approve` is refused (`already_held`, at the call) while a queued command of the same kind names the same decision, or contract version, of the outcome. Checked in the insert statement itself. A retry of the stored key and an unheld command (the CLI) are not refused. After an Undo the next answer is accepted once the owner has applied the revert |
+| unknown policy | a surface that sees `approvals_undo` and has not read the policy holds the default 10 s; only a policy read as 0 sends no hold; a retry of a key asks for the same hold |
+| lost reply | the desktop follows a held command whose reply was lost (so Undo is offered); a status read that fails keeps it pending, and only "no such command" ends it as "Not sent" |
+| approve while held | the goal form's Approve is disabled until the held approval is applied or ends without approving |
+
+Notes: a command held by a surface and still queued when the owner is down applies on the next start, and Undo cannot be sent meanwhile. The hold and `already_held` protect a person from their own mistake; neither is a security boundary against a holder of `run/orch.key`, which can send an unheld answer or revert another's.
+
 Known limits: an older `synt` started on a store with a queued held answer applies it at once and leaves a queued `command.revert` unapplied. The hold uses the host's wall clock: set back, a held answer waits longer (it can still be undone); set forward, the window is shorter. A held answer whose decision expires inside the window is `stale`, although the person answered in time.

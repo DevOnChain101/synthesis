@@ -1080,4 +1080,18 @@ fn a_card_whose_answer_is_held_closes(cx: &mut TestAppContext) {
     assert!(v.debug_bounds("home-card").is_some());
     hold(v, &h, &o, vec![held("k1", "d_7f3a")]);
     assert!(v.debug_bounds("home-card").is_none());
+    // a card opened by outcome alone closes too: it does not move on over the toast
+    hold(v, &h, &o, vec![]);
+    h.update(v, |h, cx| h.review("o_auth", cx));
+    redraw(v, &h);
+    let first = h.read_with(v, |h, _| {
+        h.open
+            .as_ref()
+            .and_then(|o| o.popup.as_ref())
+            .map(|p| p.card.id.clone())
+    });
+    hold(v, &h, &o, vec![held("k2", &first.expect("a card"))]);
+    assert!(v.debug_bounds("home-card").is_none());
+    wait(v, &h, &o, ARM_MS);
+    assert!(v.debug_bounds("home-undo").is_some(), "Undo is there");
 }

@@ -59,10 +59,13 @@ pub struct OpenFolder(pub std::path::PathBuf);
 
 impl gpui::EventEmitter<OpenFolder> for OutcomesView {}
 
-/// A held contract approval of this outcome was applied.
-pub struct ContractApplied(pub String);
+/// A held contract approval of `outcome` was finished: applied, or not (undone, stale, refused).
+pub struct ContractSettled {
+    pub outcome: String,
+    pub applied: bool,
+}
 
-impl gpui::EventEmitter<ContractApplied> for OutcomesView {}
+impl gpui::EventEmitter<ContractSettled> for OutcomesView {}
 
 /// What became of a worker message (`OutcomesView::send_message`): the key is the one it was sent with.
 pub struct MessageSent {
@@ -176,6 +179,7 @@ impl OutcomesView {
 
     /// Follows an answer the owner holds that another link of this app sent (a goal form's approval).
     pub(crate) fn track(&mut self, h: model::Held, cx: &mut Context<Self>) {
+        self.state.held.retain(|o| o.key != h.key);
         self.state.held.push(h.clone());
         if let Some(l) = &self.link {
             l.send(Req::Track(h));
@@ -236,13 +240,16 @@ impl OutcomesView {
                 Msg::Held(h) => {
                     let known = |k: &str| {
                         let old = self.state.held.iter().find(|o| o.key == k);
-                        old.is_some_and(|o| o.applied)
+                        old.is_some_and(|o| o.done.is_some())
                     };
                     for a in h
                         .iter()
-                        .filter(|a| a.applied && a.decision.is_none() && !known(&a.key))
+                        .filter(|a| a.done.is_some() && a.decision.is_none() && !known(&a.key))
                     {
-                        cx.emit(ContractApplied(a.outcome.clone()));
+                        cx.emit(ContractSettled {
+                            outcome: a.outcome.clone(),
+                            applied: a.applied,
+                        });
                     }
                     self.state.held = h;
                 }

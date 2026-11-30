@@ -197,8 +197,9 @@ pub struct Queue {
     pub omitted: u64,
     /// Outcomes the server could not read: their asks are not listed.
     pub unreadable: Vec<String>,
-    /// The server's Undo window: how long to ask it to hold an answer (0: no hold).
-    pub undo_seconds: u64,
+    /// The server's Undo window: how long to ask it to hold an answer (0: no hold). `None`: the
+    /// reply names none.
+    pub undo_seconds: Option<u64>,
 }
 
 impl Queue {
@@ -217,7 +218,7 @@ impl Queue {
                 Self {
                     waiting: count("waiting").max(listed),
                     omitted: count("omitted"),
-                    undo_seconds: v["policy"]["undo_seconds"].as_u64().unwrap_or(0).min(30),
+                    undo_seconds: v["policy"]["undo_seconds"].as_u64().map(|s| s.min(30)),
                     unreadable: v["unreadable"]
                         .as_array()
                         .into_iter()

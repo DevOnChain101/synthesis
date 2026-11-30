@@ -518,6 +518,11 @@ impl HomeView {
             let mut held = st.held.iter().filter(|h| h.done.is_none());
             held.any(|h| h.decision.as_deref() == Some(id))
         };
+        if open.popup.as_ref().is_some_and(|p| held(&p.card.id)) {
+            // closed, not moved to the next card: that would cover the toast
+            self.open = None;
+            return;
+        }
         let wanted = |id: &str| !held(id) && open.decision.as_deref().is_none_or(|d| d == id);
         let found = st.cards().iter().find(|c| c.resolvable() && wanted(&c.id));
         let Some(c) = found.cloned() else {

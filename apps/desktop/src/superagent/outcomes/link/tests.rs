@@ -50,6 +50,10 @@ struct Fake {
     inbox: bool,
     /// `approvals.queue.policy.undo_seconds`.
     undo: u64,
+    /// `approvals.queue` is refused.
+    no_queue: bool,
+    /// The reply to `outcome.contract.approve` is lost (the link fails after it arrived).
+    lose_approve: bool,
     /// What `command.status` says of a held answer: `(state, result code)`.
     held: Rc<RefCell<Option<(&'static str, &'static str)>>>,
 }
@@ -116,6 +120,9 @@ impl Transport for Fake {
             }
             "outcome.contract.revise" | "outcome.contract.approve" => {
                 self.sent.borrow_mut().push((m.clone(), p.clone()));
+                if self.lose_approve && m.ends_with("approve") {
+                    return Err(ClientError::Io("the orchestrator closed the link".into()));
+                }
                 let (state, result) = if m.ends_with("revise") {
                     (
                         *self.revise.borrow(),
@@ -126,6 +133,10 @@ impl Transport for Fake {
                 };
                 let state = if state.is_empty() { "applied" } else { state };
                 json!({"idempotency_key": p["idempotency_key"], "kind": m, "state": state, "result": result})
+            }
+            "command.status" if self.held.borrow().is_some_and(|h| h.0 == "error") => {
+                let why = self.held.borrow().unwrap().1;
+                return Err(ClientError::Refused(why.into()));
             }
             "command.status" if self.held.borrow().is_some() => {
                 let (state, code) = self.held.borrow().unwrap_or(("queued", ""));
@@ -194,6 +205,9 @@ impl Transport for Fake {
                     w["attempts"][0]["messages_delivered"] = json!([6]);
                 }
                 w
+            }
+            "approvals.queue" if self.no_queue => {
+                return Err(ClientError::Refused("busy".into()));
             }
             "approvals.queue" => {
                 json!({"rows": [], "policy": {"undo_seconds": self.undo}})
@@ -1384,7 +1398,12 @@ fn undo_names_the_held_key_once_and_the_answers_own_state_says_what_became_of_it
     let mut c = client(&f);
     let (out, _rx) = unbounded();
     for (state, code, asked, words) in [
-        ("denied", "reverted", true, "Undone: nothing was applied"),
+        (
+            "denied",
+            "reverted",
+            true,
+            "Undone: this answer was not applied",
+        ),
         ("applied", "", true, "Too late: it was already applied"),
         ("applied", "", false, "Applied"),
         (
@@ -1404,8 +1423,7 @@ fn undo_names_the_held_key_once_and_the_answers_own_state_says_what_became_of_it
         c.hold_for(10_000);
         let mut holds = Holds {
             feature: true,
-            ms: 10_000,
-            list: vec![],
+            ..Holds::default()
         };
         let cards = c.decisions("o_auth").unwrap();
         *f.held.borrow_mut() = Some(("queued", "held"));
@@ -1441,10 +1459,9 @@ fn a_held_approval_is_handed_to_the_window_and_nothing_says_approved() {
     *f.approve.borrow_mut() = "queued";
     let mut c = client(&f);
     c.hold_for(10_000);
-    let holds = Holds {
+    let mut holds = Holds {
         feature: true,
-        ms: 10_000,
-        list: vec![],
+        ..Holds::default()
     };
     let (out, mut orx) = unbounded();
     approve(
@@ -1453,7 +1470,7 @@ fn a_held_approval_is_handed_to_the_window_and_nothing_says_approved() {
         2,
         sample::HASH_V2,
         "approve-k1",
-        &holds,
+        &mut holds,
         &out,
     )
     .unwrap();
@@ -1464,4 +1481,121 @@ fn a_held_approval_is_handed_to_the_window_and_nothing_says_approved() {
     };
     assert_eq!((h.key.as_str(), h.decision), ("approve-k1", None));
     assert!(!f.log.borrow().iter().any(|m| m == "command.status"));
+}
+
+#[test]
+fn an_unread_policy_still_holds_and_only_a_policy_of_0_does_not() {
+    let approve = || Req::Approve {
+        outcome: "o_auth".into(),
+        version: 2,
+        hash: sample::HASH_V2.into(),
+        key: "approve-k1".into(),
+    };
+    // (the queue cannot be read, the policy's seconds, the hold sent)
+    for (no_queue, undo, hold) in [
+        (true, 0, Some(10_000)),
+        (false, 0, None),
+        (false, 20, Some(20_000)),
+    ] {
+        let f = Fake {
+            no_queue,
+            undo,
+            ..fake()
+        };
+        *f.approve.borrow_mut() = "queued";
+        let (tx, rx) = channel();
+        tx.send(approve()).unwrap();
+        drop(tx);
+        let (out, mut orx) = unbounded();
+        let mut holds = Holds {
+            feature: true,
+            ..Holds::default()
+        };
+        serve(
+            &mut client(&f),
+            &rx,
+            &out,
+            Duration::ZERO,
+            true,
+            &mut holds,
+            &ok_head,
+        )
+        .unwrap();
+        drop(out);
+        assert_eq!(
+            f.sent.borrow()[0].1["hold_ms"].as_u64(),
+            hold,
+            "{no_queue} {undo}"
+        );
+        let msgs: Vec<Msg> = std::iter::from_fn(|| orx.try_recv().ok()).collect();
+        assert_eq!(
+            forms(&msgs).iter().any(|m| matches!(m, FormMsg::Held(_))),
+            hold.is_some()
+        );
+        // a retry of the key asks for the same hold, whatever the policy says by then
+        holds.policy_ms = Some(5_000);
+        let (out, _orx) = unbounded();
+        approve_again(&f, &mut holds, &out);
+        assert_eq!(f.sent.borrow()[1].1["hold_ms"].as_u64(), hold);
+    }
+}
+
+fn approve_again(f: &Fake, holds: &mut Holds, out: &UnboundedSender<Msg>) {
+    approve(
+        &mut client(f),
+        "o_auth",
+        2,
+        sample::HASH_V2,
+        "approve-k1",
+        holds,
+        out,
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_lost_reply_is_still_followed_and_a_status_error_keeps_it_pending() {
+    let f = Fake {
+        lose_approve: true,
+        ..fake()
+    };
+    let mut holds = Holds {
+        feature: true,
+        ..Holds::default()
+    };
+    let (out, mut orx) = unbounded();
+    let lost = approve(
+        &mut client(&f),
+        "o_auth",
+        2,
+        sample::HASH_V2,
+        "approve-k1",
+        &mut holds,
+        &out,
+    );
+    assert!(lost.is_err(), "the link ended");
+    drop(out);
+    let msgs: Vec<Msg> = std::iter::from_fn(|| orx.try_recv().ok()).collect();
+    let fm = forms(&msgs);
+    let [FormMsg::Lost(h), FormMsg::Failed { spent: false, .. }] = fm.as_slice() else {
+        panic!("not told to follow it")
+    };
+    let mut c = client(&f);
+    let (out, _orx) = unbounded();
+    holds.add(h.clone(), &out);
+    *f.held.borrow_mut() = Some(("error", "the store is busy"));
+    assert_eq!(follow(&mut c, &mut holds, &out), Ok(false));
+    assert!(holds.list[0].done.is_none(), "still looked for");
+    undo(&mut c, &mut holds, "approve-k1", &out).unwrap();
+    assert!(holds.list[0].undo, "its Undo works");
+    *f.held.borrow_mut() = Some(("error", "no such command"));
+    assert_eq!(follow(&mut c, &mut holds, &out), Ok(true));
+    assert!(
+        holds.list[0]
+            .done
+            .as_ref()
+            .unwrap()
+            .0
+            .starts_with("Not sent")
+    );
 }

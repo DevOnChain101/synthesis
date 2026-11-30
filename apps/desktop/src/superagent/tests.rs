@@ -542,7 +542,9 @@ fn a_form_with_an_approval_in_flight_keeps_its_frame_and_says_so(cx: &mut TestAp
 
 #[gpui::test]
 fn a_held_approval_shows_the_home_and_keeps_the_form_until_it_is_applied(cx: &mut TestAppContext) {
-    use crate::superagent::outcomes::{ContractApplied, link::FormMsg, model::Held, sample};
+    use crate::superagent::outcomes::{
+        ContractSettled, form::Stage, link::FormMsg, model::Held, sample,
+    };
     let (sa, v) = open(cx);
     sa.update(v, |s, cx| s.open(Frame::NewGoal(GoalKind::Writes), cx));
     v.run_until_parked();
@@ -566,12 +568,44 @@ fn a_held_approval_shows_the_home_and_keeps_the_form_until_it_is_applied(cx: &mu
     v.run_until_parked();
     assert_eq!(active(v, &sa), Frame::Home, "where the Undo is");
     let o = sa.read_with(v, |s, _| s.outcomes.clone());
-    assert_eq!(o.read_with(v, |o, _| o.state.held.clone()), [held]);
+    assert_eq!(
+        o.read_with(v, |o, _| o.state.held.clone()),
+        std::slice::from_ref(&held)
+    );
     assert!(
         goal_form(&sa, v, GoalKind::Writes).is_some(),
         "kept for an Undo"
     );
-    o.update(v, |_, cx| cx.emit(ContractApplied(outcome)));
+    // while held, no second approval; an Undo gives it back
+    f.update(v, |f, cx| {
+        f.form.stage = match std::mem::replace(&mut f.form.stage, Stage::Edit) {
+            Stage::Review(r) => Stage::Approving(r),
+            s => s,
+        };
+        f.apply_form(FormMsg::Held(held.clone()), cx)
+    });
+    v.run_until_parked();
+    sa.update(v, |s, cx| s.open(Frame::NewGoal(GoalKind::Writes), cx));
+    v.run_until_parked();
+    assert!(f.read_with(v, |f, _| f.held));
+    f.update_in(v, |f, w, cx| f.open_dialog(w, cx));
+    assert!(
+        f.read_with(v, |f, _| f.dialog.is_none()),
+        "disabled while held"
+    );
+    let settle = |applied| ContractSettled {
+        outcome: outcome.clone(),
+        applied,
+    };
+    o.update(v, |_, cx| cx.emit(settle(false)));
+    v.run_until_parked();
+    f.update_in(v, |f, w, cx| f.open_dialog(w, cx));
+    assert!(f.read_with(v, |f, _| f.dialog.is_some()), "enabled again");
+    sa.update(v, |s, cx| {
+        s.frames.focus(0);
+        s.changed(cx)
+    });
+    o.update(v, |_, cx| cx.emit(settle(true)));
     v.run_until_parked();
     assert!(goal_form(&sa, v, GoalKind::Writes).is_none());
     assert_eq!(active(v, &sa), Frame::Home);

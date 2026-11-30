@@ -1872,6 +1872,8 @@ fn ap_a_held_contract_approval_can_be_undone_and_an_applied_one_cannot() {
     c.hold_for(HOLD);
     let status = |w: &OutcomeWriter, k: &str| w.get_command(w.id(), k).unwrap().unwrap();
     c.approve_contract(&id, 1, &hash, "a").unwrap();
+    let e = c.approve_contract(&id, 1, &hash, "twice").unwrap_err();
+    assert!(e.to_string().contains("already_held"), "{e}");
     assert!(
         apply_queued(&mut w, OffsetDateTime::now_utc())
             .unwrap()
@@ -1911,4 +1913,44 @@ fn ap_held_answer_of_a_cancelled_outcome_has_no_effect() {
     r.owner_at(until);
     assert_eq!(r.command("a").state, CommandState::Stale);
     assert_eq!(r.approvals_of(), 0, "{id}");
+}
+
+#[test]
+fn ap_a_second_held_answer_to_the_same_decision_is_refused_until_the_first_is_finished() {
+    let mut r = rig();
+    let (mut c, _) = r.held_answer("a");
+    let card = r.card(&mut c);
+    let e = c
+        .resolve(&r.outcome, &card, "RPC", "b", None)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("already_held"), "{e}");
+    assert!(r.w().get_command(r.w().id(), "b").unwrap().is_none());
+    // the same key again is the stored command, not a second one
+    assert_eq!(
+        c.resolve(&r.outcome, &card, "REST", "a", None)
+            .unwrap()
+            .state,
+        CommandState::Queued
+    );
+    // an unheld answer (the CLI) is not refused
+    let mut cli = r.client(Surface::Cli);
+    cli.resolve(&r.outcome, &card, "RPC", "cli", None).unwrap();
+    // after the Undo the person answers again
+    c.revert(&r.outcome, "a", "u").unwrap();
+    assert!(
+        c.resolve(&r.outcome, &card, "RPC", "b", None).is_err(),
+        "not yet applied"
+    );
+    let mut r = rig();
+    let (mut c, _) = r.held_answer("a");
+    c.revert(&r.outcome, "a", "u").unwrap();
+    r.owner_at(OffsetDateTime::now_utc());
+    let card = r.card(&mut c);
+    assert_eq!(
+        c.resolve(&r.outcome, &card, "RPC", "b", None)
+            .unwrap()
+            .state,
+        CommandState::Queued
+    );
 }

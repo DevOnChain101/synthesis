@@ -1445,12 +1445,27 @@ impl Store {
         let conn = connect(self.home(), false)?;
         need_v5(&conn)?;
         let reader = self.reader()?;
-        // One statement: the quota is counted by the same write that inserts, so concurrent
-        // surfaces cannot slip past it. A retry of a stored key conflicts and inserts nothing.
+        // a held answer is refused while another one for the same decision or contract version waits:
+        // otherwise Undo of the newest would leave the older one to be applied
+        let held = params_json
+            .get("hold_ms")
+            .and_then(Value::as_u64)
+            .is_some_and(|h| h > 0);
+        let target = match c.kind.as_str() {
+            "decision.resolve" => Some("$.decision_id"),
+            "outcome.contract.approve" => Some("$.version"),
+            _ => None,
+        }
+        .filter(|_| held);
+        // One statement: the quota and the other held answers are read by the same write that
+        // inserts, so concurrent surfaces cannot slip past them. A retry of a stored key conflicts
+        // and inserts nothing.
         conn.execute(
             "INSERT INTO outcome_commands(id,outcome_id,idempotency_key,kind,params,expected_revision,from_surface,state,created_at) \
              SELECT ?1,?2,?3,?4,?5,?6,?7,'queued',?8 \
              WHERE (SELECT COUNT(*) FROM outcome_commands WHERE outcome_id=?2 AND state='queued') < ?9 \
+             AND (?10 IS NULL OR NOT EXISTS(SELECT 1 FROM outcome_commands WHERE outcome_id=?2 AND state='queued' \
+                  AND kind=?4 AND json_extract(params,?10)=json_extract(?5,?10))) \
              ON CONFLICT(outcome_id,idempotency_key) DO NOTHING",
             params![
                 new_uuid(),
@@ -1462,9 +1477,23 @@ impl Store {
                 enum_str(&c.from_surface),
                 now(),
                 MAX_QUEUED_COMMANDS,
+                target,
             ],
         )?;
         let Some(rec) = reader.get_command(&c.outcome_id, &c.idempotency_key)? else {
+            if let Some(path) = target {
+                let waits: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM outcome_commands WHERE outcome_id=?1 AND state='queued' \
+                     AND kind=?2 AND json_extract(params,?3)=json_extract(?4,?3))",
+                    params![c.outcome_id.as_str(), c.kind, path, text],
+                    |r| r.get(0),
+                )?;
+                if waits {
+                    return Err(Error::Invalid(
+                        "already_held: an answer to this is already waiting; Undo it or let it apply".into(),
+                    ));
+                }
+            }
             return Err(Error::QuotaExceeded {
                 what: "queued commands",
                 limit: MAX_QUEUED_COMMANDS as u64,
