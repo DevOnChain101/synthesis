@@ -385,7 +385,7 @@ pub fn chip(
 ) -> AnyElement {
     let toggle: OnPress = Rc::new(toggle);
     let (t1, t2) = (toggle.clone(), toggle.clone());
-    let pill = super::chathost::pill(id, "cpu", &label)
+    let pill = super::chathost::pill(id, "model", &label)
         .max_w(px(300.))
         .child(
             div()

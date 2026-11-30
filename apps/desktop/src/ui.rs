@@ -1260,8 +1260,8 @@ mod tests {
                 back.1 < crate::superagent::TITLE_ROW_H && fwd.1 < crate::superagent::TITLE_ROW_H
             );
             assert!(
-                back.0 < fwd.0 && fwd.0 < tog.0,
-                "{w}x{h}: back, forward, toggle"
+                tog.0 < back.0 && back.0 < fwd.0,
+                "{w}x{h}: toggle, back, forward"
             );
             let tab = b(v, "sa-tab-0");
             assert_eq!(

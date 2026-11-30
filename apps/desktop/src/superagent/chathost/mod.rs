@@ -40,8 +40,8 @@ use crate::widgets::syntax;
 
 use model::{Block, Turn};
 
-/// Widest the conversation grows: a calm reading column, centred.
-const COLUMN_W: f32 = 760.;
+/// Widest the conversation grows (transcript and composer alike): a calm reading column, centred.
+const COLUMN_W: f32 = 896.;
 /// Rows of a tool body drawn when it is open (the card counts the rest).
 const BODY_ROWS: usize = 120;
 

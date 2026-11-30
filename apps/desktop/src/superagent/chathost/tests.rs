@@ -230,7 +230,7 @@ fn a_session_frame_draws_turns_and_a_composer_and_never_the_tui_view(cx: &mut Te
     assert!(user.bottom() <= text.top() && text.bottom() <= card.top());
     assert!(card.bottom() <= comp.top() && comp.bottom() <= host.bottom());
     assert!(
-        comp.size.width <= px(760.) && comp.size.width > px(300.),
+        comp.size.width <= px(896.) && comp.size.width > px(300.),
         "{comp:?}"
     );
     assert!(
