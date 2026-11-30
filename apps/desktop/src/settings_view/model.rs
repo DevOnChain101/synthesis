@@ -22,7 +22,8 @@ use synthesis_config::{
 };
 use synthesis_settings::load_settings_with_managed;
 use synthesis_settings_ui::{
-    Edit, Field, Kind, ListEdit, ListItem, Origin, Section, SetError, SettingsStore, merge_price,
+    Compound, Edit, Field, Kind, ListEdit, ListItem, Origin, Section, SetError, SettingsStore,
+    merge_price,
 };
 
 /// The Super Agent switch (`synthesis-settings-ui` schema). Written only by the person, after the disclosure.
@@ -356,6 +357,7 @@ pub enum Action {
     Set(Value),
     List(ListEdit),
     Reset,
+    Compound(Box<Compound>),
     Tools {
         server: String,
         read: Vec<String>,
@@ -373,6 +375,11 @@ pub enum Control {
     Number {
         text: String,
         range: String,
+    },
+    /// Choices that can be on together; none: every one asks.
+    Multi {
+        opts: &'static [&'static str],
+        on: Vec<String>,
     },
     /// The entries of the user file (the ones in force when the row is locked).
     List(Vec<String>),
@@ -1013,8 +1020,23 @@ impl Model {
             },
             Kind::List(_) if locked => Control::List(self.list_items(&f.key)),
             Kind::List(_) => Control::List(self.user_items(&f.key)),
-            // the price table is drawn by its own editor
-            Kind::ReadOnly | Kind::Prices => Control::Static(show_value(value)),
+            Kind::Choices(opts) => Control::Multi {
+                opts,
+                on: value["auto"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect(),
+            },
+            // a program path is typed like a number
+            Kind::Program => Control::Number {
+                text: value.as_str().unwrap_or_default().into(),
+                range: "absolute path".into(),
+            },
+            // the price table and the editors are drawn by their own code
+            Kind::ReadOnly | Kind::Prices | Kind::Editor => Control::Static(show_value(value)),
         }
     }
 
@@ -1137,6 +1159,28 @@ impl Model {
         }
         let value = match (c, f.kind) {
             (Change::Bool(b), _) => json!(b),
+            // a click turns one choice on or off, in the schema's order
+            (Change::Choice(s), Kind::Choices(opts)) => {
+                let Control::Multi { mut on, .. } = self.row(&f).control else {
+                    return Outcome::Rejected;
+                };
+                match on.iter().position(|x| *x == s) {
+                    Some(i) => {
+                        on.remove(i);
+                    }
+                    None => on.push(s),
+                }
+                let auto: Vec<&str> = opts
+                    .iter()
+                    .copied()
+                    .filter(|o| on.iter().any(|x| x == o))
+                    .collect();
+                if auto.is_empty() {
+                    json!("all")
+                } else {
+                    json!({ "auto": auto })
+                }
+            }
             (Change::Choice(s), _) => json!(s),
             // an unparsable text goes on as a string: the schema's own message says what is expected
             (Change::Text(t), Kind::Int { .. } | Kind::Percent { .. }) => t
@@ -1144,7 +1188,7 @@ impl Model {
                 .parse::<u64>()
                 .map_or(Value::String(t), |n| json!(n)),
             (Change::Json(v), Kind::Prices) => v,
-            (Change::Text(t), Kind::Text) => Value::String(t.trim().into()),
+            (Change::Text(t), Kind::Text | Kind::Program) => Value::String(t.trim().into()),
             (Change::Text(t), Kind::Float { .. }) => t
                 .trim()
                 .parse::<f64>()
@@ -1168,8 +1212,25 @@ impl Model {
                     reason
                 };
                 // the price table and the long notices describe themselves
-                let detail = (key != PRICING && key != ORCHESTRATOR)
-                    .then(|| format!("{key} = {}", show_value(&value)));
+                let detail = (key != PRICING && key != ORCHESTRATOR).then(|| match f.kind {
+                    // one chosen action per line
+                    Kind::Choices(_) => std::iter::once(format!("{key}:"))
+                        .chain(
+                            value["auto"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                                .map(|a| format!("may skip the card: {a}")),
+                        )
+                        .chain((value == "all").then(|| "every action waits for your click".into()))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    _ => format!(
+                        "{key} = {}",
+                        synthesis_harness::sanitize_for_display(&show_value(&value))
+                    ),
+                });
                 self.ask(&f, Action::Set(value), reason, detail)
             }
             r => self.done(key, r),
@@ -1276,6 +1337,7 @@ impl Model {
             Action::Set(v) => self.store.set_confirmed(&p.key, v.clone()),
             Action::List(edit) => self.store.edit_list(&p.key, edit, true),
             Action::Reset => self.store.unset_confirmed(&p.key),
+            Action::Compound(c) => self.store.commit(c, true),
             Action::Tools {
                 server,
                 read,
@@ -1287,6 +1349,70 @@ impl Model {
             self.refresh_info();
         }
         out
+    }
+
+    /// A change of an editor (hooks, checks, ...): asked about with the exact text when it runs
+    /// something or removes a safeguard.
+    pub fn compound(&mut self, c: Compound) -> Outcome {
+        match self.store.question(&c) {
+            Err(e) => {
+                let key = e.key().to_string();
+                self.errors.insert(key, e.to_string());
+                Outcome::Rejected
+            }
+            Ok(q) if q.confirm => {
+                self.errors.remove(q.key);
+                self.pending = Some(Pending {
+                    key: q.key.into(),
+                    label: q.label.into(),
+                    action: Action::Compound(Box::new(c)),
+                    reason: q.reason,
+                    detail: Some(q.detail),
+                });
+                Outcome::NeedsConfirm
+            }
+            Ok(q) => {
+                let r = self.store.commit(&c, false);
+                self.done(q.key, r)
+            }
+        }
+    }
+
+    /// The open question about `c` still says what would be written now.
+    pub fn still_asked(&mut self, c: &Compound) -> Result<(), String> {
+        let q = self.store.question(c).map_err(|e| e.to_string())?;
+        match &self.pending {
+            Some(p) if p.detail.as_deref() == Some(q.detail.as_str()) => Ok(()),
+            _ => Err("the settings changed while the question was open; nothing was saved".into()),
+        }
+    }
+
+    pub fn home(&self) -> &std::path::Path {
+        &self.cfg.home
+    }
+
+    /// What the index says about the saved value of a browser login. Reads no value.
+    pub fn saved_login_state(&self, name: &str, entry: &Value) -> String {
+        let mut one = serde_json::Map::new();
+        one.insert(name.into(), entry.clone());
+        let spec = synthesis_browser::secret::parse_secrets(&one)
+            .0
+            .remove(name);
+        match self
+            .secrets
+            .entry(&synthesis_config::secrets::browser_name(name))
+        {
+            None => "no value is saved: edit and paste it".into(),
+            Some(e) if spec.is_none_or(|s| s.binding(name) != e.bind) => {
+                "the saved value was saved for other addresses or fields: edit and paste it again"
+                    .into()
+            }
+            Some(e) => format!("value saved ({})", e.backend.label()),
+        }
+    }
+
+    pub fn trusted_project(&self) -> bool {
+        self.cfg.trust == ProjectTrust::Trusted
     }
 
     pub fn cancel(&mut self) {
@@ -1317,7 +1443,7 @@ impl Model {
             Ok(d) => {
                 self.errors.remove(key);
                 self.diag = d;
-                if self.store.schema.field(key).is_some_and(|f| f.restart) {
+                if self.store.schema.field(key).is_none_or(|f| f.restart) {
                     self.changed.insert(key.into());
                 }
                 Outcome::Saved
@@ -1913,10 +2039,36 @@ mod tests {
             row(&m, "synt.memory.disabled_workspaces").control,
             Control::List(ref l) if l.is_empty()
         ));
-        let r = row(&m, "hooks");
-        assert!(matches!(r.control, Control::Static(_)));
-        assert!(r.locked.as_deref().unwrap().contains("by hand"));
+        let r = row(&m, "enableAllProjectMcpServers");
+        assert!(r.locked.as_deref().unwrap().contains("does not honour"));
         assert_eq!(r.origin, Origin::Default);
+    }
+
+    #[test]
+    fn the_conductor_choices_toggle_one_at_a_time_and_ask_with_each_on_a_line() {
+        let (_t, mut m) = model();
+        const KEY: &str = "synt.conductor.confirm";
+        for (click, auto) in [
+            ("interrupt", json!({"auto": ["interrupt"]})),
+            (
+                "send_message",
+                json!({"auto": ["send_message", "interrupt"]}),
+            ),
+            ("interrupt", json!({"auto": ["send_message"]})),
+            ("send_message", json!("all")),
+        ] {
+            assert_eq!(
+                m.change(KEY, Change::Choice(click.into())),
+                Outcome::NeedsConfirm
+            );
+            let detail = m.pending.as_ref().unwrap().detail.clone().unwrap();
+            assert!(
+                detail.starts_with(KEY) && detail.lines().count() >= 2,
+                "{detail}"
+            );
+            assert_eq!(m.confirm(), Outcome::Saved);
+            assert_eq!(user_file(&m)["synt"]["conductor"]["confirm"], auto);
+        }
     }
 
     #[test]

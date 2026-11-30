@@ -1,5 +1,5 @@
 //! The sections of the left list (docs/specs/settings-ui.md 4.1) and which keys and editors each
-//! one holds. Sections whose editors are not built yet (notifications) are not listed.
+//! one holds.
 
 use synthesis_settings_ui::Section;
 
@@ -15,6 +15,7 @@ pub(super) enum Nav {
     Browser,
     SuperAgent,
     Sessions,
+    Notifications,
     Interface,
     Appearance,
     Instructions,
@@ -22,7 +23,7 @@ pub(super) enum Nav {
 }
 
 /// The list, in order.
-pub(super) const NAV: [Nav; 14] = [
+pub(super) const NAV: [Nav; 15] = [
     Nav::Models,
     Nav::Permissions,
     Nav::Sandbox,
@@ -33,6 +34,7 @@ pub(super) const NAV: [Nav; 14] = [
     Nav::Browser,
     Nav::SuperAgent,
     Nav::Sessions,
+    Nav::Notifications,
     Nav::Interface,
     Nav::Appearance,
     Nav::Instructions,
@@ -52,6 +54,7 @@ impl Nav {
             Nav::Browser => "Browser",
             Nav::SuperAgent => "Super Agent",
             Nav::Sessions => "Sessions & peers",
+            Nav::Notifications => "Notifications",
             Nav::Interface => "Interface",
             Nav::Appearance => "Appearance",
             Nav::Instructions => "Instructions & skills",
@@ -66,11 +69,13 @@ impl Nav {
             Nav::Models
         } else if is("synt.sandbox.") || key == "synt.secrets.deny" || key == "env" {
             Nav::Sandbox
+        } else if is("synt.notify.") {
+            Nav::Notifications
         } else if is("synt.browser.") {
             Nav::Browser
-        } else if is("synt.orchestrator.") {
+        } else if is("synt.orchestrator.") || is("synt.conductor.") {
             Nav::SuperAgent
-        } else if is("synt.desktop.sessions.") || key == "synt.peers" {
+        } else if is("synt.desktop.sessions.") || is("synt.peers.") {
             Nav::Sessions
         } else if is("synt.desktop.wsl.")
             || key == "synt.desktop.max_cost_usd"
@@ -116,8 +121,24 @@ impl Nav {
             Nav::Permissions => &["trusted folders trust"],
             Nav::Mcp => &["mcpservers mcp servers"],
             Nav::Interface => &["panels"],
+            Nav::Hooks => &["hooks pretooluse posttooluse stop"],
+            Nav::Execution => &["synt.verification.checks required checks"],
+            Nav::Browser => &[
+                "synt.browser.secrets saved logins password",
+                "synt.browser.profiles domains",
+                "synt.browser.approved pre-approvals",
+            ],
+            Nav::Notifications => &[
+                "synt.notify.kind",
+                "synt.notify.command",
+                "synt.notify.timeout_secs",
+                "synt.notify.network include_text",
+                "synt.notify.include_text notification",
+            ],
             Nav::Instructions => &["agents.md instructions", "skills", "sub-agents commands"],
+            Nav::Sandbox => &["env command environment variables"],
             Nav::Advanced => &[
+                "claude.readuserconfig",
                 "settings.json synt.json",
                 "open file",
                 "reveal folder",

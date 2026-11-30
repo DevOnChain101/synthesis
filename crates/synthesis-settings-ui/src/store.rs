@@ -72,6 +72,20 @@ pub enum SetError {
     },
 }
 
+impl SetError {
+    /// The setting the error is about.
+    pub fn key(&self) -> &str {
+        match self {
+            Self::UnknownKey(key)
+            | Self::NotEditable { key, .. }
+            | Self::NeedsConfirmation { key, .. }
+            | Self::Locked { key }
+            | Self::Invalid { key, .. }
+            | Self::Io { key, .. } => key,
+        }
+    }
+}
+
 impl std::fmt::Display for SetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -101,8 +115,10 @@ pub struct SettingsStore {
     /// Files that exist but cannot be used (the CLI refuses to start with these).
     pub errors: Vec<String>,
     user_path: PathBuf,
-    cwd: PathBuf,
-    user_home: PathBuf,
+    pub(crate) cwd: PathBuf,
+    pub(crate) user_home: PathBuf,
+    /// The files as last read, in load order.
+    docs: Vec<(Origin, Value)>,
     managed: PathBuf,
     flag: Option<PathBuf>,
     trust: ProjectTrust,
@@ -125,6 +141,7 @@ impl SettingsStore {
             user_path: ctx.synthesis_home.join("settings.json"),
             cwd: ctx.cwd.to_path_buf(),
             user_home: ctx.user_home.to_path_buf(),
+            docs: vec![],
             managed: managed.to_path_buf(),
             flag: flag.map(Path::to_path_buf),
             trust,
@@ -173,6 +190,49 @@ impl SettingsStore {
             .iter()
             .map(|f| entry_of(f, &layers, trusted))
             .collect();
+        self.docs = layers
+            .into_iter()
+            .filter_map(|l| Some((l.origin, l.doc?)))
+            .collect();
+    }
+
+    /// What each file holds at `path`, in load order.
+    pub fn layers(&self, path: &[&str]) -> Vec<(Origin, &Value)> {
+        self.docs
+            .iter()
+            .filter_map(|(o, d)| Some((*o, path.iter().try_fold(d, |d, s| d.get(s))?)))
+            .collect()
+    }
+
+    /// The user file as it is now (empty when there is none).
+    pub(crate) fn user_doc(&self, key: &str) -> Result<Value, SetError> {
+        match read_json(&self.user_path, "user settings") {
+            Ok(d) => Ok(d.unwrap_or_else(|| Value::Object(Map::new()))),
+            Err(msg) => Err(SetError::Io {
+                key: key.into(),
+                msg,
+            }),
+        }
+    }
+
+    /// One atomic change of the user file; an `InvalidInput` error is the change's refusal.
+    pub(crate) fn edit_user(
+        &mut self,
+        key: &str,
+        edit: impl FnMut(&mut Value) -> std::io::Result<()>,
+    ) -> Result<Vec<String>, SetError> {
+        edit_json_atomic(&self.user_path, "user settings", edit).map_err(|e| match e.kind() {
+            std::io::ErrorKind::InvalidInput => SetError::Invalid {
+                key: key.into(),
+                why: e.to_string(),
+            },
+            _ => SetError::Io {
+                key: key.into(),
+                msg: e.to_string(),
+            },
+        })?;
+        self.reload();
+        Ok(self.diagnostics.clone())
     }
 
     /// Why the UI must not offer an edit, or `None` when `set` can be tried.
@@ -421,23 +481,31 @@ impl SettingsStore {
             .field(key)
             .ok_or_else(|| SetError::UnknownKey(key.into()))?
             .clone();
-        match f.edit {
-            Edit::No(r) => {
-                return Err(SetError::NotEditable {
-                    key: key.into(),
-                    reason: r.into(),
-                });
-            }
-            Edit::Confirm(r) if !confirmed => {
-                return Err(SetError::NeedsConfirmation {
-                    key: key.into(),
-                    reason: r.into(),
-                });
-            }
-            _ => {}
+        if f.kind == Kind::Editor {
+            return Err(SetError::NotEditable {
+                key: key.into(),
+                reason: "it is changed in its own editor".into(),
+            });
+        }
+        if let Edit::No(r) = f.edit {
+            return Err(SetError::NotEditable {
+                key: key.into(),
+                reason: r.into(),
+            });
         }
         if !f.union() && self.entry(key).is_some_and(|e| e.origin == Origin::Managed) {
             return Err(SetError::Locked { key: key.into() });
+        }
+        let ask = |r: &str| SetError::NeedsConfirmation {
+            key: key.into(),
+            reason: r.into(),
+        };
+        // a price row is a change, not the table: its caller checked it, `set_price_confirmed` again
+        if let Edit::Confirm(r) = f.edit
+            && !confirmed
+            && f.kind == Kind::Prices
+        {
+            return Err(ask(r));
         }
         // rules and folders change one entry at a time, so that removing one is asked about
         if value.is_some()
@@ -458,6 +526,27 @@ impl SettingsStore {
                     "looks like a credential; settings never hold credentials".into(),
                 ));
             }
+        }
+        // the loaders ignore a model name with blanks; the conductor wants provider/model
+        if matches!(
+            key,
+            "synt.conductor.model" | "synt.orchestrator.planner.model"
+        ) && let Some(m) = value.as_ref().and_then(Value::as_str)
+            && (m.len() > 200
+                || m.chars()
+                    .any(|c| c.is_whitespace() || synthesis_config::is_invisible_or_blank(c))
+                || (key == "synt.conductor.model" && !m.contains('/')))
+        {
+            return Err(bad("write a model as provider/model, without spaces".into()));
+        }
+        if let (Kind::Program, Some(p)) = (f.kind, value.as_ref().and_then(Value::as_str)) {
+            self.guard().program(p).map_err(bad)?;
+        }
+        // asked only about a value that can be saved: the question shows it
+        if let Edit::Confirm(r) = f.edit
+            && !confirmed
+        {
+            return Err(ask(r));
         }
         let path: Vec<&str> = f.path().collect();
         edit_json_atomic(&self.user_path, "user settings", |doc| {
@@ -483,16 +572,24 @@ impl SettingsStore {
 const DEFAULTS: &str = "$defaults";
 
 fn resets_need_confirmation(key: &str) -> bool {
-    key.starts_with("permissions.") || key.starts_with("autoMode.")
+    [
+        "permissions.",
+        "autoMode.",
+        "synt.peers.",
+        "synt.conductor.",
+        "synt.orchestrator.",
+    ]
+    .iter()
+    .any(|p| key.starts_with(p))
 }
 
-fn invalid(msg: String) -> std::io::Error {
+pub(crate) fn invalid(msg: String) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, msg)
 }
 
 /// Sets (`Some`) or removes (`None`) the value at `path`, creating objects on the way. A parent
 /// that exists but is not an object is an error: nothing is overwritten.
-fn apply(doc: &mut Value, path: &[&str], value: Option<Value>) -> std::io::Result<()> {
+pub(crate) fn apply(doc: &mut Value, path: &[&str], value: Option<Value>) -> std::io::Result<()> {
     let (last, parents) = path.split_last().expect("a key has a segment");
     let mut cur = doc;
     for seg in parents {
@@ -529,7 +626,7 @@ fn check_loaders(doc: &Value, key: &str) -> std::io::Result<()> {
 
 /// Token-shaped text (same prefixes as the `synt mcp add` guard, which is private to
 /// synthesis-app): settings written from here never hold a credential.
-fn has_secret_literal(v: &Value) -> bool {
+pub(crate) fn has_secret_literal(v: &Value) -> bool {
     const PREFIXES: [&str; 14] = [
         "sk-",
         "ghp_",

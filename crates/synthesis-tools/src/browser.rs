@@ -61,6 +61,7 @@ impl BrowserTap {
             let mut o = BrowserOptions::new(artifact_dir.clone());
             o.policy = cfg.policy.clone();
             o.no_sandbox = cfg.no_sandbox;
+            o.executable = cfg.executable.clone();
             let env = env.clone();
             Box::pin(async move { BrowserRuntime::launch(o, &env).await })
         }));
@@ -133,6 +134,10 @@ pub struct BrowserConfig {
     pub pre_approved_profiles: BTreeSet<String>,
     /// (secret, origin) pairs pre-approved in user settings.
     pub pre_approved_secrets: BTreeSet<(String, String)>,
+    /// The key store of the synt home, for logins saved from Settings.
+    pub saved: Option<synthesis_config::secrets::Secrets>,
+    /// `synt.browser.path` of the USER settings: the browser to start.
+    pub executable: Option<PathBuf>,
     /// Who can be asked. `None`: `browser_login` and `browser_fill_secret` refuse.
     pub host: Option<Arc<dyn BrowserHost>>,
 }
@@ -302,6 +307,7 @@ async fn runtime(
             let mut o = BrowserOptions::new(ctx.workspace.artifact_root.join("browser"));
             o.policy = cfg.policy.clone();
             o.no_sandbox = cfg.no_sandbox;
+            o.executable = cfg.executable.clone();
             // visible only where a display exists and the pipe transport can carry a window (not Windows' TCP one)
             o.headless = headless_for(
                 cfg.headed,
@@ -848,6 +854,7 @@ async fn login_body(sh: &Shared, input: &Value, ctx: &ToolContext) -> Res {
     o.headless = false;
     o.profile = Some(dir.clone());
     o.no_sandbox = cfg.no_sandbox;
+    o.executable = cfg.executable.clone();
     o.policy = cfg.policy.clone();
     // a loopback login opens that one port of loopback, nothing else of the private network
     if profile::is_loopback(&origin) {
@@ -967,7 +974,8 @@ async fn fill_secret_body(
         .process_env
         .as_ref()
         .ok_or_else(|| refuse("no process environment is configured for secrets".into()))?;
-    let value = secret::resolve(name, spec, env)?; // fail before bothering the person
+    let saved = cfg.saved.as_ref();
+    let value = secret::resolve(name, spec, env, saved)?; // fail before bothering the person
     let state = sh.session(ctx);
     let key = (name.to_owned(), origin.clone());
     if !lock(&state.secret_ok).contains(&key) && !cfg.pre_approved_secrets.contains(&key) {
@@ -990,7 +998,7 @@ async fn fill_secret_body(
     }
     // Basic-auth style echoes (`base64(user:pass)`) of two declared secrets are masked as well
     for (other, osp) in cfg.secrets.iter().filter(|(n, _)| n.as_str() != name) {
-        if let Ok(ov) = secret::resolve(other, osp, env) {
+        if let Ok(ov) = secret::resolve(other, osp, env, saved) {
             synthesis_browser::mask_secret(&format!("{value}:{ov}"));
             synthesis_browser::mask_secret(&format!("{ov}:{value}"));
         }

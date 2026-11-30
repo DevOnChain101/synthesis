@@ -5,6 +5,8 @@
 //! `synthesis-settings-ui` (docs/specs/desktop.md section 6). `model` holds all the logic and is tested without
 //! a window; this file only paints it.
 
+mod browser_ui;
+mod editors_ui;
 mod keys;
 mod mcp_ui;
 pub mod model;
@@ -250,6 +252,8 @@ pub struct SettingsView {
     inputs: HashMap<String, Entity<InputState>>,
     /// The MCP editor.
     mcp: mcp_ui::McpUi,
+    /// The editors of hooks, checks and notifications.
+    editors: editors_ui::Editors,
     /// What the open question writes, and how far its box is scrolled.
     read: (String, ScrollHandle),
     /// Provider form: name, base URL, key reference; headers and models (one per line); the protocol; the provider
@@ -404,8 +408,9 @@ impl SettingsView {
                     continue;
                 }
                 let (placeholder, number) = match f.kind {
-                    Kind::Text if f.key == "autoMode.model" => ("provider/model", true),
+                    Kind::Text if f.key.ends_with("model") => ("provider/model", true),
                     Kind::Int { .. } | Kind::Float { .. } => ("unset", true),
+                    Kind::Program => ("/absolute/path/to/program, then Enter", true),
                     Kind::Text => ("default distro", true),
                     Kind::List(ListItem::Rule { .. }) => (
                         "Tool(pattern), for example Bash(npm run test:*), then Enter",
@@ -446,6 +451,7 @@ impl SettingsView {
             }
         }
         let mcp = mcp_ui::McpUi::new(window, cx);
+        let editors = editors_ui::Editors::new(window, cx);
         let prov_in =
             PROV_LABELS.map(|(_, ph)| cx.new(|cx| InputState::new(window, cx).placeholder(ph)));
         let area = |ph: &'static str, window: &mut Window, cx: &mut Context<Self>| {
@@ -478,6 +484,7 @@ impl SettingsView {
             search,
             inputs,
             mcp,
+            editors,
             read: Default::default(),
             prov_in,
             prov_headers,
@@ -507,6 +514,7 @@ impl SettingsView {
             _subs: subs,
         };
         view.poll_doctor(cx);
+        view.editors_seed(window, cx);
         view
     }
 
@@ -557,7 +565,10 @@ impl SettingsView {
             .keys()
             .map(|k| (k.clone(), text(m, k)))
             .collect();
+        let notify = |m: &Model| format!("{:?}", m.store.layers(&["synt", "notify"]));
+        let notified = notify(m);
         m.reload();
+        let notified = notified != notify(m);
         for (key, old) in before {
             let new = text(m, &key);
             if new != old
@@ -572,6 +583,9 @@ impl SettingsView {
         }
         self.poll_prov_list(cx);
         cx.notify();
+        if notified {
+            self.editors_seed(window, cx);
+        }
     }
 
     /// Looks every 250 ms for the engine's provider list (WSL mode, first call) until it is in, then redraws.
@@ -666,6 +680,7 @@ impl SettingsView {
     pub(crate) fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.keys.wipe(window, cx);
         self.mcp.wipe(window, cx);
+        self.editors.browser.wipe(window, cx);
         self.show_persisted(window, cx);
     }
 
@@ -854,11 +869,20 @@ impl SettingsView {
 
     /// A new question starts at its top, with a scroll position of its own.
     fn track_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // the reason is part of it: a question asked again for another reason is read again
         let text = self
             .model
             .as_ref()
-            .and_then(|m| m.pending.as_ref()?.detail.clone())
-            .or_else(|| self.mcp.ask.as_ref().map(|a| a.preview.clone()))
+            .and_then(|m| {
+                let p = m.pending.as_ref()?;
+                Some(format!("{}\n{}", p.reason, p.detail.as_ref()?))
+            })
+            .or_else(|| {
+                self.mcp
+                    .ask
+                    .as_ref()
+                    .map(|a| format!("{}\n{}", a.reason, a.preview))
+            })
             .unwrap_or_default();
         if text != self.read.0 {
             self.read = (text, ScrollHandle::new());
@@ -876,6 +900,10 @@ impl SettingsView {
             return;
         }
         let key = m.pending.as_ref().map(|p| p.key.clone());
+        let editor = m.pending.as_ref().and_then(|p| match &p.action {
+            model::Action::Compound(c) => Some((**c).clone()),
+            _ => None,
+        });
         // a confirmed addition empties its input, like one that needs no question
         let added = m.pending.as_ref().is_some_and(|p| {
             matches!(
@@ -883,6 +911,13 @@ impl SettingsView {
                 model::Action::List(synthesis_settings_ui::ListEdit::Add(_))
             )
         });
+        // a pasted login value goes to the key store first (off this thread)
+        if yes && editor.as_ref().is_some_and(|c| c.saved_binding().is_some()) {
+            if let Some(c) = editor {
+                self.login_store(c, window, cx);
+            }
+            return;
+        }
         if !yes {
             m.cancel();
         } else if let Some(key) = key {
@@ -890,7 +925,10 @@ impl SettingsView {
             if key == model::PRICING && out == Outcome::Saved {
                 self.price_saved(window, cx);
             }
-            self.after(&key, out, added, window, cx);
+            self.after(&key, out.clone(), added, window, cx);
+            if let (Some(c), Outcome::Saved) = (editor, out) {
+                self.compound_saved(&c, window, cx);
+            }
             return;
         }
         cx.notify();
@@ -1303,7 +1341,7 @@ impl SettingsView {
                 }
                 ctl = ctl.child(s);
             }
-            Control::Choice { opts, cur } => {
+            Control::Choice { opts, .. } | Control::Multi { opts, .. } => {
                 let mut seg = div()
                     .debug_selector({
                         let k = key.clone();
@@ -1317,7 +1355,12 @@ impl SettingsView {
                     .rounded(px(9.))
                     .bg(alpha(t::TEXT, 0.07));
                 for &o in *opts {
-                    let (k, v, on) = (key.clone(), o.to_string(), o == cur);
+                    let on = match &r.control {
+                        Control::Choice { cur, .. } => o == cur,
+                        Control::Multi { on, .. } => on.iter().any(|x| x == o),
+                        _ => false,
+                    };
+                    let (k, v) = (key.clone(), o.to_string());
                     let (k2, v2) = (k.clone(), v.clone());
                     let mut b = div()
                         .id(SharedString::from(format!("opt-{key}-{o}")))
@@ -1368,16 +1411,25 @@ impl SettingsView {
             }
             Control::Number { range, .. } => {
                 if let Some(inp) = self.inputs.get(&key) {
-                    ctl = ctl.child(small(range.clone(), t::MUTED)).child(
-                        div()
-                            .debug_selector({
-                                let k = key.clone();
-                                move || format!("ctl-{k}")
-                            })
-                            .w(px(NUMBER_W))
-                            .flex_none()
-                            .child(Input::new(inp).disabled(locked)),
-                    );
+                    // a path or a model name needs the room of its range text to be read
+                    let wide = matches!(range.as_str(), "name" | "absolute path");
+                    let w = if wide {
+                        (cw - RESET_W - 8.).max(NUMBER_W)
+                    } else {
+                        NUMBER_W
+                    };
+                    ctl = ctl
+                        .children((!wide).then(|| small(range.clone(), t::MUTED)))
+                        .child(
+                            div()
+                                .debug_selector({
+                                    let k = key.clone();
+                                    move || format!("ctl-{k}")
+                                })
+                                .w(px(w))
+                                .flex_none()
+                                .child(Input::new(inp).disabled(locked)),
+                        );
                 }
             }
             Control::List(items) => {
@@ -1721,6 +1773,26 @@ impl SettingsView {
                 blocks
             }
             Nav::Mcp => self.mcp_blocks(m, cx),
+            Nav::Hooks => Self::wsl_note(m)
+                .into_iter()
+                .chain([("Hooks of each event", self.hooks_block(m, cx))])
+                .collect(),
+            Nav::Execution => vec![("Required checks", self.checks_block(m, cx))],
+            Nav::Sandbox => Self::wsl_note(m)
+                .into_iter()
+                .chain([("Command environment (env)", self.env_block(m, cx))])
+                .collect(),
+            Nav::Browser => Self::wsl_note(m)
+                .into_iter()
+                .chain([
+                    ("Saved logins", self.logins_block(m, cx)),
+                    ("Profiles and pre-approvals", self.profiles_block(m, cx)),
+                ])
+                .collect(),
+            Nav::Notifications => Self::wsl_note(m)
+                .into_iter()
+                .chain([("Notification command", self.notify_block(m, cx))])
+                .collect(),
             Nav::Permissions => {
                 // the rows above write this computer's file, which an engine in WSL does not read
                 let wsl = m.providers_in_wsl().then(|| {
@@ -1754,6 +1826,16 @@ impl SettingsView {
                 ),
             ],
             Nav::Advanced => vec![
+                (
+                    "Not used",
+                    vec![
+                        small(
+                            "claude.readUserConfig in synt.json is accepted but does nothing: Synthesis reads no settings of other tools, so there is no switch.",
+                            t::MUTED,
+                        )
+                        .into_any_element(),
+                    ],
+                ),
                 ("Files", self.files_block(m, cx)),
                 ("Doctor", self.doctor_block(m, cx)),
             ],
@@ -2573,14 +2655,24 @@ impl SettingsView {
                                     |this, _: &ClickEvent, w, cx| this.confirm(false, w, cx),
                                 )))
                                 .child(
-                                    btn("confirm-yes", "Change it", true)
-                                        .when(p.detail.is_some() && self.unread() > 0, |b| {
-                                            b.opacity(0.45).cursor_default()
-                                        })
-                                        .debug_selector(|| "confirm-yes-button".to_string())
-                                        .on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
-                                            this.confirm(true, w, cx)
-                                        })),
+                                    btn(
+                                        "confirm-yes",
+                                        if self.editors.browser.allow_file
+                                            && matches!(&p.action, model::Action::Compound(c) if c.saved_binding().is_some())
+                                        {
+                                            "Save unencrypted"
+                                        } else {
+                                            "Change it"
+                                        },
+                                        true,
+                                    )
+                                    .when(p.detail.is_some() && self.unread() > 0, |b| {
+                                        b.opacity(0.45).cursor_default()
+                                    })
+                                    .debug_selector(|| "confirm-yes-button".to_string())
+                                    .on_click(cx.listener(
+                                        |this, _: &ClickEvent, w, cx| this.confirm(true, w, cx),
+                                    )),
                                 ),
                         ),
                 )
@@ -2699,6 +2791,8 @@ impl SettingsView {
         }
         self.keys.wipe(window, cx);
         self.mcp.wipe(window, cx);
+        self.editors.browser.wipe(window, cx);
+        self.editors_seed(window, cx);
         self.poll_prov_list(cx);
         self.scroll.set_offset(gpui::point(px(0.), px(0.)));
         if let Some(i) = NAV.iter().position(|x| *x == n) {
@@ -2738,7 +2832,14 @@ impl SettingsView {
                 .iter()
                 .flat_map(|g| g.rows.iter().map(move |r| (g.section, r)))
                 // the price table has its own editor below
-                .filter(|(s, r)| Nav::of(&r.key, *s) == n && r.key != model::PRICING);
+                .filter(|(s, r)| {
+                    Nav::of(&r.key, *s) == n
+                        && r.key != model::PRICING
+                        && m.store
+                            .schema
+                            .field(&r.key)
+                            .is_none_or(|f| f.kind != Kind::Editor)
+                });
             for (_, r) in rows {
                 match cards.iter_mut().find(|(g, _)| *g == r.group) {
                     Some((_, v)) => v.push(r),
@@ -3917,6 +4018,265 @@ mod tests {
         click(v, "mcp-ask-yes");
         v.run_until_parked();
         assert!(home.join("synt.json").exists());
+    }
+
+    #[gpui::test]
+    fn a_long_hook_is_read_to_its_end_then_saved_and_checks_and_notify_ask(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::apply(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let c = cfg(dir.path());
+        let file = c.home.join("settings.json");
+        let (ent, v) = cx.add_window_view(|window, cx| SettingsView::new(window, cx, Ok(c), 0.));
+        v.simulate_resize(size(px(1000.), px(900.)));
+        click(v, "nav-Hooks");
+        let long = format!("logger {}", "word ".repeat(400));
+        v.update(|window, cx| {
+            ent.update(cx, |s, cx| {
+                s.editors
+                    .command
+                    .update(cx, |i, cx| i.set_value(long.clone(), window, cx));
+                s.hook_save(window, cx);
+            })
+        });
+        v.run_until_parked();
+        v.update(|window, cx| window.simulate_next_frame(cx));
+        v.run_until_parked();
+        assert!(v.debug_bounds("read-more").is_some());
+        click(v, "confirm-yes-button");
+        assert!(!file.exists(), "clipped: not confirmable");
+        v.update(|_, cx| {
+            ent.update(cx, |s, cx| {
+                let end = s.read.1.max_offset().y;
+                s.read.1.set_offset(gpui::point(px(0.), -end));
+                cx.notify();
+            })
+        });
+        v.run_until_parked();
+        click(v, "confirm-yes-button");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.contains("PreToolUse") && text.contains("logger word"),
+            "{text}"
+        );
+        ent.read_with(v, |s, cx| {
+            assert_eq!(s.editors.command.read(cx).value(), "")
+        });
+        click(v, "nav-Execution");
+        v.update(|window, cx| {
+            ent.update(cx, |s, cx| {
+                s.editors
+                    .check_command
+                    .update(cx, |i, cx| i.set_value("cargo test", window, cx));
+                s.check_save(window, cx);
+                assert!(s.model.as_ref().unwrap().pending.is_some());
+                s.confirm(false, window, cx);
+            })
+        });
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        v.update(|window, cx| {
+            ent.update(cx, |s, cx| {
+                s.set_tab(Nav::Notifications, window, cx);
+                s.editors
+                    .notify_command
+                    .update(cx, |i, cx| i.set_value("./here", window, cx));
+                s.notify_save(window, cx);
+                let m = s.model.as_ref().unwrap();
+                assert!(m.pending.is_none() && m.errors["synt.notify"].contains("workspace"));
+            })
+        });
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
+
+    #[gpui::test]
+    fn a_browser_login_is_saved_by_consent_as_a_reference_and_its_value_never_shown(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::apply(cx);
+        });
+        const VALUE: &str = "fake-login-value-0123456789";
+        let dir = tempfile::tempdir().unwrap();
+        let c = cfg(dir.path());
+        let home = c.home.clone();
+        let secrets =
+            synthesis_config::secrets::Secrets::with_store(&home, Err("no session bus".into()));
+        let (ent, v) = cx.add_window_view(|window, cx| SettingsView::new(window, cx, Ok(c), 0.));
+        v.simulate_resize(size(px(1000.), px(900.)));
+        click(v, "nav-Browser");
+        v.update(|window, cx| {
+            ent.update(cx, |s, cx| {
+                s.model.as_mut().unwrap().use_secrets(secrets.clone());
+                let b = &s.editors.browser;
+                let (name, origins, value) = (b.name.clone(), b.origins.clone(), b.value.clone());
+                name.update(cx, |i, cx| i.set_value("acme", window, cx));
+                origins.update(cx, |i, cx| i.set_value("https://app.acme.com", window, cx));
+                value.update(cx, |i, cx| i.set_value(VALUE, window, cx));
+                s.login_save(window, cx);
+                let detail = s.model.as_ref().unwrap().pending.as_ref().unwrap();
+                let detail = detail.detail.clone().unwrap();
+                assert!(detail.contains("https://app.acme.com") && !detail.contains(VALUE));
+            })
+        });
+        v.run_until_parked();
+        v.update(|window, cx| window.simulate_next_frame(cx));
+        v.run_until_parked();
+        let file = home.join("settings.json");
+        assert!(!file.exists() && secrets.entries().unwrap().is_empty());
+        // no secure store: a second question, still nothing written
+        click(v, "confirm-yes-button");
+        v.run_until_parked();
+        assert!(!file.exists() && secrets.entries().unwrap().is_empty());
+        v.update(|window, cx| window.simulate_next_frame(cx));
+        v.run_until_parked();
+        click(v, "confirm-yes-button");
+        v.run_until_parked();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("{secret:browser/acme}") && !text.contains(VALUE));
+        assert!(secrets.entry("browser/acme").is_some());
+        ent.read_with(v, |s, cx| {
+            assert_eq!(s.editors.browser.value.read(cx).value(), "");
+        });
+        // removing it deletes the saved value too
+        let old: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let old = old["synt"]["browser"]["secrets"]["acme"].clone();
+        v.update(|window, cx| {
+            ent.update(cx, |s, cx| {
+                let c = synthesis_settings_ui::Compound::Login {
+                    old: Some(("acme".into(), old.clone())),
+                    new: None,
+                    pasted: false,
+                };
+                s.ask_compound(c, window, cx);
+                s.confirm(true, window, cx);
+                // the short question was not laid out yet: nothing happened
+                assert!(s.model.as_ref().unwrap().pending.is_some());
+            })
+        });
+        v.run_until_parked();
+        v.update(|window, cx| window.simulate_next_frame(cx));
+        v.run_until_parked();
+        click(v, "confirm-yes-button");
+        v.run_until_parked();
+        assert!(secrets.entries().unwrap().is_empty());
+    }
+
+    #[gpui::test]
+    fn a_long_command_without_blanks_is_wrapped_and_read_to_its_end(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::apply(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let c = cfg(dir.path());
+        let file = c.home.join("settings.json");
+        let (ent, v) = cx.add_window_view(|window, cx| SettingsView::new(window, cx, Ok(c), 0.));
+        v.simulate_resize(size(px(1000.), px(900.)));
+        click(v, "nav-Hooks");
+        let long = format!("x{}", "a".repeat(4000));
+        v.update(|window, cx| {
+            ent.update(cx, |s, cx| {
+                s.editors
+                    .command
+                    .update(cx, |i, cx| i.set_value(long.clone(), window, cx));
+                s.hook_save(window, cx);
+            })
+        });
+        v.run_until_parked();
+        v.update(|window, cx| window.simulate_next_frame(cx));
+        v.run_until_parked();
+        // the one word takes many lines of the box: nothing runs off its side unread
+        ent.read_with(v, |s, _| assert!(s.unread() > 20, "{}", s.unread()));
+        click(v, "confirm-yes-button");
+        assert!(!file.exists());
+        // the same detail asked for another reason is read again
+        v.update(|_, cx| {
+            ent.update(cx, |s, cx| {
+                let end = s.read.1.max_offset().y;
+                s.read.1.set_offset(gpui::point(px(0.), -end));
+                cx.notify();
+            })
+        });
+        v.run_until_parked();
+        ent.read_with(v, |s, _| assert_eq!(s.unread(), 0));
+        v.update(|_, cx| {
+            ent.update(cx, |s, cx| {
+                let p = s.model.as_mut().unwrap().pending.as_mut().unwrap();
+                p.reason = "Something else".into();
+                cx.notify();
+            })
+        });
+        v.run_until_parked();
+        ent.read_with(v, |s, _| assert!(s.unread() > 0));
+    }
+
+    #[gpui::test]
+    fn a_login_cancelled_while_it_is_saved_leaves_no_value(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::apply(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let c = cfg(dir.path());
+        let home = c.home.clone();
+        let mock = keyring_core::mock::Store::new().unwrap();
+        let secrets = synthesis_config::secrets::Secrets::with_store(&home, Ok(mock));
+        let (ent, v) = cx.add_window_view(|window, cx| SettingsView::new(window, cx, Ok(c), 0.));
+        v.simulate_resize(size(px(1000.), px(900.)));
+        click(v, "nav-Browser");
+        let ask = |s: &mut SettingsView, window: &mut Window, cx: &mut Context<SettingsView>| {
+            let b = &s.editors.browser;
+            let (name, origins, value) = (b.name.clone(), b.origins.clone(), b.value.clone());
+            name.update(cx, |i, cx| i.set_value("acme", window, cx));
+            origins.update(cx, |i, cx| i.set_value("https://app.acme.com", window, cx));
+            value.update(cx, |i, cx| {
+                i.set_value("fake-login-value-0123456789", window, cx)
+            });
+            s.login_save(window, cx);
+            s.model.as_ref().unwrap().pending.as_ref().unwrap();
+        };
+        v.update(|window, cx| {
+            ent.update(cx, |s, cx| {
+                s.model.as_mut().unwrap().use_secrets(secrets.clone());
+                ask(s, window, cx);
+            })
+        });
+        let frame = |v: &mut VisualTestContext| {
+            v.run_until_parked();
+            v.update(|window, cx| window.simulate_next_frame(cx));
+            v.run_until_parked();
+        };
+        frame(v);
+        // yes, then cancelled before the store answered
+        v.update(|window, cx| {
+            ent.update(cx, |s, cx| {
+                s.confirm(true, window, cx);
+                s.confirm(false, window, cx);
+            })
+        });
+        frame(v);
+        assert!(secrets.entries().unwrap().is_empty());
+        assert!(!home.join("settings.json").exists());
+        // the file changed under the question: the store is not touched
+        v.update(|window, cx| ent.update(cx, |s, cx| ask(s, window, cx)));
+        frame(v);
+        std::fs::write(
+            home.join("settings.json"),
+            r#"{"synt":{"browser":{"secrets":{"acme":{}}}}}"#,
+        )
+        .unwrap();
+        v.update(|window, cx| ent.update(cx, |s, cx| s.confirm(true, window, cx)));
+        frame(v);
+        assert!(secrets.entries().unwrap().is_empty());
+        ent.read_with(v, |s, _| {
+            let m = s.model.as_ref().unwrap();
+            assert!(m.pending.is_none() && m.errors.contains_key("synt.browser.secrets"));
+        });
     }
 
     #[test]

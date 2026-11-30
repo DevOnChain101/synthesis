@@ -617,7 +617,9 @@ fn saved_key_rows(cfg: &Config, secrets: &Secrets) -> Vec<(Level, String)> {
         ),
     }];
     // the MCP servers of the user file hold their references as plain text
-    let servers: String = cfg.extra.values().map(|v| v.to_string()).collect();
+    let mut servers: String = cfg.extra.values().map(|v| v.to_string()).collect();
+    // and the browser logins of the user settings theirs
+    servers.extend(std::fs::read_to_string(secrets.home().join("settings.json")).ok());
     for (name, e) in &entries {
         let used = referred.contains(&name.as_str())
             || servers.contains(&synthesis_config::secrets::reference(name));
@@ -625,7 +627,7 @@ fn saved_key_rows(cfg: &Config, secrets: &Secrets) -> Vec<(Level, String)> {
             out.push((
                 Level::Warn,
                 format!(
-                    "saved keys: {} is saved but no provider or MCP server refers to it",
+                    "saved keys: {} is saved but no provider or MCP server refers to it, nor a browser login",
                     san(name)
                 ),
             ));

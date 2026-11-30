@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use sha1::{Digest, Sha1};
 
 /// The workspace folders, each as spelled and as it resolves.
-pub(crate) struct Workspace(Vec<PathBuf>);
+pub struct Workspace(Vec<PathBuf>);
 
 /// Case-folded where the file system usually is.
 fn folded(p: &Path) -> PathBuf {
@@ -42,7 +42,7 @@ fn resolved(p: &Path) -> PathBuf {
 }
 
 impl Workspace {
-    pub(crate) fn new<'a>(roots: impl IntoIterator<Item = &'a PathBuf>) -> Self {
+    pub fn new<'a>(roots: impl IntoIterator<Item = &'a PathBuf>) -> Self {
         Workspace(
             roots
                 .into_iter()
@@ -55,7 +55,7 @@ impl Workspace {
     }
 
     /// As spelled or as it resolves: a link out of the workspace is project-controlled too.
-    pub(crate) fn holds(&self, p: &Path) -> bool {
+    pub fn holds(&self, p: &Path) -> bool {
         let (spelled, real) = (folded(p), resolved(p));
         self.0
             .iter()

@@ -532,6 +532,17 @@ conductor 5, peers form, `env` table, `claude.readUserConfig`. Acceptance: `sche
 field" (a list taken from `ORCHESTRATOR_KEYS`, the conductor match, peers `from_settings`) passes; gap count of 2.5 is 0 except
 items decided out of scope.
 
+**As built (slices 6 to 8).** Per key: `desktop.md` section 6. Differences from the text above:
+- Compound settings are written by `synthesis_settings_ui::Compound` (`question`, then `commit`), not by new engine methods.
+- A hook is one entry (event, matcher, command, `if`, timeout, `fail_open`); a command of several lines can only be removed.
+- `synt.notify` is one form saved whole; kind `desktop` is offered with a note that the app has no notifier.
+- `synt.worktree.gitPath` and `synt.browser.path` are typed paths, not a file picker.
+- Browser login values: `{secret:browser/<name>}` (new `Source::Saved`), bound to origins and field kind; values under 8
+  characters cannot be saved (use `{env:}`). `synt.browser.allow_with_mcp`, which 2.1 missed, has a switch too.
+- `synt.browser.path` (Q4): user file only; `SYNT_BROWSER_PATH` wins; a path inside the workspace is ignored at run time.
+- `claude.readUserConfig` has no switch: nothing reads it (a note under Advanced).
+- "Every key the loaders accept has a field": `crates/synthesis-settings-ui/tests/keys.rs`, reading the loaders' sources.
+
 ## 6. Operations
 
 - **Logs / events**: `secret.saved|deleted|binding_mismatch|unreadable` notices with name and backend, never value; doctor lines
