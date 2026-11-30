@@ -799,6 +799,76 @@ fn unwrap_more(u: &Words) -> Option<Words> {
     .filter(|w| !w.is_empty())
 }
 
+/// Words that stand in front of a command without being it.
+const KEYWORDS: &[&str] = &[
+    "if",
+    "then",
+    "elif",
+    "else",
+    "while",
+    "until",
+    "do",
+    "!",
+    "{",
+    "coproc",
+    "builtin",
+    "noglob",
+    "nocorrect",
+];
+
+/// Programs that run a command given somewhere among their arguments. Their flags are not modelled: every
+/// later word that is no flag is tried as the start of that command.
+/// shortcut: only the first [`MAX_STARTS`] such words are tried; common ones (`xargs`, `timeout`) are
+/// left to [`bash::unwrap_words`], as trying every word would ask on `xargs grep ssh`.
+const WRAPPERS: &[&str] = &[
+    "pkexec",
+    "su",
+    "runuser",
+    "setpriv",
+    "strace",
+    "ltrace",
+    "dtruss",
+    "gdb",
+    "lldb",
+    "valgrind",
+    "unshare",
+    "nsenter",
+    "chroot",
+    "firejail",
+    "bwrap",
+    "sandbox-exec",
+    "fakeroot",
+    "prlimit",
+    "numactl",
+    "setarch",
+    "linux32",
+    "linux64",
+    "arch",
+    "caffeinate",
+    "systemd-run",
+    "dbus-run-session",
+    "ssh-agent",
+    "xvfb-run",
+    "torsocks",
+    "proxychains",
+    "proxychains4",
+    "busybox",
+    "script",
+    "unbuffer",
+    "chronic",
+    "gtimeout",
+];
+
+const MAX_STARTS: usize = 32;
+
+/// The spelling bash reads: line continuations removed and `\x` as `x`. Scanned besides the text as
+/// written (where a backslash may be a Windows path separator), so it only adds hits.
+fn unescaped(cmd: &str) -> std::borrow::Cow<'_, str> {
+    static R: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\\\r?\n|\\+([A-Za-z0-9_.-])").unwrap());
+    R.replace_all(cmd, "${1}")
+}
+
 /// Total recipe / script lines one scan reads (a bigger one cannot be inspected: it asks).
 const MAX_LINES: usize = 5000;
 
@@ -900,25 +970,34 @@ fn flag_value<'a>(args: &'a [String], flags: &[&str]) -> Option<&'a str> {
 
 /// The commands to scan for `make`/`just`/`npm run NAME`, with the directory they run in. Only
 /// the named targets and their prerequisites (make: the first target when none is named).
-/// `Err(())` = too much to read.
+/// `Err(())` = a file that is there cannot be inspected (too much, not a regular file, unreadable).
 fn project_scripts(
     first: &str,
     args: &[String],
     cwd: &Path,
     ctx: &mut Ctx,
 ) -> Result<Vec<(String, std::path::PathBuf)>, ()> {
-    // a regular file only (a FIFO blocks, a device never ends), and never more than the limit
-    let read = |p: &Path| {
-        std::fs::metadata(p)
-            .ok()
-            .filter(|m| m.is_file() && m.len() <= MAX_FILE)?;
+    // `Ok(None)`: no such file. A regular file only (a FIFO blocks, a device never ends), never more
+    // than the limit; whatever is there and cannot be read whole is `Err`.
+    let read = |p: &Path| -> Result<Option<String>, ()> {
+        let m = match std::fs::metadata(p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(()),
+        };
+        if !m.is_file() || m.len() > MAX_FILE {
+            return Err(());
+        }
         let mut text = String::new();
         std::fs::File::open(p)
-            .ok()?
+            .map_err(|_| ())?
             .take(MAX_FILE + 1)
             .read_to_string(&mut text)
-            .ok()?;
-        (text.len() as u64 <= MAX_FILE).then_some(text)
+            .map_err(|_| ())?;
+        if text.len() as u64 > MAX_FILE {
+            return Err(());
+        }
+        Ok(Some(text))
     };
     let mut out = vec![];
     match first {
@@ -949,16 +1028,30 @@ fn project_scripts(
                     } else {
                         &["GNUmakefile", "Makefile", "makefile"]
                     };
-                    match names.iter().map(|n| dir.join(n)).find(|p| p.is_file()) {
+                    // the first that exists, whatever it is: `read` judges it
+                    match names
+                        .iter()
+                        .map(|n| dir.join(n))
+                        .find(|p| std::fs::metadata(p).is_ok())
+                    {
                         Some(p) => p,
                         None => return Ok(out),
                     }
                 }
             };
-            let Some(text) = read(&path) else {
+            let Some(text) = read(&path)? else {
                 return Ok(out);
             };
-            let recipes = parse_recipes(&text, just);
+            let mut recipes = parse_recipes(&text, just);
+            // a continuation inside a word (`pu\<newline>sh`) joins with nothing between
+            // (make drops the tab that starts the next line)
+            let mut glued = text.clone();
+            for cut in ["\\\r\n\t", "\\\n\t", "\\\r\n", "\\\n"] {
+                glued = glued.replace(cut, "");
+            }
+            if glued != text {
+                recipes.extend(parse_recipes(&glued, just));
+            }
             // words that are not flags, flag values or VAR=value
             let mut wanted: Vec<String> = vec![];
             let mut skip = false;
@@ -1040,11 +1133,12 @@ fn project_scripts(
                 _ => return Ok(out),
             };
             let pj = dir.join("package.json");
-            let Some(pkg) =
-                read(&pj).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            else {
+            let Some(text) = read(&pj)? else {
                 return Ok(out);
             };
+            // npm reads past a byte order mark
+            let pkg: serde_json::Value =
+                serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|_| ())?;
             if ctx.seen.insert(format!("{}\0{name}", pj.display())) {
                 for p in ["pre", "", "post"] {
                     if let Some(v) = pkg
@@ -1115,6 +1209,14 @@ fn scan_into(cmd: &str, worktree: bool, cwd: &Path, depth: u8, ctx: &mut Ctx, ou
         out.push(hit("nested scripts", "scripts nest too deeply to read"));
         return;
     }
+    scan_text(cmd, worktree, cwd, depth, ctx, out);
+    let bare = unescaped(cmd);
+    if bare != cmd {
+        scan_text(&bare, worktree, cwd, depth, ctx, out);
+    }
+}
+
+fn scan_text(cmd: &str, worktree: bool, cwd: &Path, depth: u8, ctx: &mut Ctx, out: &mut Vec<Hit>) {
     let segs = match bash::deep_segments(cmd, 0) {
         Some(s) => s,
         None => {
@@ -1133,15 +1235,53 @@ fn scan_into(cmd: &str, worktree: bool, cwd: &Path, depth: u8, ctx: &mut Ctx, ou
     };
     let (mut downloads, mut runs) = (false, false);
     for seg in &segs {
-        // the segment itself AND what it wraps (npx/dlx/setsid/ionice/flock ...), bounded
-        let mut variants: Vec<Words> = vec![bash::unwrap_words(seg, true)];
-        for _ in 0..6 {
-            match unwrap_more(variants.last().unwrap()) {
-                Some(w) => variants.push(bash::unwrap_words(&w, true)),
-                None => break,
+        let keywords = seg
+            .iter()
+            .take_while(|w| KEYWORDS.contains(&w.as_str()))
+            .count();
+        let words = &seg[keywords..];
+        let plain = bash::unwrap_words(words, true);
+        // `sudo` / `doas` only with flags of their own (a flag may eat a word `unwrap_words` then reads as
+        // the command); without, `sudo apt-get install ssh` stays what it is
+        let flagged = words.first().is_some_and(|w| {
+            matches!(base(w), "sudo" | "doas") && words.get(1).is_some_and(|f| f.starts_with('-'))
+        });
+        let wraps = flagged
+            || words
+                .first()
+                .into_iter()
+                .chain(plain.first())
+                .any(|w| WRAPPERS.contains(&base(w)));
+        let mut starts = vec![plain];
+        if wraps {
+            starts.extend(
+                (1..words.len())
+                    .filter(|&i| !words[i].starts_with('-'))
+                    .take(MAX_STARTS)
+                    .map(|i| bash::unwrap_words(&words[i..], true)),
+            );
+        }
+        // a command given as one string: `su -c '...'`, `script -qc '...'`, `env -S '...'`
+        let env = words.first().is_some_and(|w| base(w) == "env");
+        for w in words.windows(2) {
+            if wraps && (bash::is_dash_c(&w[0]) || w[0] == "--command")
+                || env && matches!(w[0].as_str(), "-S" | "--split-string")
+            {
+                scan_into(&w[1], worktree, cwd, depth + 1, ctx, out);
             }
         }
-        for u in variants {
+        // each of those AND what it wraps (npx/dlx/setsid/ionice/flock ...), bounded
+        let mut variants: Vec<(bool, Words)> = Vec::new();
+        for (n, start) in starts.into_iter().enumerate() {
+            variants.push((keywords > 0 || n > 0, start));
+            for _ in 0..6 {
+                match unwrap_more(&variants.last().unwrap().1) {
+                    Some(w) => variants.push((true, bash::unwrap_words(&w, true))),
+                    None => break,
+                }
+            }
+        }
+        for (found, u) in variants {
             let Some(first) = u.first() else { continue };
             if first.contains(['$', '`']) {
                 out.push(hit(
@@ -1151,12 +1291,30 @@ fn scan_into(cmd: &str, worktree: bool, cwd: &Path, depth: u8, ctx: &mut Ctx, ou
                 continue;
             }
             let name = base(first);
+            let name = name.strip_suffix(".exe").unwrap_or(name);
             let args = &u[1..];
+            // the body of `sh -c` / `eval` behind a keyword or wrapper, which the parser did not open
+            if found {
+                let body = if is_shell(name) {
+                    let i = args.iter().position(|a| bash::is_dash_c(a));
+                    i.and_then(|i| args.get(i + 1).cloned())
+                } else {
+                    (name == "eval").then(|| args.join(" "))
+                };
+                if let Some(b) = body {
+                    scan_into(&b, worktree, cwd, depth + 1, ctx, out);
+                }
+            }
             runs |= is_interpreter(name);
             if reads_credential_store(name, args) {
                 out.push(hit(CREDENTIAL_STORE, "reads the system's credential store"));
             }
             match name {
+                "trap" => {
+                    if let Some((body, _)) = sub(args) {
+                        scan_into(body, worktree, cwd, depth + 1, ctx, out);
+                    }
+                }
                 "git" => git(args, worktree, out),
                 "gh" => match sub(args) {
                     Some(("release", _)) => {
@@ -1240,7 +1398,7 @@ fn scan_into(cmd: &str, worktree: bool, cwd: &Path, depth: u8, ctx: &mut Ctx, ou
                         }
                         Err(()) => out.push(hit(
                             "large recipes",
-                            "the recipes or scripts are too large to inspect",
+                            "the recipes or scripts cannot be inspected (too large, not a plain file, unreadable or invalid)",
                         )),
                     }
                 }

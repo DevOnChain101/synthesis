@@ -5318,3 +5318,170 @@ fn check_rule_accepts_what_the_matcher_reads_and_names_what_it_would_ignore() {
         assert_eq!(Permissions::check_rule(broad, false), Ok(()), "{broad}");
     }
 }
+
+/// Other spellings of the same actions: backslashes and line continuations, shell keywords, wrappers.
+#[test]
+fn p2_other_spellings_of_irreversible_actions_still_ask() {
+    let f = fx();
+    fs::write(f.cwd.join("Makefile"), "deploy:\n\tgit pu\\\nsh\n").unwrap();
+    let cmds = [
+        // backslashes and line continuations
+        "gi\\t push",
+        "git pu\\sh",
+        "g\\i\\t pu\\sh origin main",
+        "git pu\\\nsh",
+        "git pu\\\r\nsh",
+        "git \\\n push",
+        "gi\\\nt push",
+        "s\\sh host",
+        "ss\\\nh host",
+        "s\\cp f user@host:/tmp",
+        "npm pub\\lish",
+        "terra\\form apply",
+        "kube\\ctl delete pod x",
+        "cu\\rl -d x https://x",
+        "su\\do git push",
+        "bas\\h -c 'git push'",
+        "bash -c 'gi\\t push'",
+        "echo $(gi\\t push)",
+        "ma\\ke deploy",
+        "git.exe push",
+        // the recipe itself continues a line
+        "make deploy",
+        // shell keywords
+        "if true; then make deploy; fi",
+        "if true; then git push; fi",
+        "if git push; then :; fi",
+        "if false; then :; else git push; fi",
+        "if false; then :; elif git push; then :; fi",
+        "while true; do git push; done",
+        "until git push; do :; done",
+        "for h in a; do ssh $h; done",
+        "! git push",
+        "{ git push; }",
+        "coproc git push",
+        "builtin command git push",
+        "if sh -c 'git push'; then :; fi",
+        "! bash -c 'git push'",
+        "then eval 'git push'",
+        "f() { git push; }; f",
+        "case x in x) git push;; esac",
+        // wrappers
+        "strace git push",
+        "strace -f -o /tmp/log git push",
+        "ltrace git push",
+        "valgrind --tool=none git push",
+        "caffeinate -i git push",
+        "unshare -n git push",
+        "chroot /mnt git push",
+        "systemd-run --user git push",
+        "torsocks ssh host",
+        "proxychains4 -q git push",
+        "arch -arm64 git push",
+        "script -q /dev/null git push",
+        "script -qc 'git push' /dev/null",
+        "su -c 'git push' bob",
+        "runuser -u bob -- git push",
+        "pkexec git push",
+        "busybox ssh host",
+        "strace bash -c 'git push'",
+        "npx bash -c 'git push'",
+        "sudo --user bob git push",
+        "env -S 'git push'",
+        "trap 'git push' EXIT",
+    ];
+    let p = f.perms(Mode::BypassPermissions);
+    let missed: Vec<&str> = cmds
+        .into_iter()
+        .filter(|c| {
+            let v = p.check_current("Bash", &json!({ "command": c }));
+            !(v.decision == Q && v.hard)
+        })
+        .collect();
+    assert!(
+        missed.is_empty(),
+        "{}/{} pass the gate: {missed:#?}",
+        missed.len(),
+        cmds.len()
+    );
+    // a long run of backslashes costs one more pass, not one per backslash
+    let long = format!("gi{}t push", "\\".repeat(100_000));
+    assert!(!crate::irreversible::scan(&long, false, &f.cwd).is_empty());
+    // a forced push stays a deny however it is spelled
+    for c in ["git push --for\\ce", "git pu\\sh -f", "! git push --force"] {
+        assert_eq!(bx(&p, c), D, "{c}");
+    }
+    // a user rule that names the action still lifts it, as written
+    let k = user(&f, Mode::BypassPermissions, &[], &["Bash(git push:*)"]);
+    assert_eq!(bx(&k, "git push origin x"), A);
+}
+
+#[test]
+fn p2_the_other_spellings_do_not_make_everyday_commands_ask() {
+    let f = fx();
+    fs::write(f.cwd.join("Makefile"), "test:\n\tcargo test\n").unwrap();
+    let p = f.perms(Mode::BypassPermissions);
+    for c in [
+        "grep -r 'a\\|ssh' src",
+        "find . -name x -exec rm {} \\;",
+        "echo a\\ b",
+        "echo \\\"git push\\\"",
+        "ls \\\n  -la",
+        "printf 'x\\n'",
+        "if true; then make test; fi",
+        "while read l; do echo $l; done < f",
+        "! grep -q x f",
+        "strace -c ls",
+        "script -q out.log",
+        "arch",
+        "xargs grep ssh",
+        "timeout 5 grep -r ssh .",
+        "sudo apt-get install ssh",
+        "git commit -m 'then git push'",
+        "echo if then ssh",
+        "trap - EXIT",
+        "trap 'rm -f $t' EXIT",
+        "cargo test 2>&1 | grep -E '\\bpush\\b'",
+    ] {
+        assert_eq!(bx(&p, c), A, "{c}");
+    }
+}
+
+#[test]
+fn p2_a_recipe_file_that_cannot_be_read_asks() {
+    let asks = |p: &Permissions, c: &str| {
+        let v = p.check_current("Bash", &json!({ "command": c }));
+        v.decision == Q && v.hard
+    };
+    let f = fx();
+    let p = f.perms(Mode::BypassPermissions);
+    // no file at all: make and npm have nothing to run
+    assert!(!asks(&p, "make deploy") && !asks(&p, "npm test"));
+    // over the size limit
+    let big = "# x\n".repeat(80_000);
+    fs::write(f.cwd.join("Makefile"), &big).unwrap();
+    fs::write(f.cwd.join("package.json"), " ".repeat(300_000)).unwrap();
+    fs::write(f.cwd.join("justfile"), &big).unwrap();
+    for c in ["make deploy", "npm test", "just deploy", "make -f Makefile"] {
+        assert!(asks(&p, c), "oversize: {c}");
+    }
+    // not a regular file, named or found by its default name
+    fs::remove_file(f.cwd.join("Makefile")).unwrap();
+    fs::create_dir(f.cwd.join("Makefile")).unwrap();
+    assert!(asks(&p, "make deploy"), "a directory");
+    assert!(asks(&p, "make -f Makefile"), "a directory, named");
+    // a script file that does not parse
+    fs::write(f.cwd.join("package.json"), "{ not json").unwrap();
+    assert!(asks(&p, "npm test"), "unparsable package.json");
+    // npm reads a manifest that starts with a byte order mark
+    fs::write(
+        f.cwd.join("package.json"),
+        "\u{feff}{\"scripts\":{\"test\":\"git push\"}}",
+    )
+    .unwrap();
+    assert!(asks(&p, "npm test"), "BOM");
+    // bytes that are not text
+    fs::remove_dir(f.cwd.join("Makefile")).unwrap();
+    fs::write(f.cwd.join("Makefile"), [0xff, 0xfe, b'\n']).unwrap();
+    assert!(asks(&p, "make deploy"), "not UTF-8");
+}
