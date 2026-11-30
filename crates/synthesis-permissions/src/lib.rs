@@ -905,6 +905,56 @@ impl Permissions {
             && !r.chars().any(char::is_control)
     }
 
+    /// Why `rule` cannot be written as an allow (`allow`) or a deny/ask rule: a shape the matcher
+    /// does not read, or a pattern it would ignore (a deny would then block the whole tool, an
+    /// allow nothing). For editors: a hand-written file is not refused by this.
+    pub fn check_rule(rule: &str, allow: bool) -> Result<(), &'static str> {
+        const SHAPE: &str = "write it as Tool or Tool(pattern), for example Bash(npm run test:*)";
+        if rule != rule.trim() {
+            return Err("remove the spaces around the rule");
+        }
+        if rule.len() > 2000 || rule.chars().any(char::is_control) {
+            return Err("too long, or it has a control character");
+        }
+        let (name, spec) = bash::parse_rule(rule);
+        let (base, wild) = name.strip_suffix('*').map_or((name, false), |b| (b, true));
+        if base.is_empty()
+            || !base
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            return Err(SHAPE);
+        }
+        if wild {
+            if !(base.starts_with("mcp__")
+                || base.starts_with("browser_")
+                || (!allow && base.ends_with('_')))
+            {
+                return Err("a * in the tool name is only read for mcp__server__* and browser_*");
+            }
+            // `mcp__*` and `mcp__github*` would reach other servers than the one meant
+            if allow && base.starts_with("mcp__") && !(base.len() > 7 && base.ends_with("__")) {
+                return Err("an allow rule names one MCP server: mcp__server__*");
+            }
+        }
+        let Some(spec) = spec else { return Ok(()) };
+        if spec.trim().is_empty() {
+            return Err("the pattern is empty: write the tool name alone to cover every call");
+        }
+        match name {
+            "Bash" | "Task" | "Agent" | "Skill" | "SendMessage" => Ok(()),
+            t if PATH_TOOLS.contains(&t) => Ok(()),
+            "MemoryWrite" if spec.starts_with("scope:") => Ok(()),
+            "MemoryWrite" => Err("MemoryWrite takes scope:<name>"),
+            "WebFetch" | "browser_navigate" => spec
+                .strip_prefix("domain:")
+                .filter(|d| !d.contains('*') && url::Host::parse(d.trim_end_matches('.')).is_ok())
+                .map(drop)
+                .ok_or("write the pattern as domain:example.com (a host name, no *)"),
+            _ => Err("this tool takes no pattern: write the tool name alone"),
+        }
+    }
+
     /// Adds a session-only allow rule typed by the user; `false` if it was already there.
     pub fn add_allow(&mut self, rule: &str) -> bool {
         let new = !self.rules.allow.iter().any(|r| r == rule);

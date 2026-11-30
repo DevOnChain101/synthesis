@@ -76,6 +76,11 @@ and `CODEX_*` variables are not imported, and `{file:}` may not name `~/.claude/
 (checked again at the click); anything else is only revealed in the file manager, so a repository's `AGENTS.md` cannot start a
 program.
 
+**Permission rules from Settings.** Only a click in the desktop Settings writes them, into the USER `settings.json` (which sandboxed
+commands and file tools cannot read or write); no protocol method or tool does. Whatever widens (allow rule, extra folder, removing a
+deny or ask rule, auto mode) shows the exact entry and waits for a second click. Entries of other layers are never copied into the
+user file. Managed rules cannot be removed, and a managed deny wins over any allow.
+
 **Masking.** Every saved key and header value (index entries and the user config's references) is registered with the session redactor at session
 start and again when a key is saved while the session runs, so a command that prints any of them returns `[REDACTED:secret]` to
 the model. A key that cannot be read at that moment is named in a warning and only the built-in patterns apply to it. Not covered:

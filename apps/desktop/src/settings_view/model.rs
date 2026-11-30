@@ -21,7 +21,7 @@ use synthesis_config::{
 };
 use synthesis_settings::load_settings_with_managed;
 use synthesis_settings_ui::{
-    Edit, Field, Kind, Origin, Section, SetError, SettingsStore, merge_price,
+    Edit, Field, Kind, ListEdit, ListItem, Origin, Section, SetError, SettingsStore, merge_price,
 };
 
 /// The Super Agent switch (`synthesis-settings-ui` schema). Written only by the person, after the disclosure.
@@ -339,9 +339,19 @@ pub enum Outcome {
 pub struct Pending {
     pub key: String,
     pub label: String,
-    pub value: Value,
+    pub action: Action,
     /// One sentence from the schema (`Edit::Confirm`).
     pub reason: String,
+    /// What exactly is written, shown in full: the rule, the folder, the entry or the new value.
+    pub detail: Option<String>,
+}
+
+/// What a confirmed [`Pending`] does to the user file.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    Set(Value),
+    List(ListEdit),
+    Reset,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -355,6 +365,7 @@ pub enum Control {
         text: String,
         range: String,
     },
+    /// The entries of the user file (the ones in force when the row is locked).
     List(Vec<String>),
     /// A whole percentage dragged on a slider.
     Slider {
@@ -374,6 +385,10 @@ pub struct Row {
     pub label: String,
     pub help: String,
     pub control: Control,
+    /// What a list shows when the user file has no entry.
+    pub empty: &'static str,
+    /// Entries of other files, with the file's name: in force, never edited here.
+    pub others: Vec<(&'static str, String)>,
     pub origin: Origin,
     pub restart: bool,
     /// The default, as text.
@@ -919,6 +934,20 @@ impl Model {
             .unwrap_or_default()
     }
 
+    /// The entries of the list the USER file holds: what the editor adds to and removes from.
+    fn user_items(&self, key: &str) -> Vec<String> {
+        self.store
+            .entry(key)
+            .and_then(|e| e.user_value.as_ref()?.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn control_of(&self, f: &Field, value: &Value, locked: bool) -> Control {
         if locked && matches!(f.edit, Edit::No(_)) {
             return Control::Static(show_value(value));
@@ -947,7 +976,8 @@ impl Model {
                 text: value.as_str().unwrap_or_default().into(),
                 range: "name".into(),
             },
-            Kind::List(_) => Control::List(self.list_items(&f.key)),
+            Kind::List(_) if locked => Control::List(self.list_items(&f.key)),
+            Kind::List(_) => Control::List(self.user_items(&f.key)),
             // the price table is drawn by its own editor
             Kind::ReadOnly | Kind::Prices => Control::Static(show_value(value)),
         }
@@ -976,13 +1006,41 @@ impl Model {
         let e = self.store.entry(&f.key);
         let reason = self.lock_reason(&f.key);
         let value = e.map_or(Value::Null, |e| e.value.clone());
+        let by_entry = matches!(
+            f.kind,
+            Kind::List(ListItem::Rule { .. } | ListItem::Directory)
+        ) || f.confirm_remove.is_some();
         Row {
+            empty: if f.key.starts_with("autoMode.") && e.is_none_or(|e| e.user_value.is_none()) {
+                "(built-in list)"
+            } else {
+                "(empty)"
+            },
+            others: e
+                .filter(|_| reason.is_none())
+                .map(|e| {
+                    e.others
+                        .iter()
+                        .map(|(o, x)| {
+                            (origin_label(*o), synthesis_harness::sanitize_for_display(x))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             key: f.key.clone(),
             group: f.group,
             label: f.label.clone(),
             help: f.help.clone(),
             control: self.control_of(f, &value, reason.is_some()),
-            origin: e.map_or(Origin::Default, |e| e.origin),
+            // a union list names each other file beside its entries
+            origin: match e {
+                Some(e) if f.union() && reason.is_none() => e
+                    .user_value
+                    .as_ref()
+                    .map_or(Origin::Default, |_| Origin::User),
+                Some(e) => e.origin,
+                None => Origin::Default,
+            },
             restart: f.restart,
             default: f
                 .default
@@ -990,9 +1048,10 @@ impl Model {
                 .map_or_else(|| "unset".into(), show_value),
             terminal_only: TERMINAL_ONLY.contains(&f.key.as_str()),
             changed: self.changed.contains(&f.key),
-            resettable: reason.is_none() && e.is_some_and(|e| e.user_value.is_some()),
+            // a list that asks before removing is emptied entry by entry, never by a reset
+            resettable: reason.is_none() && !by_entry && e.is_some_and(|e| e.user_value.is_some()),
             locked: reason,
-            confirm: matches!(f.edit, Edit::Confirm(_)),
+            confirm: matches!(f.edit, Edit::Confirm(_)) || f.confirm_remove.is_some(),
             refused: e
                 .map(|e| {
                     e.refused
@@ -1038,6 +1097,9 @@ impl Model {
                 .insert(key.into(), format!("{key}: not editable here: {why}"));
             return Outcome::Rejected;
         }
+        if let Kind::List(item) = f.kind {
+            return self.change_list(&f, item, c);
+        }
         let value = match (c, f.kind) {
             (Change::Bool(b), _) => json!(b),
             (Change::Choice(s), _) => json!(s),
@@ -1054,23 +1116,6 @@ impl Model {
                 .ok()
                 .filter(|n| n.is_finite())
                 .map_or(Value::String(t), |n| json!(n)),
-            (Change::Add(item), Kind::List(_)) => {
-                let item = item.trim().to_string();
-                if item.is_empty() {
-                    return Outcome::Rejected;
-                }
-                let mut l = self.list_items(key);
-                l.push(item);
-                json!(l)
-            }
-            (Change::Remove(i), Kind::List(_)) => {
-                let mut l = self.list_items(key);
-                if i >= l.len() {
-                    return Outcome::Rejected;
-                }
-                l.remove(i);
-                json!(l)
-            }
             _ => return Outcome::Rejected,
         };
         // turning outcomes OFF needs no confirmation; turning them ON shows the build's own notice, verbatim
@@ -1087,21 +1132,85 @@ impl Model {
                 } else {
                     reason
                 };
-                let mut chars = reason.chars();
-                let reason = chars
-                    .next()
-                    .map(|c| c.to_uppercase().chain(chars).collect::<String>())
-                    .unwrap_or_default();
-                self.pending = Some(Pending {
-                    key: key.into(),
-                    label: f.label,
-                    value,
-                    reason,
-                });
-                Outcome::NeedsConfirm
+                // the price table and the long notices describe themselves
+                let detail = (key != PRICING && key != ORCHESTRATOR)
+                    .then(|| format!("{key} = {}", show_value(&value)));
+                self.ask(&f, Action::Set(value), reason, detail)
             }
             r => self.done(key, r),
         }
+    }
+
+    /// Adds or removes one entry of a list of the user file.
+    fn change_list(&mut self, f: &Field, item: ListItem, c: Change) -> Outcome {
+        let key = f.key.as_str();
+        let edit = match c {
+            Change::Add(text) => {
+                let text = text.trim();
+                if text.is_empty() {
+                    return Outcome::Rejected;
+                }
+                // a folder is saved (and shown in the question) as what it really is, links followed
+                let real = (item == ListItem::Directory
+                    && std::path::Path::new(text).is_absolute())
+                .then(|| synthesis_core::realpath_lenient(std::path::Path::new(text)))
+                .flatten()
+                .and_then(|p| p.to_str().map(String::from));
+                ListEdit::Add(real.unwrap_or_else(|| text.to_string()))
+            }
+            Change::Remove(i) => match self.user_items(key).into_iter().nth(i) {
+                Some(x) => ListEdit::Remove(x),
+                None => return Outcome::Rejected,
+            },
+            _ => return Outcome::Rejected,
+        };
+        match self.store.edit_list(key, &edit, false) {
+            Err(SetError::NeedsConfirmation { reason, .. }) => {
+                let (verb, entry) = match &edit {
+                    ListEdit::Add(x) => ("Add", x),
+                    ListEdit::Remove(x) => ("Remove", x),
+                };
+                let mut reason = reason;
+                if let (ListEdit::Add(rule), ListItem::Rule { allow: true }) = (&edit, item) {
+                    if synthesis_permissions::is_broad_allow(rule, false) || rule == "Bash(*)" {
+                        reason.push_str(". This is a broad rule: it can run any code, or start any sub-agent, with no question (auto mode sets it aside)");
+                    } else if !rule.contains('(') {
+                        reason.push_str(". It has no pattern: it covers every call of this tool");
+                    }
+                }
+                if let (ListEdit::Add(dir), ListItem::Directory) = (&edit, item)
+                    && self.cfg.user_home.starts_with(dir)
+                {
+                    reason.push_str(". This folder holds your whole home folder");
+                }
+                let detail = format!("{verb}: {}", synthesis_harness::sanitize_for_display(entry));
+                self.ask(f, Action::List(edit), reason, Some(detail))
+            }
+            r => self.done(key, r),
+        }
+    }
+
+    fn ask(
+        &mut self,
+        f: &Field,
+        action: Action,
+        reason: String,
+        detail: Option<String>,
+    ) -> Outcome {
+        self.errors.remove(&f.key);
+        let mut chars = reason.chars();
+        let reason = chars
+            .next()
+            .map(|c| c.to_uppercase().chain(chars).collect::<String>())
+            .unwrap_or_default();
+        self.pending = Some(Pending {
+            key: f.key.clone(),
+            label: f.label.clone(),
+            action,
+            reason,
+            detail,
+        });
+        Outcome::NeedsConfirm
     }
 
     /// The person accepted the risk of the pending write.
@@ -1119,10 +1228,11 @@ impl Model {
             );
             return Outcome::Rejected;
         }
-        let r = if p.key == PRICING {
-            self.store.set_price_confirmed(&p.value)
-        } else {
-            self.store.set_confirmed(&p.key, p.value)
+        let r = match &p.action {
+            Action::Set(v) if p.key == PRICING => self.store.set_price_confirmed(v),
+            Action::Set(v) => self.store.set_confirmed(&p.key, v.clone()),
+            Action::List(edit) => self.store.edit_list(&p.key, edit, true),
+            Action::Reset => self.store.unset_confirmed(&p.key),
         };
         self.done(&p.key, r)
     }
@@ -1138,8 +1248,16 @@ impl Model {
                 .insert(key.into(), format!("{key}: not editable here: {why}"));
             return Outcome::Rejected;
         }
-        let r = self.store.unset(key);
-        self.done(key, r)
+        match self.store.unset(key) {
+            Err(SetError::NeedsConfirmation { reason, .. }) => {
+                let Some(f) = self.store.schema.field(key).cloned() else {
+                    return Outcome::Rejected;
+                };
+                let detail = format!("Remove {key} from your settings file");
+                self.ask(&f, Action::Reset, reason, Some(detail))
+            }
+            r => self.done(key, r),
+        }
     }
 
     fn done(&mut self, key: &str, r: Result<Vec<String>, SetError>) -> Outcome {
@@ -1710,6 +1828,61 @@ mod tests {
         assert_eq!(user_file(&m)["synt"]["memory"]["reflection"], json!(true));
         assert_eq!(m.confirm(), Outcome::Rejected, "nothing pending");
         assert!(row(&m, k).confirm);
+    }
+
+    #[test]
+    fn a_rule_asks_with_its_exact_text_and_other_files_rules_stay_theirs() {
+        let (_t, mut m) = model();
+        std::fs::write(
+            &m.cfg.managed,
+            r#"{"permissions":{"deny":["Bash(curl:*)"]}}"#,
+        )
+        .unwrap();
+        m.reload();
+        let key = "permissions.allow";
+        assert_eq!(
+            m.change(key, Change::Add("  Bash(npm run build) ".into())),
+            Outcome::NeedsConfirm
+        );
+        let p = m.pending.clone().unwrap();
+        assert_eq!(p.detail.as_deref(), Some("Add: Bash(npm run build)"));
+        assert!(!m.cfg.home.join("settings.json").exists());
+        assert_eq!(m.confirm(), Outcome::Saved);
+        assert_eq!(
+            user_file(&m)["permissions"]["allow"],
+            json!(["Bash(npm run build)"])
+        );
+        assert_eq!(
+            m.change(key, Change::Add("Bash".into())),
+            Outcome::NeedsConfirm
+        );
+        assert!(m.pending.as_ref().unwrap().reason.contains("broad"));
+        m.cancel();
+        assert_eq!(
+            m.change(key, Change::Add("Bash(".into())),
+            Outcome::Rejected
+        );
+        assert!(m.errors[key].contains("Tool(pattern)"), "{:?}", m.errors);
+        // the managed deny is shown, is not an entry that can be removed, and locks nothing
+        let deny = row(&m, "permissions.deny");
+        assert_eq!(deny.control, Control::List(vec![]));
+        assert_eq!(deny.others, [("managed", "Bash(curl:*)".to_string())]);
+        assert!(deny.locked.is_none() && !deny.resettable);
+        assert_eq!(
+            m.change("permissions.deny", Change::Remove(0)),
+            Outcome::Rejected
+        );
+        // removing a grant needs no question; going back from a mode does
+        assert_eq!(m.change(key, Change::Remove(0)), Outcome::Saved);
+        assert_eq!(
+            m.change("permissions.defaultMode", Change::Choice("plan".into())),
+            Outcome::NeedsConfirm
+        );
+        assert_eq!(m.confirm(), Outcome::Saved);
+        assert_eq!(m.reset("permissions.defaultMode"), Outcome::NeedsConfirm);
+        assert_eq!(user_file(&m)["permissions"]["defaultMode"], "plan");
+        assert_eq!(m.confirm(), Outcome::Saved);
+        assert!(user_file(&m)["permissions"].get("defaultMode").is_none());
     }
 
     #[test]

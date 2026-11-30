@@ -498,6 +498,10 @@ minutes, price table, `authHeader` select, header values as saved secrets (this 
 `autoMode` form; the 6 Guards RO rows become Confirm. Acceptance: an invalid rule is refused with the parser's message; an allow
 rule needs the confirm; a managed deny cannot be removed or shadowed.
 
+**As built (slice 4).** `desktop.md` section 6 "Permissions section". Differences: the tool "select" is a row of buttons that wrap
+the typed pattern; the classifier model is a text box (no picker); deny and ask rules are added without a question and removed with
+one; rules of other files are listed under each list. A hand-written rule the editor would refuse stays as it is and can be removed.
+
 **Slice 5: MCP.** Security review: **yes**. Edit, enable, env/headers with saved secrets bound to the server, tool lists,
 approvals by hash, env passthrough. Acceptance: a stdio server with a pasted token starts and the token is masked in its tool output;
 changing the server command invalidates its saved values.

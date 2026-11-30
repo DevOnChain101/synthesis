@@ -3,7 +3,9 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use synthesis_config::{Env, LoadContext, ProjectTrust};
-use synthesis_settings_ui::{Edit, Kind, Origin, SetError, SettingsSchema, SettingsStore};
+use synthesis_settings_ui::{
+    Edit, Kind, ListEdit, Origin, SetError, SettingsSchema, SettingsStore,
+};
 use tempfile::TempDir;
 
 struct Fx {
@@ -233,10 +235,7 @@ fn sensitive_keys_need_confirmation_and_some_are_never_editable() {
     st.set_confirmed("synt.shell.user_commands_unsandboxed", json!(true))
         .unwrap();
     for k in [
-        "permissions.allow",
-        "permissions.additionalDirectories",
         "hooks",
-        "autoMode",
         "synt.mcp.env_passthrough",
         "enableAllProjectMcpServers",
         "synt.browser.secrets",
@@ -473,4 +472,230 @@ fn a_price_row_change_is_made_to_the_table_the_file_holds_when_written() {
             .is_err()
     );
     assert!(f.read()["synt"]["pricing"].get("a/bad").is_none());
+}
+
+fn add(s: &str) -> ListEdit {
+    ListEdit::Add(s.into())
+}
+
+fn remove(s: &str) -> ListEdit {
+    ListEdit::Remove(s.into())
+}
+
+#[test]
+fn an_allow_rule_needs_the_confirmation_and_a_deny_rule_only_to_leave() {
+    let f = Fx::new();
+    let mut st = f.open(ProjectTrust::Untrusted);
+    let asks = |r: Result<Vec<String>, SetError>| {
+        assert!(
+            matches!(r, Err(SetError::NeedsConfirmation { .. })),
+            "{r:?}"
+        );
+    };
+    asks(st.edit_list("permissions.allow", &add("Bash(ls)"), false));
+    asks(st.edit_list(
+        "permissions.additionalDirectories",
+        &add(f.proj.path().to_str().unwrap()),
+        false,
+    ));
+    assert!(!f.user().exists());
+    st.edit_list("permissions.allow", &add("Bash(ls)"), true)
+        .unwrap();
+    st.edit_list("permissions.deny", &add("Bash(rm:*)"), false)
+        .unwrap();
+    st.edit_list("permissions.ask", &add("Edit"), false)
+        .unwrap();
+    // taking a safeguard away asks; taking a grant away does not
+    asks(st.edit_list("permissions.deny", &remove("Bash(rm:*)"), false));
+    asks(st.edit_list("permissions.ask", &remove("Edit"), false));
+    asks(st.edit_list("synt.secrets.deny", &remove("*.pfx"), false));
+    st.edit_list("permissions.allow", &remove("Bash(ls)"), false)
+        .unwrap();
+    st.edit_list("permissions.deny", &remove("Bash(rm:*)"), true)
+        .unwrap();
+    let v = f.read();
+    assert_eq!(
+        v["permissions"],
+        json!({"allow": [], "deny": [], "ask": ["Edit"]})
+    );
+    // never as a whole list: that would remove entries without a question
+    for k in [
+        "permissions.allow",
+        "permissions.deny",
+        "permissions.additionalDirectories",
+    ] {
+        assert!(
+            matches!(
+                st.set_confirmed(k, json!([])),
+                Err(SetError::NotEditable { .. })
+            ),
+            "{k}"
+        );
+    }
+    // and going back to the default asks too
+    asks(st.unset("permissions.ask"));
+    assert_eq!(f.read()["permissions"]["ask"], json!(["Edit"]));
+}
+
+#[test]
+fn a_refused_rule_or_folder_writes_nothing_and_says_why() {
+    let f = Fx::new();
+    let mut st = f.open(ProjectTrust::Untrusted);
+    for (k, v, why) in [
+        ("permissions.allow", "Bash(", "write it as Tool"),
+        ("permissions.allow", "mcp__*", "one MCP server"),
+        ("permissions.deny", "WebFetch(example.com)", "domain:"),
+        ("permissions.deny", "Bash(ls\u{202e})", "invisible"),
+        ("permissions.additionalDirectories", "relative", "absolute"),
+        (
+            "permissions.additionalDirectories",
+            "/no/such/folder/here",
+            "existing",
+        ),
+    ] {
+        // before any question, confirmed or not
+        for confirmed in [false, true] {
+            let r = st.edit_list(k, &add(v), confirmed);
+            match r {
+                Err(SetError::Invalid { why: w, .. }) => assert!(w.contains(why), "{v}: {w}"),
+                other => panic!("{v}: {other:?}"),
+            }
+        }
+    }
+    let v = fs::read_to_string(f.user()).unwrap_or_default();
+    assert!(!v.contains("mcp__*") && !v.contains("relative"), "{v}");
+}
+
+#[test]
+fn rules_of_other_files_are_never_copied_into_the_user_file_and_managed_ones_stay() {
+    let f = Fx::new();
+    f.write(
+        &f.proj.path().join(".synt/settings.json"),
+        json!({"permissions": {"allow": ["Bash(project)"], "deny": ["Bash(proj-deny)"]}}),
+    );
+    f.write(
+        &f.managed(),
+        json!({"permissions": {"deny": ["Bash(curl:*)"], "allow": ["Read"]}}),
+    );
+    f.write(
+        &f.user(),
+        json!({"permissions": {"deny": ["Bash(mine)"], "other": 1}}),
+    );
+    let mut st = f.open(ProjectTrust::Trusted);
+    let others = &st.entry("permissions.deny").unwrap().others;
+    assert!(
+        others.contains(&(Origin::Managed, "Bash(curl:*)".into())),
+        "{others:?}"
+    );
+    assert!(others.contains(&(Origin::Project, "Bash(proj-deny)".into())));
+    // a managed rule in the same list does not lock the person's own, and stays whatever they do
+    assert_eq!(st.read_only_reason("permissions.deny"), None);
+    st.edit_list("permissions.deny", &remove("Bash(curl:*)"), true)
+        .unwrap();
+    st.edit_list("permissions.allow", &add("Bash(curl:*)"), true)
+        .unwrap();
+    st.edit_list("permissions.deny", &add("Edit"), false)
+        .unwrap();
+    let v = f.read();
+    assert_eq!(v["permissions"]["deny"], json!(["Bash(mine)", "Edit"]));
+    assert_eq!(v["permissions"]["allow"], json!(["Bash(curl:*)"]));
+    assert_eq!(v["permissions"]["other"], 1);
+    let env = Env::default();
+    let loaded = synthesis_settings::load_settings_with_managed(
+        &LoadContext {
+            cwd: f.proj.path(),
+            synthesis_home: f.home.path(),
+            user_home: f.home.path(),
+            env: &env,
+        },
+        ProjectTrust::Trusted,
+        &f.managed(),
+    );
+    assert!(
+        loaded
+            .permissions
+            .deny
+            .contains(&"Bash(curl:*)".to_string())
+    );
+    // an untrusted project's allow rule is not in force and not shown as such
+    let u = f.open(ProjectTrust::Untrusted);
+    assert!(
+        !u.entry("permissions.allow")
+            .unwrap()
+            .others
+            .iter()
+            .any(|(o, _)| *o == Origin::Project)
+    );
+}
+
+#[test]
+fn auto_mode_lists_keep_the_built_in_list_and_every_change_asks() {
+    let f = Fx::new();
+    let mut st = f.open(ProjectTrust::Untrusted);
+    assert!(matches!(
+        st.edit_list("autoMode.hard_deny", &add("never push"), false),
+        Err(SetError::NeedsConfirmation { .. })
+    ));
+    st.edit_list("autoMode.hard_deny", &add("never push"), true)
+        .unwrap();
+    assert_eq!(
+        f.read()["autoMode"]["hard_deny"],
+        json!(["$defaults", "never push"])
+    );
+    assert!(matches!(
+        st.edit_list("autoMode.hard_deny", &remove("never push"), false),
+        Err(SetError::NeedsConfirmation { .. })
+    ));
+    // back to the built-in list alone: the key goes
+    st.edit_list("autoMode.hard_deny", &remove("never push"), true)
+        .unwrap();
+    assert_eq!(f.read()["autoMode"], json!({}));
+    assert!(matches!(
+        st.set("autoMode.classifyAllShell", json!(true)),
+        Err(SetError::NeedsConfirmation { .. })
+    ));
+    st.set_confirmed("autoMode.model", json!("anthropic/claude"))
+        .unwrap();
+    assert!(st.unset("autoMode.model").is_err());
+    st.unset_confirmed("autoMode.model").unwrap();
+    // a project file cannot set auto mode
+    f.write(
+        &f.proj.path().join(".synt/settings.json"),
+        json!({"autoMode": {"allow": ["all"]}}),
+    );
+    let t = f.open(ProjectTrust::Trusted);
+    assert_eq!(t.entry("autoMode.allow").unwrap().value, Value::Null);
+}
+
+#[test]
+fn a_managed_auto_mode_or_read_block_locks_the_whole_of_it() {
+    let f = Fx::new();
+    f.write(&f.user(), json!({"autoMode": {"hard_deny": ["mine"]}}));
+    f.write(
+        &f.managed(),
+        json!({"autoMode": {"allow": ["org"]}, "permissions": {"blockReadsOutsideWorkingDirectories": true}}),
+    );
+    let mut st = f.open(ProjectTrust::Untrusted);
+    // the managed object replaces the section, the keys it does not name too
+    for k in [
+        "autoMode.allow",
+        "autoMode.hard_deny",
+        "autoMode.model",
+        "autoMode.classifyAllShell",
+    ] {
+        assert_eq!(st.entry(k).unwrap().origin, Origin::Managed, "{k}");
+        assert!(st.read_only_reason(k).is_some(), "{k}");
+    }
+    assert_eq!(st.entry("autoMode.hard_deny").unwrap().value, Value::Null);
+    assert!(matches!(
+        st.edit_list("autoMode.allow", &add("x"), true),
+        Err(SetError::Locked { .. })
+    ));
+    assert!(matches!(
+        st.set_confirmed(
+            "permissions.blockReadsOutsideWorkingDirectories",
+            json!(false)
+        ),
+        Err(SetError::Locked { .. })
+    ));
 }

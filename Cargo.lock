@@ -7916,6 +7916,7 @@ dependencies = [
  "synthesis-config",
  "synthesis-harness",
  "synthesis-mcp",
+ "synthesis-permissions",
  "synthesis-settings",
  "tempfile",
 ]

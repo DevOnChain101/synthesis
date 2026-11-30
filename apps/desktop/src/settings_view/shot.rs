@@ -3,6 +3,7 @@
 //! TUI sample) with the Settings popup over it, offscreen, on a throwaway `SYNT_HOME` (never `~/.synt`), and
 //! writes a few user values so origins, reset links and the restart badge show. `--opacity` paints the window
 //! over coloured stripes (the desktop behind a real window) so the translucency can be seen.
+//! `--rule TEXT` asks to add TEXT as an allow rule (its confirmation is shown).
 //! `--key masked|revealed|typed|consent` shows the provider editor with a FAKE saved key (a file of the
 //! throwaway home; the computer's credential store is never touched).
 
@@ -32,6 +33,8 @@ pub struct Args {
     opacity: Option<u8>,
     /// The state of the key field to show.
     key: Option<String>,
+    /// An allow rule whose confirmation is open.
+    rule: Option<String>,
 }
 
 /// `None` unless `--view settings` is given with `--shot`.
@@ -59,6 +62,7 @@ pub fn parse(args: &[String]) -> Option<Args> {
         tab: val("--tab").cloned(),
         opacity: val("--opacity").and_then(|s| s.parse().ok()),
         key: val("--key").cloned(),
+        rule: val("--rule").cloned(),
     })
 }
 
@@ -82,7 +86,11 @@ pub fn render(a: Args) -> Result<(), Err> {
     std::fs::write(ws.join("AGENTS.md"), "rules")?;
     std::fs::write(
         home.join("settings.json"),
-        r#"{"synt":{"pricing":{"omniroute/m":{"input_per_mtok":1.5,"output_per_mtok":6}}}}"#,
+        r#"{"synt":{"pricing":{"omniroute/m":{"input_per_mtok":1.5,"output_per_mtok":6}}},"permissions":{"allow":["Bash(cargo test:*)"],"deny":["Read(./secrets/**)"]},"autoMode":{"hard_deny":["$defaults","Never push to main"]}}"#,
+    )?;
+    std::fs::write(
+        tmp.join("managed.json"),
+        r#"{"permissions":{"deny":["Bash(curl:*)"]}}"#,
     )?;
     if a.key.is_some() {
         fake_saved_key(&home)?;
@@ -147,6 +155,15 @@ pub fn render(a: Args) -> Result<(), Err> {
         })
     })?;
     cx.run_until_parked();
+    if let Some(rule) = a.rule.clone() {
+        win.update(&mut cx, |behind, window, cx| {
+            let settings = behind.shell.read(cx).settings().clone();
+            settings.update(cx, |v, cx| {
+                v.apply("permissions.allow", Change::Add(rule), window, cx)
+            });
+        })?;
+        cx.run_until_parked();
+    }
     if let Some(key) = a.key.as_deref() {
         win.update(&mut cx, |behind, window, cx| {
             let settings = behind.shell.read(cx).settings().clone();

@@ -26,7 +26,7 @@ use synthesis_app::provider_cfg::{Confirm, Draft as ProviderDraft, url_warning};
 use synthesis_cli_ui_render::theme as t;
 use synthesis_config::Protocol;
 use synthesis_config::secrets::{api_key_name, header_name, reference};
-use synthesis_settings_ui::{Kind, Origin, Section};
+use synthesis_settings_ui::{Kind, ListItem, Origin, Section};
 
 use crate::theme::hsla;
 use crate::tui_view::layout::Hidden;
@@ -305,6 +305,32 @@ const MCP_LABELS: [(&str, &str); 5] = [
     ("Header (optional)", "Authorization: Bearer ${DOCS_TOKEN}"),
 ];
 
+/// The tool buttons under a rule input: label and the tool name a rule gets.
+const RULE_TOOLS: [(&str, &str); 5] = [
+    ("Bash", "Bash"),
+    ("Read", "Read"),
+    ("Edit (writes too)", "Edit"),
+    ("WebFetch", "WebFetch"),
+    ("MCP server", "mcp__"),
+];
+
+/// `typed` (a pattern, or a rule of another tool) as a rule of `tool`.
+fn rule_for(tool: &str, typed: &str) -> String {
+    let typed = typed.trim();
+    let pattern = typed
+        .split_once('(')
+        .and_then(|(_, p)| p.strip_suffix(')'))
+        .unwrap_or(typed);
+    match tool {
+        "mcp__" => {
+            let name = pattern.trim_start_matches("mcp__").trim_end_matches("__*");
+            format!("mcp__{name}__*")
+        }
+        "WebFetch" => format!("WebFetch(domain:{})", pattern.trim_start_matches("domain:")),
+        _ => format!("{tool}({pattern})"),
+    }
+}
+
 const PROV_LABELS: [(&str, &str); 3] = [
     ("Name", "my-gateway"),
     ("Base URL", "https://llm.example.com/v1"),
@@ -374,12 +400,18 @@ impl SettingsView {
                     ));
                     sliders.insert(f.key.clone(), st);
                 }
-                if f.sensitive() && !matches!(f.edit, synthesis_settings_ui::Edit::Confirm(_)) {
+                if matches!(f.edit, synthesis_settings_ui::Edit::No(_)) {
                     continue;
                 }
                 let (placeholder, number) = match f.kind {
+                    Kind::Text if f.key == "autoMode.model" => ("provider/model", true),
                     Kind::Int { .. } | Kind::Float { .. } => ("unset", true),
                     Kind::Text => ("default distro", true),
+                    Kind::List(ListItem::Rule { .. }) => (
+                        "Tool(pattern), for example Bash(npm run test:*), then Enter",
+                        false,
+                    ),
+                    Kind::List(ListItem::Directory) => ("/absolute/folder, then Enter", false),
                     Kind::List(_) => ("add an item, Enter", false),
                     _ => continue,
                 };
@@ -773,6 +805,13 @@ impl SettingsView {
     fn confirm(&mut self, yes: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(m) = &mut self.model else { return };
         let key = m.pending.as_ref().map(|p| p.key.clone());
+        // a confirmed addition empties its input, like one that needs no question
+        let added = m.pending.as_ref().is_some_and(|p| {
+            matches!(
+                &p.action,
+                model::Action::List(synthesis_settings_ui::ListEdit::Add(_))
+            )
+        });
         if !yes {
             m.cancel();
         } else if let Some(key) = key {
@@ -780,7 +819,7 @@ impl SettingsView {
             if key == model::PRICING && out == Outcome::Saved {
                 self.price_saved(window, cx);
             }
-            self.after(&key, out, false, window, cx);
+            self.after(&key, out, added, window, cx);
             return;
         }
         cx.notify();
@@ -1283,6 +1322,18 @@ impl SettingsView {
                 }
                 ctl = ctl.child(seg);
             }
+            // a model name needs the width of the row
+            Control::Number { .. } if key == "autoMode.model" => {
+                if let Some(inp) = self.inputs.get(&key) {
+                    let sel = format!("ctl-{key}");
+                    below.push(
+                        div()
+                            .debug_selector(move || sel.clone())
+                            .child(Input::new(inp).disabled(locked))
+                            .into_any_element(),
+                    );
+                }
+            }
             Control::Number { range, .. } => {
                 if let Some(inp) = self.inputs.get(&key) {
                     ctl = ctl.child(small(range.clone(), t::MUTED)).child(
@@ -1312,6 +1363,7 @@ impl SettingsView {
                         .border_1()
                         .border_color(hsla(t::BORDER))
                         .text_size(px(11.5))
+                        .text_color(hsla(t::TEXT_STRONG))
                         .child(it.clone());
                     if !locked {
                         chip = chip.child(
@@ -1331,11 +1383,20 @@ impl SettingsView {
                     chips = chips.child(chip);
                 }
                 if items.is_empty() {
-                    chips = chips.child(small("(empty)", t::MUTED));
+                    chips = chips.child(small(r.empty, t::MUTED));
                 }
                 below.push(chips.into_any_element());
+                for (i, (origin, it)) in r.others.iter().enumerate() {
+                    let sel = format!("other-{key}-{i}");
+                    below.push(
+                        small(format!("{it}  (from {origin}, not edited here)"), t::MUTED)
+                            .debug_selector(move || sel.clone())
+                            .into_any_element(),
+                    );
+                }
                 if let (Some(inp), false) = (self.inputs.get(&key), locked) {
                     below.push(Input::new(inp).into_any_element());
+                    below.extend(self.list_helpers(&key, cx));
                 }
             }
             Control::Slider { value, .. } => {
@@ -1526,6 +1587,72 @@ impl SettingsView {
         col.into_any_element()
     }
 
+    /// Under a rule input: the common tools, which wrap what is typed as `Tool(pattern)`. Under the
+    /// folder input: the system's folder picker.
+    fn list_helpers(&self, key: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let kind = self.model.as_ref()?.store.schema.field(key)?.kind;
+        let helper = |id: String, label: &str| {
+            let selector = id.clone();
+            btn(id, label, false)
+                .debug_selector(move || selector.clone())
+                .tab_index(0)
+                .focus_visible(ring)
+        };
+        let mut row = div().flex().flex_wrap().gap(px(6.));
+        match kind {
+            Kind::List(ListItem::Rule { .. }) => {
+                for (i, (label, tool)) in RULE_TOOLS.into_iter().enumerate() {
+                    let k = key.to_string();
+                    row = row.child(helper(format!("tool-{key}-{i}"), label).on_click(
+                        cx.listener(move |this, _: &ClickEvent, w, cx| {
+                            let Some(inp) = this.inputs.get(&k) else {
+                                return;
+                            };
+                            let typed = inp.read(cx).value().to_string();
+                            let text = rule_for(tool, &typed);
+                            inp.update(cx, |s, cx| {
+                                s.set_value(text, w, cx);
+                                s.focus(w, cx);
+                            });
+                        }),
+                    ));
+                }
+            }
+            Kind::List(ListItem::Directory) => {
+                let k = key.to_string();
+                row = row.child(
+                    helper(format!("folder-{key}"), "Choose folder...").on_click(cx.listener(
+                        move |this, _: &ClickEvent, w, cx| this.choose_folder(&k, w, cx),
+                    )),
+                );
+            }
+            _ => return None,
+        }
+        Some(row.into_any_element())
+    }
+
+    /// The system's folder picker; the chosen folder asks like a typed one.
+    fn choose_folder(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        });
+        let key = key.to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.first().and_then(|p| p.to_str()).map(String::from) else {
+                return;
+            };
+            this.update_in(cx, |v, w, cx| v.apply(&key, Change::Add(path), w, cx))
+                .ok();
+        })
+        .detach();
+    }
+
     /// A section heading: small caps and a hairline.
     fn heading(&self, text: &str, first: bool) -> AnyElement {
         div()
@@ -1562,10 +1689,24 @@ impl SettingsView {
                 blocks
             }
             Nav::Mcp => vec![("Servers", self.mcp_block(m, cx))],
-            Nav::Permissions => note(Section::Guards)
-                .map(|n| ("Sandbox and network", vec![n]))
-                .into_iter()
-                .collect(),
+            Nav::Permissions => {
+                // the rows above write this computer's file, which an engine in WSL does not read
+                let wsl = m.providers_in_wsl().then(|| {
+                    (
+                        "WSL",
+                        vec![
+                            small(
+                                "The engine runs in WSL and reads the settings.json inside WSL: the rules and auto mode set here do not apply to its sessions.",
+                                t::WARN,
+                            )
+                            .into_any_element(),
+                        ],
+                    )
+                });
+                wsl.into_iter()
+                    .chain(note(Section::Guards).map(|n| ("Sandbox and network", vec![n])))
+                    .collect()
+            }
             Nav::Instructions => vec![
                 (
                     "Instruction files (AGENTS.md)",
@@ -2503,6 +2644,21 @@ impl SettingsView {
                                 .text_color(hsla(t::WARN))
                                 .child(format!("{}.", p.reason.trim_end_matches('.'))),
                         )
+                        .children(p.detail.clone().map(|d| {
+                            div()
+                                .id("confirm-detail")
+                                .debug_selector(|| "confirm-detail".to_string())
+                                .flex_none()
+                                .max_h(px(140.))
+                                .overflow_y_scroll()
+                                .p(px(8.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(hsla(t::BORDER))
+                                .text_size(px(12.))
+                                .text_color(hsla(t::TEXT_STRONG))
+                                .child(d)
+                        }))
                         .child(small(p.key.clone(), t::MUTED))
                         .child(
                             div()
@@ -2512,11 +2668,13 @@ impl SettingsView {
                                 .child(btn("confirm-no", "Cancel", false).on_click(cx.listener(
                                     |this, _: &ClickEvent, w, cx| this.confirm(false, w, cx),
                                 )))
-                                .child(btn("confirm-yes", "Change it", true).on_click(
-                                    cx.listener(|this, _: &ClickEvent, w, cx| {
-                                        this.confirm(true, w, cx)
-                                    }),
-                                )),
+                                .child(
+                                    btn("confirm-yes", "Change it", true)
+                                        .debug_selector(|| "confirm-yes-button".to_string())
+                                        .on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+                                            this.confirm(true, w, cx)
+                                        })),
+                                ),
                         ),
                 )
                 .into_any_element(),
@@ -3683,6 +3841,61 @@ mod tests {
         v.run_until_parked();
         assert!(v.debug_bounds("confirm").is_none());
         assert!(!dir.path().join("home/settings.json").exists());
+    }
+
+    #[gpui::test]
+    fn an_allow_rule_is_built_by_a_tool_button_and_saved_only_after_the_dialog(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::apply(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let c = cfg(dir.path());
+        let file = c.home.join("settings.json");
+        let (ent, v) = cx.add_window_view(|window, cx| SettingsView::new(window, cx, Ok(c), 0.));
+        v.simulate_resize(size(px(1000.), px(900.)));
+        click(v, "nav-Permissions");
+        v.update(|window, cx| {
+            ent.update(cx, |s, cx| {
+                s.inputs["permissions.allow"]
+                    .update(cx, |i, cx| i.set_value("npm test", window, cx))
+            })
+        });
+        v.run_until_parked();
+        click(v, "tool-permissions.allow-0");
+        let typed = ent.read_with(v, |s, cx| {
+            s.inputs["permissions.allow"].read(cx).value().to_string()
+        });
+        assert_eq!(typed, "Bash(npm test)");
+        v.simulate_keystrokes("enter");
+        v.run_until_parked();
+        assert!(v.debug_bounds("confirm-detail").is_some());
+        assert!(!file.exists(), "nothing is written before the answer");
+        click(v, "confirm-yes-button");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("Bash(npm test)"), "{text}");
+        ent.read_with(v, |s, cx| {
+            assert_eq!(s.inputs["permissions.allow"].read(cx).value(), "")
+        });
+    }
+
+    #[test]
+    fn a_tool_button_wraps_what_is_typed() {
+        for (tool, typed, rule) in [
+            ("Bash", "", "Bash()"),
+            ("Read", "Bash(./src/**)", "Read(./src/**)"),
+            (
+                "WebFetch",
+                "domain:example.com",
+                "WebFetch(domain:example.com)",
+            ),
+            ("mcp__", "mcp__github__*", "mcp__github__*"),
+            ("mcp__", "github", "mcp__github__*"),
+        ] {
+            assert_eq!(rule_for(tool, typed), rule);
+        }
     }
 
     #[gpui::test]
