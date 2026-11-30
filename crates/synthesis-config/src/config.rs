@@ -172,16 +172,26 @@ pub fn load_state(synthesis_home: &Path) -> State {
 /// Records (`Some`) or clears (`None`) `effort` in `state.json`, keeping its other keys.
 /// A malformed file is replaced: it already reads as the empty state.
 pub fn save_effort(synthesis_home: &Path, effort: Option<&str>) -> std::io::Result<()> {
+    save_state(synthesis_home, "effort", effort)
+}
+
+/// Removes the model `state.json` holds, so the one of `synt.json` is used again; the other keys
+/// stay.
+pub fn clear_state_model(synthesis_home: &Path) -> std::io::Result<()> {
+    save_state(synthesis_home, "model", None)
+}
+
+fn save_state(synthesis_home: &Path, key: &str, value: Option<&str>) -> std::io::Result<()> {
     let path = synthesis_home.join("state.json");
     let mut v: Value = std::fs::read(&path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| serde_json::json!({}));
-    match effort {
-        Some(e) => v["effort"] = e.into(),
+    match value {
+        Some(e) => v[key] = e.into(),
         None => {
-            v.as_object_mut().map(|o| o.remove("effort"));
+            v.as_object_mut().map(|o| o.remove(key));
         }
     }
     std::fs::create_dir_all(synthesis_home)?;
@@ -298,6 +308,7 @@ fn load_config_file(
         "projects",
         "claude",
         "fallback",
+        "fallbackReprobeMinutes",
     ]
     .iter()
     .filter_map(|k| raw.get(*k).map(|v| (k.to_string(), v.clone())))

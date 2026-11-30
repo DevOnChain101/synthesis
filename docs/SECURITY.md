@@ -63,7 +63,20 @@ unconfined command can run `synt` (for example `synt models --refresh`) with a p
 from the request (loopback base URLs skip the proxy). Against all of these only the sandbox, which hides the saved-key files,
 stands; without it (`--sandbox off`, unsandboxed `!`, hooks, MCP servers) nothing here does.
 
-**Masking.** Every saved key (index entries and the user config's references) is registered with the session redactor at session
+**Header values and import.** A header value pasted in Settings is a saved key like any other (`{secret:provider/<id>/header/<Name>}`,
+same binding, store, masking and deletion with its provider). "Save into secure storage" copies a key from an environment
+variable, a file the form would accept, or `auth.json`, only on the person's click on a dialog that names the source and the
+destination host; it re-checks both before it reads, writes the store before `synt.json`, and never changes or deletes the
+source (the person should). It exists only in the desktop process: no protocol method, tool or engine can call it. A file is
+read at the resolved path the dialog named and refused if the path resolves elsewhere. `ANTHROPIC_*`, `OPENAI_*`, `CLAUDE_*`
+and `CODEX_*` variables are not imported, and `{file:}` may not name `~/.claude/.credentials.json`, `~/.claude.json` or
+`~/.codex/auth.json`. A value under 8 characters is not saved (it could not be masked).
+
+**Opening files from Settings.** "Open" is offered only for a regular, non-executable `.md` / `.json` file that is not a link
+(checked again at the click); anything else is only revealed in the file manager, so a repository's `AGENTS.md` cannot start a
+program.
+
+**Masking.** Every saved key and header value (index entries and the user config's references) is registered with the session redactor at session
 start and again when a key is saved while the session runs, so a command that prints any of them returns `[REDACTED:secret]` to
 the model. A key that cannot be read at that moment is named in a warning and only the built-in patterns apply to it. Not covered:
 keys under 8 characters, a value transformed before printing, and text already sent before the key was saved.

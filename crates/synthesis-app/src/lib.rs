@@ -54,6 +54,7 @@ pub mod mcpinput;
 pub mod memcmd;
 pub mod memory;
 mod memtools;
+pub mod model_cfg;
 pub mod models;
 pub mod notify;
 pub mod orch_endpoint;

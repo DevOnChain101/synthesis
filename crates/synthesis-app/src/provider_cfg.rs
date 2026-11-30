@@ -8,7 +8,8 @@ use std::path::Path;
 
 use serde_json::{Map, Value, json};
 use synthesis_config::secrets::{
-    Backend, Binding, SecretText, Secrets, SetError, api_key_name, reference, valid_name,
+    Backend, Binding, SecretText, Secrets, SetError, api_key_name, header_name, reference,
+    valid_name,
 };
 use synthesis_config::{
     EFFORT_LEVELS, Protocol, SCHEMA_V1, looks_like_key, secret_name, validate_versioned_config,
@@ -42,6 +43,9 @@ pub struct Draft {
     pub models: String,
     /// The [`Confirm::token`] the person accepted for this exact form (kept nowhere else).
     pub confirmed: String,
+    /// `authHeader`: `bearer`, `x-api-key`, `auto` (removed: the client decides) or empty (left
+    /// as the file has it).
+    pub auth_header: String,
 }
 
 /// A configured provider as the list shows it (no secret; a URL without userinfo or query).
@@ -106,10 +110,10 @@ pub fn binding_of(id: &str, protocol: Protocol, base_url: &str) -> Result<Bindin
     Ok(Binding::provider(id, &url, protocol.as_str()))
 }
 
-/// `secret.set` of the engine's owner channel: only for a provider's own `apiKey`, bound to the
-/// address of the form it comes with, and only when that form can then be saved (`editing` as for
-/// [`save`]): a refused form stores nothing, so it never destroys the key saved before. Called only
-/// for an explicit Save in the desktop Settings.
+/// `secret.set` of the engine's owner channel: only for a provider's own `apiKey` or one of its
+/// header values, bound to the address of the form it comes with, and only when that form can then
+/// be saved (`editing` as for [`save`]): a refused form stores nothing, so it never destroys the
+/// key saved before. Called only for an explicit Save in the desktop Settings.
 #[allow(clippy::too_many_arguments)]
 pub fn set_secret(
     ctx: &Ctx<'_>,
@@ -123,10 +127,30 @@ pub fn set_secret(
 ) -> Result<Backend, SetError> {
     let id = d.id.trim();
     let expected = binding_of(id, d.protocol, &d.base_url).map_err(SetError::Failed)?;
-    if *bind != expected || name != api_key_name(id) || d.api_key.trim() != reference(name) {
+    let referred = if name == api_key_name(id) {
+        d.api_key.trim() == reference(name)
+    } else {
+        !BUILTIN_IDS.contains(&id)
+            && d.headers.lines().any(|l| {
+                l.split_once(':').is_some_and(|(h, v)| {
+                    name == header_name(id, h.trim()) && v.trim() == reference(name)
+                })
+            })
+    };
+    if *bind != expected || !referred {
         return Err(SetError::Failed(
-            "a saved key is the apiKey of one provider at its own address".into(),
+            "a saved key is the apiKey or a header of one provider at its own address".into(),
         ));
+    }
+    // the other saved values of the form must already fit, or the save after this one would fail
+    // with the new value already in place of the old
+    if !BUILTIN_IDS.contains(&id) {
+        for other in saved_names(&parse_form(d, ctx).map_err(SetError::Failed)?) {
+            if other != name {
+                check_saved(ctx.home, &other, bind)
+                    .map_err(|_| SetError::Failed(remove_first(&other)))?;
+            }
+        }
     }
     let mut root = read(ctx.home).map_err(SetError::Failed)?;
     editor(ctx, d, editing).map_err(SetError::Failed)?(&mut root)
@@ -150,10 +174,13 @@ pub fn delete_secret(home: &Path, secrets: &Secrets, name: &str) -> Result<(), S
                 continue;
             };
             for (_, e) in map.iter_mut() {
-                if let Some(e) = e.as_object_mut()
-                    && e.get("apiKey").and_then(Value::as_str) == Some(gone.as_str())
-                {
+                let Some(e) = e.as_object_mut() else { continue };
+                if e.get("apiKey").and_then(Value::as_str) == Some(gone.as_str()) {
                     e.shift_remove("apiKey");
+                }
+                drop_header_refs(e, &gone);
+                if let Some(o) = e.get_mut("options").and_then(Value::as_object_mut) {
+                    drop_header_refs(o, &gone);
                 }
             }
             // a built-in entry that only held the key
@@ -164,6 +191,27 @@ pub fn delete_secret(home: &Path, secrets: &Secrets, name: &str) -> Result<(), S
         Ok(())
     })
     .map_err(|e| e.to_string())
+}
+
+fn drop_header_refs(o: &mut Map<String, Value>, gone: &str) {
+    if let Some(h) = o.get_mut("headers").and_then(Value::as_object_mut) {
+        h.retain(|_, v| v.as_str() != Some(gone));
+        if h.is_empty() {
+            o.shift_remove("headers");
+        }
+    }
+}
+
+/// The names of the saved values a checked form refers to.
+fn saved_names(p: &Parsed) -> Vec<String> {
+    p.key
+        .iter()
+        .chain(p.headers.iter().map(|(_, r)| r))
+        .filter_map(|r| match r {
+            Ref::Saved(n) => Some(n.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The edit that points a built-in provider at its saved key. Its address is the vendor's: an entry
@@ -215,6 +263,21 @@ fn builtin_editor(id: String, d: &Draft) -> Result<Editor, String> {
         entry.insert("apiKey".into(), json!(reference(&name)));
         validate_versioned_config(root, "synt.json").map_err(|e| no(&e.to_string()))
     }))
+}
+
+/// Why nothing is saved while another saved value of the provider belongs to another address (or is
+/// missing): that one has to be removed first.
+fn remove_first(name: &str) -> String {
+    let (what, button) = match name.split_once("/header/") {
+        Some((_, h)) => (
+            format!("the saved value of header {}", san(h)),
+            "Delete value",
+        ),
+        None => ("the saved API key".into(), "Delete key"),
+    };
+    format!(
+        "A saved value is only sent to the address it was saved for: remove {what} first ({button}), save, then enter it again."
+    )
 }
 
 /// The saved key `name` exists and was saved for `bind` (the index only: no value is read).
@@ -486,7 +549,12 @@ const DENIED_HEADERS: [&str; 12] = [
     "keep-alive",
 ];
 
-fn parse_headers(text: &str, key_set: bool, ctx: &Ctx<'_>) -> Result<Vec<(String, Ref)>, String> {
+fn parse_headers(
+    text: &str,
+    key_set: bool,
+    id: &str,
+    ctx: &Ctx<'_>,
+) -> Result<Vec<(String, Ref)>, String> {
     let mut out: Vec<(String, Ref)> = vec![];
     for (n, line) in text
         .lines()
@@ -511,7 +579,17 @@ fn parse_headers(text: &str, key_set: bool, ctx: &Ctx<'_>) -> Result<Vec<(String
         if out.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
             return Err(format!("{at}: the header is listed twice"));
         }
-        let r = parse_ref(val, ctx).map_err(|e| format!("{at}: {e}"))?;
+        let saved = header_name(id, name);
+        let r = if val.trim() == reference(&saved) {
+            if !valid_name(&saved) {
+                return Err(format!(
+                    "{at}: the header name is too long to save a value for"
+                ));
+            }
+            Ref::Saved(saved)
+        } else {
+            parse_ref(val, ctx).map_err(|e| format!("{at}: {e}"))?
+        };
         out.push((name.to_string(), r));
     }
     if out.len() > MAX_HEADERS {
@@ -625,7 +703,7 @@ fn parse_form(d: &Draft, ctx: &Ctx<'_>) -> Result<Parsed, String> {
     validate_id(d.id.trim())?;
     let url = validate_base_url(&d.base_url)?;
     let key_set = !d.api_key.trim().is_empty();
-    let headers = parse_headers(&d.headers, key_set, ctx)?;
+    let headers = parse_headers(&d.headers, key_set, d.id.trim(), ctx)?;
     let saved = api_key_name(d.id.trim());
     let key = if d.api_key.trim() == reference(&saved) {
         Some(Ref::Saved(saved))
@@ -982,6 +1060,11 @@ pub fn draft_of(home: &Path, id: &str) -> Result<Draft, String> {
         headers: san(&headers),
         models: san(&models),
         confirmed: String::new(),
+        auth_header: eff(e, "authHeader")
+            .and_then(Value::as_str)
+            .filter(|h| matches!(*h, "bearer" | "x-api-key"))
+            .unwrap_or_default()
+            .into(),
     })
 }
 
@@ -1013,9 +1096,21 @@ fn check(ctx: &Ctx<'_>, d: &Draft) -> Result<Parsed, String> {
 pub fn save(ctx: &Ctx<'_>, d: &Draft, editing: bool) -> Result<(), String> {
     let edit = editor(ctx, d, editing)?;
     let id = d.id.trim();
-    let name = api_key_name(id);
-    if d.api_key.trim() == reference(&name) {
-        check_saved(ctx.home, &name, &binding_of(id, d.protocol, &d.base_url)?)?;
+    let saved = if BUILTIN_IDS.contains(&id) {
+        vec![api_key_name(id)]
+    } else {
+        saved_names(&parse_form(d, ctx)?)
+    };
+    if !saved.is_empty() {
+        let bind = binding_of(id, d.protocol, &d.base_url)?;
+        for name in saved {
+            check_saved(ctx.home, &name, &bind).map_err(|e| {
+                // a header value saved for the old address can only be removed and entered again
+                let stale =
+                    name != api_key_name(id) && Secrets::open(ctx.home).entry(&name).is_some();
+                if stale { remove_first(&name) } else { e }
+            })?;
+        }
     }
     synthesis_settings::edit_json_atomic(&path_of(ctx.home), "synt.json", edit)
         .map_err(|e| e.to_string())
@@ -1031,6 +1126,10 @@ fn editor(ctx: &Ctx<'_>, d: &Draft, editing: bool) -> Result<Editor, String> {
         return builtin_editor(id, d);
     }
     let p = check(ctx, d)?;
+    let auth_header = match d.auth_header.as_str() {
+        h @ ("" | "auto" | "bearer" | "x-api-key") => h.to_string(),
+        _ => return Err("auth header: bearer, x-api-key or automatic".into()),
+    };
     let protocol = d.protocol;
     let url = p.url;
     let key = p.key.map(|r| r.render());
@@ -1091,6 +1190,16 @@ fn editor(ctx: &Ctx<'_>, d: &Draft, editing: bool) -> Result<Editor, String> {
         }
         entry.insert("type".into(), json!(protocol.as_str()));
         entry.insert("baseURL".into(), json!(url));
+        if !auth_header.is_empty() {
+            let set = (auth_header != "auto").then(|| json!(auth_header));
+            set_or_drop(entry, "authHeader", set);
+            if let Some(Value::Object(o)) = entry.get_mut("options") {
+                o.shift_remove("authHeader");
+                if o.is_empty() {
+                    entry.shift_remove("options");
+                }
+            }
+        }
         // a top-level apiKey wins over options.apiKey in the loader; no key = explicit "none"
         entry.insert(
             "apiKey".into(),
@@ -1163,13 +1272,17 @@ fn put_unless_empty(o: &mut Map<String, Value>, k: &str, v: Map<String, Value>) 
     }
 }
 
-/// [`remove`], then the saved key of that provider.
+/// [`remove`], then every saved value (key and headers) of that provider.
 pub fn remove_with_key(home: &Path, secrets: &Secrets, id: &str) -> Result<(), String> {
     remove(home, id)?;
-    secrets
-        .delete(&api_key_name(id))
-        .map(drop)
-        .map_err(|e| format!("the provider was removed, but its saved key was not deleted: {e}"))
+    let no =
+        |e: String| format!("the provider was removed, but its saved key was not deleted: {e}");
+    let prefix = format!("provider/{id}/");
+    let mine = secrets.entries().map_err(no)?;
+    for name in mine.keys().filter(|n| n.starts_with(&prefix)) {
+        secrets.delete(name).map_err(no)?;
+    }
+    Ok(())
 }
 
 /// Removes `providers.<id>` (or `provider.<id>`) and nothing else.
@@ -1185,6 +1298,9 @@ pub fn remove(home: &Path, id: &str) -> Result<(), String> {
     })
     .map_err(|e| e.to_string())
 }
+
+mod import;
+pub use import::{Import, import_key, import_plan};
 
 #[cfg(test)]
 mod tests {
@@ -1468,7 +1584,7 @@ mod tests {
             user_home: &u,
             env: &Env::default(),
         };
-        let ok = parse_headers("X-Org: SYNT_ORG_ID\n\nX-Tok: ~/t", false, &c).unwrap();
+        let ok = parse_headers("X-Org: SYNT_ORG_ID\n\nX-Tok: ~/t", false, "acme", &c).unwrap();
         assert_eq!(ok[0].1.render(), "{env:SYNT_ORG_ID}");
         assert_eq!(ok[1].1.render(), "{file:~/t}");
         for bad in [
@@ -1486,12 +1602,12 @@ mod tests {
             "no colon",
             "Bad Name: SYNT_A_B",
         ] {
-            let e = parse_headers(bad, false, &c).unwrap_err();
+            let e = parse_headers(bad, false, "acme", &c).unwrap_err();
             assert!(!e.contains("abcdefghij"), "{bad}: {e}");
         }
         // x-api-key duplicates the key header only when a key is set
-        assert!(parse_headers("X-Api-Key: SYNT_A_B", true, &c).is_err());
-        assert!(parse_headers("X-Api-Key: SYNT_A_B", false, &c).is_ok());
+        assert!(parse_headers("X-Api-Key: SYNT_A_B", true, "acme", &c).is_err());
+        assert!(parse_headers("X-Api-Key: SYNT_A_B", false, "acme", &c).is_ok());
     }
 
     #[test]
@@ -2018,5 +2134,114 @@ mod tests {
         );
         let shown = format!("{:?}{:?}", entries(&h).unwrap(), draft_of(&h, "x").unwrap());
         assert!(!shown.contains("abcdefghij"), "{shown}");
+    }
+
+    #[test]
+    fn header_secrets_are_stored_bound_referred_and_removed_with_their_provider() {
+        let t = tempfile::tempdir().unwrap();
+        let (h, u) = dirs(&t);
+        let env = Env::default();
+        let c = Ctx {
+            home: &h,
+            user_home: &u,
+            env: &env,
+        };
+        let s = Secrets::with_store(&h, Err("none".into()));
+        let name = header_name("acme", "X-Gate");
+        let bind = binding_of("acme", Protocol::OpenAi, "https://llm.example.com/v1").unwrap();
+        let value = SecretText::new("fake-header-value-000000");
+        let mut f = d("acme");
+        f.api_key = String::new();
+        f.headers = format!("X-Gate: {}", reference(&name));
+        f.auth_header = "x-api-key".into();
+        // a reference without a saved value is not written
+        assert_eq!(save(&c, &f, false).unwrap_err(), ENTER_AGAIN);
+        set_secret(&c, &s, &f, false, &name, &value, &bind, true).unwrap();
+        save(&c, &f, false).unwrap();
+        let w = file(&h);
+        assert_eq!(
+            w["providers"]["acme"]["headers"]["X-Gate"],
+            reference(&name)
+        );
+        assert_eq!(w["providers"]["acme"]["authHeader"], "x-api-key");
+        assert!(!w.to_string().contains(value.expose()));
+        assert_eq!(draft_of(&h, "acme").unwrap().auth_header, "x-api-key");
+        // a name that is not a header of this form, or another provider's, stores nothing
+        for bad in [
+            header_name("acme", "X-Other"),
+            header_name("other", "X-Gate"),
+        ] {
+            assert!(set_secret(&c, &s, &f, true, &bad, &value, &bind, true).is_err());
+        }
+        // a new address while the header value is bound to the old one: the key is refused too
+        let mut moved = f.clone();
+        moved.base_url = "https://else.example.com/v1".into();
+        moved.api_key = reference(&api_key_name("acme"));
+        let other = binding_of("acme", Protocol::OpenAi, &moved.base_url).unwrap();
+        let k = api_key_name("acme");
+        assert!(set_secret(&c, &s, &moved, true, &k, &value, &other, true).is_err());
+        assert_eq!(s.entries().unwrap().len(), 1);
+        assert_eq!(save(&c, &moved, true).unwrap_err(), ENTER_AGAIN);
+        // an invalid auth header names the field
+        let mut bad = f.clone();
+        bad.auth_header = "basic".into();
+        assert!(save(&c, &bad, true).unwrap_err().starts_with("auth header"));
+        // delete takes the reference away; removing the provider takes every saved value
+        delete_secret(&h, &s, &name).unwrap();
+        assert!(file(&h)["providers"]["acme"].get("headers").is_none());
+        set_secret(&c, &s, &f, true, &name, &value, &bind, true).unwrap();
+        save(&c, &f, true).unwrap();
+        remove_with_key(&h, &s, "acme").unwrap();
+        assert!(s.entries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn after_an_address_change_the_error_says_to_remove_the_other_value_first() {
+        let t = tempfile::tempdir().unwrap();
+        let (h, u) = dirs(&t);
+        let env = Env::default();
+        let c = Ctx {
+            home: &h,
+            user_home: &u,
+            env: &env,
+        };
+        let s = Secrets::with_store(&h, Err("none".into()));
+        let (key, header) = (api_key_name("acme"), header_name("acme", "X-Gate"));
+        let at = |url: &str| binding_of("acme", Protocol::OpenAi, url).unwrap();
+        let old = at("https://llm.example.com/v1");
+        let value = SecretText::new("fake-value-0000000000");
+        let mut f = d("acme");
+        f.api_key = reference(&key);
+        set_secret(&c, &s, &f, false, &key, &value, &old, true).unwrap();
+        save(&c, &f, false).unwrap();
+        f.headers = format!("X-Gate: {}", reference(&header));
+        set_secret(&c, &s, &f, true, &header, &value, &old, true).unwrap();
+        save(&c, &f, true).unwrap();
+        f.base_url = "https://else.example.com/v1".into();
+        let new = at(&f.base_url);
+        for (name, other, button) in [
+            (&key, "header X-Gate", "Delete value"),
+            (&header, "the saved API key", "Delete key"),
+        ] {
+            let Err(SetError::Failed(why)) = set_secret(&c, &s, &f, true, name, &value, &new, true)
+            else {
+                panic!("{name}: saved");
+            };
+            assert!(why.contains(other) && why.contains(button), "{why}");
+        }
+        // nothing was replaced
+        assert!(s.read(&key, &old).is_ok() && s.read(&header, &old).is_ok());
+        // a value too short to be masked is not saved
+        let short = SecretText::new("abc1234");
+        f.base_url = "https://llm.example.com/v1".into();
+        let Err(SetError::Failed(why)) = set_secret(&c, &s, &f, true, &key, &short, &old, true)
+        else {
+            panic!("a short value was saved");
+        };
+        assert!(
+            why.contains("shorter than 8") && !why.contains("abc1234"),
+            "{why}"
+        );
+        assert_eq!(s.read(&key, &old).unwrap().0.expose(), value.expose());
     }
 }

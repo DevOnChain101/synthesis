@@ -77,9 +77,13 @@ pub fn render(a: Args) -> Result<(), Err> {
     ]);
     std::fs::write(
         home.join("synt.json"),
-        r#"{"$schema":"SCHEMA","providers":{"omniroute":{"type":"openai","baseURL":"http://localhost:20128/v1","apiKey":"{env:OMNIROUTE_API_KEY}","models":["m"]},"other":{"type":"openai","baseURL":"http://localhost:1/v1","apiKey":"{env:OTHER_API_KEY}","models":["m"]}}}"#.replace("SCHEMA", synthesis_config::SCHEMA_V1),
+        r#"{"$schema":"SCHEMA","model":"omniroute/m","aliases":{"sonnet":"omniroute/m"},"fallback":["other/m","omniroute/m"],"providers":{"omniroute":{"type":"openai","baseURL":"http://localhost:20128/v1","apiKey":"{env:OMNIROUTE_API_KEY}","models":["m"]},"other":{"type":"openai","baseURL":"http://localhost:1/v1","apiKey":"{env:OTHER_API_KEY}","models":["m"]}}}"#.replace("SCHEMA", synthesis_config::SCHEMA_V1),
     )?;
     std::fs::write(ws.join("AGENTS.md"), "rules")?;
+    std::fs::write(
+        home.join("settings.json"),
+        r#"{"synt":{"pricing":{"omniroute/m":{"input_per_mtok":1.5,"output_per_mtok":6}}}}"#,
+    )?;
     if a.key.is_some() {
         fake_saved_key(&home)?;
     }
@@ -301,9 +305,7 @@ impl SettingsView {
                 m.filter = search.into();
             }
         }
-        if let Some(t) =
-            tab.and_then(|t| super::TABS.into_iter().find(|s| super::tab_label(*s) == t))
-        {
+        if let Some(t) = tab.and_then(|t| super::NAV.into_iter().find(|n| n.label() == t)) {
             self.tab = t;
         }
         self.scroll.set_offset(gpui::point(px(0.), px(-scroll)));

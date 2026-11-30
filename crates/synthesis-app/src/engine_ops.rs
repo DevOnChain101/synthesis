@@ -617,6 +617,7 @@ fn draft_of_form(f: crate::proto::ProviderForm) -> Result<crate::provider_cfg::D
         headers: f.headers,
         models: f.models,
         confirmed: f.confirmed,
+        auth_header: f.auth_header,
     })
 }
 
@@ -629,6 +630,7 @@ fn form_of_draft(d: crate::provider_cfg::Draft) -> crate::proto::ProviderForm {
         headers: clean(&d.headers),
         models: clean(&d.models),
         confirmed: String::new(),
+        auth_header: clean(&d.auth_header),
     }
 }
 
