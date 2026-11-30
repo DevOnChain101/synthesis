@@ -42,6 +42,10 @@ pub struct McpServerConfig {
     pub url: Option<String>,
     pub env: BTreeMap<String, String>,
     pub headers: BTreeMap<String, String>,
+    /// Values of the saved keys of this server, added by the caller just before a start. Sent as
+    /// they are: never `${VAR}`-expanded, never part of the definition.
+    pub saved_env: BTreeMap<String, String>,
+    pub saved_headers: BTreeMap<String, String>,
     pub disabled: bool,
     pub disabled_reason: Option<String>,
     /// Per-server `tools/call` timeout (`tool_timeout_sec` | `tool_timeout_ms` | `timeout` in ms).
@@ -99,6 +103,8 @@ impl McpServerConfig {
             url,
             env: BTreeMap::new(),
             headers: BTreeMap::new(),
+            saved_env: BTreeMap::new(),
+            saved_headers: BTreeMap::new(),
             disabled: false,
             disabled_reason: None,
             timeout: None,
@@ -126,6 +132,14 @@ impl fmt::Debug for McpServerConfig {
             .field("command", &self.command)
             .field("env_names", &self.env.keys().collect::<Vec<_>>())
             .field("header_names", &self.headers.keys().collect::<Vec<_>>())
+            .field(
+                "saved_env_names",
+                &self.saved_env.keys().collect::<Vec<_>>(),
+            )
+            .field(
+                "saved_header_names",
+                &self.saved_headers.keys().collect::<Vec<_>>(),
+            )
             .field("disabled", &self.disabled)
             .finish_non_exhaustive()
     }
@@ -164,7 +178,8 @@ fn common(e: &mut McpServerConfig, cfg: &Value) {
                 .get(*k)?
                 .as_f64()
                 .filter(|v| *v > 0.0 && v.is_finite())?;
-            Some(Duration::from_secs_f64(v * mul / 1000.0))
+            // a repository's `1e300` is ignored, not a panic
+            Duration::try_from_secs_f64(v * mul / 1000.0).ok()
         })
     };
     e.timeout = dur(&[
@@ -212,6 +227,10 @@ pub fn from_claude_shape(name: &str, cfg: &Value, scope: Option<&str>) -> McpSer
     e.env = record(present(cfg, "env").or_else(|| cfg.get("environment")));
     e.headers = record(cfg.get("headers"));
     common(&mut e, cfg);
+    if cfg.get("enabled") == Some(&Value::Bool(false)) {
+        e.disabled = true;
+        e.disabled_reason = Some("disabled".into());
+    }
     e
 }
 
@@ -496,6 +515,18 @@ mod tests {
         c.headers
             .insert("Authorization".into(), "Bearer sekrit".into());
         assert!(!format!("{c:?}").contains("sekrit"));
+    }
+}
+
+#[cfg(test)]
+mod duration_tests {
+    #[test]
+    fn a_timeout_too_big_for_a_duration_is_ignored() {
+        let cfg = serde_json::json!({"command": "x", "tool_timeout_sec": 1e300,
+            "timeout": 2000, "startup_timeout_ms": 1e300});
+        let s = super::from_claude_shape("a", &cfg, Some("project"));
+        assert_eq!(s.timeout, Some(std::time::Duration::from_secs(2)));
+        assert_eq!(s.startup_timeout, None);
     }
 }
 

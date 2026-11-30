@@ -82,6 +82,14 @@ pub enum ListItem {
     Text,
     /// A valid MCP server name.
     ServerName,
+    /// A permission rule `Tool(pattern)`; `allow`: it grants.
+    Rule { allow: bool },
+    /// An existing folder, by its absolute path.
+    Directory,
+    /// The name of an environment variable.
+    EnvName,
+    /// `NAME@HASH`: an approval bound to one definition of a project MCP server.
+    Approval,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -109,6 +117,8 @@ pub enum Kind {
     /// `synt.pricing`: `{"<provider/model>" or "<model>": {input_per_mtok, output_per_mtok, ...}}`.
     Prices,
 }
+
+const AUTO_CONFIRM: &str = "this changes what auto mode approves without asking you";
 
 /// Which files the loader reads the key from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +159,8 @@ pub struct Field {
     /// A running session keeps the old value until it is restarted.
     pub restart: bool,
     pub edit: Edit,
+    /// Lists: why removing an entry needs a confirmation (adding follows `edit`).
+    pub confirm_remove: Option<&'static str>,
     /// Heading of the card the field sits in, inside its section's tab (see [`group_of`]).
     pub group: &'static str,
 }
@@ -165,6 +177,7 @@ impl Field {
             scope: Scope::UserOnly,
             restart: true,
             edit: Edit::Yes,
+            confirm_remove: None,
             group: "",
         }
     }
@@ -188,9 +201,35 @@ impl Field {
         self.edit = e;
         self
     }
+    fn removing(mut self, why: &'static str) -> Self {
+        self.confirm_remove = Some(why);
+        self
+    }
     /// A value the UI shows but never writes.
     fn shown(self, why: &'static str) -> Self {
         self.edit(Edit::No(why))
+    }
+    /// What to tell the person before an entry of this list is added (`add`) or removed.
+    pub fn list_confirm(&self, add: bool) -> Option<&'static str> {
+        match self.edit {
+            Edit::Confirm(why) if add => Some(why),
+            _ if !add => self.confirm_remove,
+            _ => None,
+        }
+    }
+    /// A list every layer adds to: the user file edits its own entries, a managed entry does not
+    /// lock the others.
+    pub fn union(&self) -> bool {
+        matches!(
+            self.key.as_str(),
+            "permissions.allow"
+                | "permissions.deny"
+                | "permissions.ask"
+                | "permissions.additionalDirectories"
+                | "synt.secrets.deny"
+                | "enabledMcpjsonServers"
+                | "disabledMcpjsonServers"
+        )
     }
     /// The security-sensitive keys: anything that can widen what the agent may do or send.
     pub fn sensitive(&self) -> bool {
@@ -261,6 +300,7 @@ impl SettingsSchema {
                 .edit(Edit::Confirm("this lets sandboxed commands READ your Windows drives")),
             Field::new("synt.secrets.deny", Execution, "Extra secret paths", List(ListItem::Text))
                 .scope(Scope::Tighten)
+                .removing("removing a pattern lets the agent read the files it hid")
                 .help("Patterns of files the agent must never read, show or commit, added to the built-in secret names (a project can only add). `*.pfx`, `.env.local`, `secrets/**`, `~/vault/**`, `/abs/path`; `*` within a name, `**` across folders, no `!`. Detection is by path name, not content. The OS sandbox also hides the patterns that name concrete folders or files (`synt doctor` lists the rest)."),
             Field::new("synt.sandbox.network.allowedHosts", Execution, "Hosts for --network hosts", List(ListItem::Text))
                 .scope(Scope::UserManaged)
@@ -309,18 +349,48 @@ impl SettingsSchema {
                 .help("Mode a session starts in. auto and bypassPermissions are never set from settings.")
                 .edit(Edit::Confirm("a mode other than default changes what runs without asking")),
             Field::new("permissions.blockReadsOutsideWorkingDirectories", Guards, "Block reads outside the workspace", Bool)
+                .scope(Scope::UserManaged)
                 .def(json!(false)).help("Refuse file reads outside the working directories.")
                 .edit(Edit::Confirm("turning this off lets the agent read outside the workspace")),
-            Field::new("permissions.allow", Guards, "Allow rules", List(ListItem::Text)).scope(Scope::Layered)
-                .shown("an allow rule grants a tool without asking; add them through the approval prompt (allow always) or by hand"),
-            Field::new("permissions.deny", Guards, "Deny rules", List(ListItem::Text)).scope(Scope::Tighten)
-                .shown("rule syntax is validated by synthesis-permissions, not wired here yet; edit by hand"),
-            Field::new("permissions.ask", Guards, "Ask rules", List(ListItem::Text)).scope(Scope::Tighten)
-                .shown("rule syntax is validated by synthesis-permissions, not wired here yet; edit by hand"),
-            Field::new("permissions.additionalDirectories", Guards, "Additional directories", List(ListItem::Text)).scope(Scope::Layered)
-                .shown("widens the filesystem the agent may touch; edit by hand"),
-            Field::new("autoMode", Guards, "Auto mode classifier", ReadOnly)
-                .shown("steers the classifier that approves without asking; edit settings.json by hand"),
+            Field::new("permissions.allow", Guards, "Allow rules", List(ListItem::Rule { allow: true })).scope(Scope::Layered)
+                .help("Tool calls that run without asking, as Tool(pattern). A deny rule always wins.")
+                .edit(Edit::Confirm("calls matching this rule will run without asking you")),
+            Field::new("permissions.deny", Guards, "Deny rules", List(ListItem::Rule { allow: false })).scope(Scope::Tighten)
+                .help("Tool calls that never run, as Tool(pattern). Managed deny rules cannot be removed or overridden.")
+                .removing("calls this rule blocked will be able to run"),
+            Field::new("permissions.ask", Guards, "Ask rules", List(ListItem::Rule { allow: false })).scope(Scope::Tighten)
+                .help("Tool calls that always ask you first, even when an allow rule or the mode would let them run.")
+                .removing("calls this rule asked about may run without asking"),
+            Field::new("permissions.additionalDirectories", Guards, "Additional directories", List(ListItem::Directory)).scope(Scope::Layered)
+                .help("Folders outside the workspace the agent may work in.")
+                .edit(Edit::Confirm("the agent will be able to read, and with permission change, files in this folder")),
+            Field::new("autoMode.environment", Guards, "Auto mode: environment", List(ListItem::Text)).scope(Scope::UserManaged)
+                .help("What the classifier is told about your environment (trusted repositories, hosts). An entry can make it approve more. With no entry of yours the built-in list is used; $defaults stands for that list, and a list without it replaces it.")
+                .edit(Edit::Confirm(AUTO_CONFIRM))
+                .removing(AUTO_CONFIRM),
+            Field::new("autoMode.allow", Guards, "Auto mode: allow", List(ListItem::Text)).scope(Scope::UserManaged)
+                .help("Exceptions the classifier lets through without asking. With no entry of yours the built-in list is used; $defaults stands for that list, and a list without it replaces it.")
+                .edit(Edit::Confirm(AUTO_CONFIRM))
+                .removing(AUTO_CONFIRM),
+            Field::new("autoMode.soft_deny", Guards, "Auto mode: block unless you asked", List(ListItem::Text)).scope(Scope::UserManaged)
+                .help("Actions blocked unless your message asks for exactly that action. With no entry of yours the built-in list is used; $defaults stands for that list, and a list without it replaces it.")
+                .edit(Edit::Confirm(AUTO_CONFIRM))
+                .removing(AUTO_CONFIRM),
+            Field::new("autoMode.hard_deny", Guards, "Auto mode: always block", List(ListItem::Text)).scope(Scope::UserManaged)
+                .help("Actions blocked whatever you say. With no entry of yours the built-in list is used; $defaults stands for that list, and a list without it replaces it.")
+                .edit(Edit::Confirm(AUTO_CONFIRM))
+                .removing(AUTO_CONFIRM),
+            Field::new("autoMode.classifyAllShell", Guards, "Auto mode: classify every command", Bool).def(json!(false))
+                .scope(Scope::UserManaged)
+                .help("On: in auto mode every shell allow rule is suspended and the classifier judges the command.")
+                .edit(Edit::Confirm(AUTO_CONFIRM)),
+            Field::new("autoMode.useAutoModeDuringPlan", Guards, "Auto mode: also in plan mode", Bool).def(json!(true))
+                .scope(Scope::UserManaged)
+                .help("Plan mode lets the classifier approve commands and outside reads without asking.")
+                .edit(Edit::Confirm(AUTO_CONFIRM)),
+            Field::new("autoMode.model", Guards, "Auto mode: classifier model", Text).scope(Scope::UserManaged)
+                .help("provider/model that judges actions in auto mode. Unset: the small model.")
+                .edit(Edit::Confirm(AUTO_CONFIRM)),
             // ---- HOOKS
             Field::new("hooks", Hooks, "Hooks", ReadOnly).scope(Scope::Layered)
                 .shown("hooks are commands run with your privileges; edit settings.json by hand"),
@@ -330,15 +400,18 @@ impl SettingsSchema {
             // ---- MCP
             Field::new("synt.mcp.toolSearch", Mcp, "MCP tool search", Enum(&["auto", "on", "off"]))
                 .def(json!("auto")).help("auto: defer MCP tool schemas behind ToolSearch once they take 10% of the context. on: always. off: send all."),
-            Field::new("synt.mcp.env_passthrough", Mcp, "Env passthrough to MCP servers", List(ListItem::Text))
-                .shown("names of variables handed to stdio servers, secrets included; edit settings.json by hand"),
-            Field::new("synt.mcp.servers", Mcp, "Read/write tool guard", ReadOnly)
-                .shown("per-server write_tools/read_tools; read_tools weakens the guard, edit by hand"),
-            Field::new("enabledMcpjsonServers", Mcp, "Approved project MCP servers", List(ListItem::ServerName)).scope(Scope::Layered)
-                .shown("approving a project server lets a repository start a process; use --approve-mcp NAME@HASH"),
+            Field::new("synt.mcp.env_passthrough", Mcp, "Env passthrough to MCP servers", List(ListItem::EnvName))
+                .help("Names of your environment variables that `${NAME}` in your own servers may read, secrets included.")
+                .edit(Edit::Confirm("your MCP servers will be able to read this variable, secret or not")),
+            Field::new("synt.mcp.servers", Mcp, "Per-server settings", ReadOnly)
+                .shown("read and write tool lists are edited in each server's editor below"),
+            Field::new("enabledMcpjsonServers", Mcp, "Approved project MCP servers", List(ListItem::Approval)).scope(Scope::UserManaged)
+                .help("Project servers you approved, each as NAME@HASH of the exact definition: any change of it needs a new approval. Approve from the list of project servers below.")
+                .edit(Edit::Confirm("this lets a project start this program or connect to this address")),
             Field::new("enableAllProjectMcpServers", Mcp, "Approve all project MCP servers", Bool).scope(Scope::Layered)
-                .shown("lets any repository start processes; edit by hand"),
+                .shown("Synthesis does not honour it: project servers are approved one by one"),
             Field::new("disabledMcpjsonServers", Mcp, "Disabled MCP servers", List(ListItem::ServerName)).scope(Scope::Tighten)
+                .removing("an approved project server of this name may start again")
                 .help("Project servers that never start (beats every approval)."),
             // ---- SUB-AGENTS
             Field::new("synt.peers", SubAgents, "Peer sessions", ReadOnly)
@@ -571,7 +644,7 @@ pub fn group_of(key: &str, section: Section) -> &'static str {
         Execution if key.starts_with("synt.browser.") => "Browser",
         Execution if key.starts_with("synt.desktop.wsl.") => "WSL",
         Execution => "Compatibility",
-        Guards if key == "autoMode" => "Auto mode",
+        Guards if key.starts_with("autoMode.") => "Auto mode",
         Guards => "Permissions",
         Hooks => "Hooks",
         Mcp if key == "synt.mcp.toolSearch" => "Tool search",
@@ -611,6 +684,11 @@ pub fn validate_kind(kind: Kind, v: &Value) -> Result<(), String> {
                             !s.is_empty() && s.chars().count() <= 1024 && !s.contains('\0')
                         }
                         ListItem::ServerName => synthesis_mcp::valid_server_name(s),
+                        // the two below say why in `validate_item`
+                        ListItem::Rule { .. }
+                        | ListItem::Directory
+                        | ListItem::EnvName
+                        | ListItem::Approval => validate_item(item, s).is_ok(),
                     })
                 })
             });
@@ -633,6 +711,48 @@ pub fn validate_kind(kind: Kind, v: &Value) -> Result<(), String> {
         },
         Kind::ReadOnly => Err("is read-only".into()),
         Kind::Prices => validate_prices(v),
+    }
+}
+
+/// Checks one entry a person adds to a list, with the reason a rule or folder is refused.
+pub(crate) fn validate_item(item: ListItem, s: &str) -> Result<(), String> {
+    // what is saved is what the confirmation showed: nothing invisible or reordering
+    if matches!(item, ListItem::Rule { .. } | ListItem::Directory)
+        && synthesis_harness::sanitize_for_display(s) != s
+    {
+        return Err("it has invisible or control characters".into());
+    }
+    match item {
+        ListItem::EnvName => {
+            let mut c = s.chars();
+            let ok = s.len() <= 200
+                && c.next()
+                    .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
+                && c.all(|x| x.is_ascii_alphanumeric() || x == '_');
+            ok.then_some(())
+                .ok_or_else(|| "not the name of an environment variable".into())
+        }
+        ListItem::Approval => s
+            .split_once('@')
+            .filter(|(n, h)| {
+                synthesis_mcp::valid_server_name(n)
+                    && (24..=64).contains(&h.len())
+                    && h.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            .map(drop)
+            .ok_or_else(|| "an approval is NAME@HASH of one exact definition".into()),
+        ListItem::Rule { allow } => {
+            synthesis_permissions::Permissions::check_rule(s, allow).map_err(String::from)
+        }
+        ListItem::Directory => {
+            let p = std::path::Path::new(s);
+            if p.is_absolute() && p.is_dir() {
+                Ok(())
+            } else {
+                Err("not an existing folder given by its absolute path".into())
+            }
+        }
+        _ => validate_kind(Kind::List(item), &json!([s])),
     }
 }
 

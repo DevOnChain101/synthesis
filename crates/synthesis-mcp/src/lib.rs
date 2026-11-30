@@ -2,6 +2,7 @@
 
 mod config;
 mod guard;
+mod isolate;
 mod manager;
 mod naming;
 mod result;

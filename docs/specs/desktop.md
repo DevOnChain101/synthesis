@@ -471,8 +471,7 @@ appearance and has no backend key (the desktop owns it). The sections below are 
   is not an object is never overwritten, every other key and the key order stay). Checks, in order: known key, edit policy,
   managed lock (`SetError::Locked`), the kind (type, enum, range), a credential-shaped literal, then the loaders' own validators on the
   document about to be written. Errors name the key and never echo a refused secret. Returns the diagnostics after the write.
-- MCP servers are not in the store. Add and remove call `synthesis_app::mcp::{add_server, remove_server}`, the code `synt mcp add|remove`
-  runs (name check, URL/header/env/args credential guards, closed-schema validation, atomic 0600 write); `synt mcp` now calls them too.
+- MCP servers are not in the store: the desktop calls `synthesis_app::mcp_cfg` (the MCP section below), which uses the credential guards of `synt mcp add`.
 - The CLI `/config` still writes `synt.cli` through `persist_user_ui(home, "cli", ..)`; switching it was not zero-risk (it writes the whole subtree and the
   CLI would gain a dependency on this crate). The desktop reads and writes `synt.tui` (the TUI tab's own section; same keys, `UiSettings`).
 
@@ -507,20 +506,20 @@ also set it. Restart: a running session keeps the old value. Editable = the UI m
 | `synt.pricing` | EXECUTION | user file only | yes | no: a table keyed by provider/model; edit settings.json by hand |
 | `env` | EXECUTION | layered (project if trusted) | yes | no: variables for Bash, hooks and verification; secret-shaped names are refused by the loader, edit settings.json by hand |
 | `permissions.defaultMode` | GUARDS | layered (project may tighten) | yes | yes, after confirm: a mode other than default changes what runs without asking |
-| `permissions.blockReadsOutsideWorkingDirectories` | GUARDS | user file only | yes | yes, after confirm: turning this off lets the agent read outside the workspace |
-| `permissions.allow` | GUARDS | layered (project if trusted) | yes | no: an allow rule grants a tool without asking; add them through the approval prompt (allow always) or by hand |
-| `permissions.deny` | GUARDS | layered (project may tighten) | yes | no: rule syntax is validated by synthesis-permissions, not wired here yet; edit by hand |
-| `permissions.ask` | GUARDS | layered (project may tighten) | yes | no: rule syntax is validated by synthesis-permissions, not wired here yet; edit by hand |
-| `permissions.additionalDirectories` | GUARDS | layered (project if trusted) | yes | no: widens the filesystem the agent may touch; edit by hand |
-| `autoMode` | GUARDS | user file only | yes | no: steers the classifier that approves without asking; edit settings.json by hand |
+| `permissions.blockReadsOutsideWorkingDirectories` | GUARDS | user and managed | yes | yes, after confirm: turning this off lets the agent read outside the workspace |
+| `permissions.allow` | GUARDS | layered (project if trusted) | yes | rule editor; adding asks and shows the exact rule |
+| `permissions.deny` | GUARDS | layered (project may tighten) | yes | rule editor; removing asks |
+| `permissions.ask` | GUARDS | layered (project may tighten) | yes | rule editor; removing asks |
+| `permissions.additionalDirectories` | GUARDS | layered (project if trusted) | yes | folder list with the system picker; adding asks and shows the resolved path |
+| `autoMode.{environment,allow,soft_deny,hard_deny,classifyAllShell,useAutoModeDuringPlan,model}` | GUARDS | user and managed (a managed `autoMode` object locks all seven) | yes | yes; every change asks |
 | `hooks` | HOOKS | layered (project if trusted) | yes | no: hooks are commands run with your privileges; edit settings.json by hand |
 | `disableAllHooks` | HOOKS | layered (project if trusted) | yes | yes, after confirm: this also switches off hooks you rely on as safeguards |
 | `synt.mcp.toolSearch` | MCP | user file only | yes | yes |
-| `synt.mcp.env_passthrough` | MCP | user file only | yes | no: names of variables handed to stdio servers, secrets included; edit settings.json by hand |
-| `synt.mcp.servers` | MCP | user file only | yes | no: per-server write_tools/read_tools; read_tools weakens the guard, edit by hand |
-| `enabledMcpjsonServers` | MCP | layered (project if trusted) | yes | no: approving a project server lets a repository start a process; use --approve-mcp NAME@HASH |
-| `enableAllProjectMcpServers` | MCP | layered (project if trusted) | yes | no: lets any repository start processes; edit by hand |
-| `disabledMcpjsonServers` | MCP | layered (project may tighten) | yes | yes |
+| `synt.mcp.env_passthrough` | MCP | user file only | yes | list of variable names; adding asks |
+| `synt.mcp.servers` | MCP | user file only | yes | `read_tools` / `write_tools` edited per server in the MCP editor; weakening asks; the other keys by hand |
+| `enabledMcpjsonServers` | MCP | user and managed | yes | "Approve..." under Project servers (shows the exact definition, saved as `NAME@HASH`); remove to revoke |
+| `enableAllProjectMcpServers` | MCP | layered (project if trusted) | yes | no: the engine does not read it |
+| `disabledMcpjsonServers` | MCP | layered (project may tighten) | yes | yes; removing asks |
 | `synt.peers` | SUB-AGENTS | user file only | yes | no: messaging between sessions (off by default); edit settings.json by hand |
 | `synt.tui.logo` | INTERFACE | user file only | no | yes |
 | `synt.tui.show_thinking` | INTERFACE | user file only | no | yes |
@@ -536,10 +535,27 @@ also set it. Restart: a running session keeps the old value. Editable = the UI m
 | `synt.tui.copy_on_select` | INTERFACE | user file only | no | yes |
 | `synt.tui.panels.{session,mcp,tools,activity,status,tokens,topology,usage}` | INTERFACE | user file only | no | yes |
 
-Why the "no" keys: an `allow` rule, an extra directory, a project MCP approval, `env_passthrough` and `read_tools` widen what the agent
-may do or leak; hooks, verification checks and `autoMode` run or steer commands; browser secrets/profiles/pre-approvals are credential
-adjacent (ADR-011: only `{env:}`/`{file:}` references, written by hand); `deny` and `ask` would be safe to add but their rule syntax is
-validated in `synthesis-permissions`, not wired here yet (follow-up). A managed file that sets a key locks it (`Locked`).
+Why the "no" keys: hooks and verification checks run commands; browser secrets/profiles/pre-approvals are credential adjacent. A
+managed file that sets a key locks it (`Locked`), except the lists every layer adds to (below).
+
+**MCP section** (`settings_view/mcp_ui.rs`, `synthesis_app::mcp_cfg`). Lists the user `synt.json` servers (turn on or off, edit,
+remove with their saved keys), an editor (name, stdio / http / sse, program and one argument per line or URL, plain env or headers,
+saved keys pasted into a masked field, read and write tool lists) and the project's servers with Approve / Revoke. Saving, turning on
+and removing show the exact program and arguments or address (one item a line, environment and headers before arguments; a stdio
+server also its sandbox settings) and wait for a second click that works only once the end was on screen. Editing keeps the keys the
+editor does not show (tool filters, timeouts). Not offered in WSL mode. See
+`settings-ui.md` slice 5 and `SECURITY.md`.
+
+**Permissions section** (`SettingsStore::edit_list`). Lists that every layer adds to (`permissions.allow|deny|ask|additionalDirectories`,
+`synt.secrets.deny`, the two `*McpjsonServers` lists) are edited one entry at a time in the USER file, applied to the file as it is at
+the moment of writing: entries of project, local and managed files are shown under the list with their file and are never copied,
+changed or removed, and a managed entry does not lock the person's own. A rule is checked by `Permissions::check_rule` (well formed;
+a `*` in the tool name only for `mcp__server__*` and `browser_*` in allow rules; patterns only where the matcher reads them;
+`domain:` for WebFetch; no invisible or control characters) and refused with that reason before any question. The question shows the
+exact entry; adding an allow rule or folder (a folder is saved with links resolved), removing a deny, ask or secret-path entry, every
+auto mode change and every reset of a permission or auto mode key ask first. A broad or tool-wide allow rule says so. A first entry
+in an auto mode list is saved after `$defaults`, so the built-in list stays. `auto` and `bypassPermissions` are still never settable.
+In WSL mode the section warns that the engine reads the file inside WSL.
 
 **Models & providers section (custom providers).** Not a `settings.json` key: it edits `providers.<id>` of the USER `synt.json` (`synthesis_app::provider_cfg`, atomic `edit_json_atomic`, 0600 when new, `$schema` added to a new file, other keys, their order and the entry's unmanaged fields kept; the result must pass `validate_versioned_config` or nothing is written, and an unreadable file is shown and kept). Fields: name (a-z 0-9 - _ ., 40; `anthropic` and `openai` have their own cards, below), protocol, base URL (https; http only for localhost, 127.0.0.0/8, [::1]; no userinfo, query or fragment; a private, link-local or metadata IP gets a warning, not a refusal), models (id, display name, context, max output, effort levels), optional headers (Host, Authorization, Proxy-Authorization, Cookie, Content-Length, Transfer-Encoding, Connection, TE, Upgrade and duplicates are refused; values are references). **`synt.json` holds references only:** the key is pasted into a masked field (saved keys, below) or, under "Advanced: use a reference instead", it and every header value is an environment variable NAME (`UPPER_SNAKE`, 64 at most) or a file path, saved as `{env:NAME}` / `{file:path}`. `SYNT_*` names are free; any other name, and every file, needs a click-through that names the variable (or file) and the destination host, kept in memory only and asked again when either changes; variables of other tools (AWS_, GITHUB_, GH_, NPM_, SSH_, GOOGLE_, AZURE_, KUBE, DOCKER_ ...) are refused. A file path must be absolute, `~/` or `./`, without `..`, UNC or device paths, outside the secret stores (~/.ssh, ~/.aws, ~/.gnupg, ~/.config/gcloud, ~/.kube, ~/.docker) and system folders, and under the synt home only in `keys/`; an existing file must be a regular file of at most 4 KB. Text that looks like a key is refused and no error, warning or list repeats what was typed; a literal already in the file is never shown. The loader drops a referenced value that has a control character, and `SYNT_API_KEY` / `SYNT_AUTH_TOKEN` reach the implicit default provider (`anthropic`) only while it points at the vendor, `SYNT_BASE_URL` or no URL (an explicit `SYNT_PROVIDER` is the user's choice). Per provider: Test connection (shows what it sends and where, waits for a click unless every reference is `SYNT_*`; then the `synt models --refresh` call of `synthesis-providers` on a worker thread, 30 s bound; it shows the result only). Provider calls do NOT go through the `synthesis-egress` proxy (neither do `synt models --refresh` and the sessions' model calls): a provider's host is whatever the user typed, so the confirmation above is the guard. Prices are edited in the same section (below). In WSL mode the same form edits the engine's own `~/.synt/synt.json` (inside the distro) through the protocol calls `provider.list|draft|confirm|save|remove` (`engine_ops.rs`, validation and click-through are `provider_cfg`, run in the engine; the Windows file is never touched; a short-lived engine is started in the distro on first use, the first list is read on a worker thread). References are `{env:NAME}` (the engine's environment; `wsl.exe` loads no profile) or `{file:path}` (a distro path); the tab says so. Test connection is not offered there. There is no managed provider layer in the config today (the managed file is `settings.json` only), so nothing is shown as managed. Open item: a managed provider allowlist (which hosts and variables an organisation permits). New sessions pick the models up; an open session keeps what it loaded.
 

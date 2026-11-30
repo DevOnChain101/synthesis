@@ -3,6 +3,8 @@
 //! TUI sample) with the Settings popup over it, offscreen, on a throwaway `SYNT_HOME` (never `~/.synt`), and
 //! writes a few user values so origins, reset links and the restart badge show. `--opacity` paints the window
 //! over coloured stripes (the desktop behind a real window) so the translucency can be seen.
+//! `--mcp typed|confirm` fills the MCP editor (a FAKE pasted value) and asks to save it.
+//! `--rule TEXT` asks to add TEXT as an allow rule (its confirmation is shown).
 //! `--key masked|revealed|typed|consent` shows the provider editor with a FAKE saved key (a file of the
 //! throwaway home; the computer's credential store is never touched).
 
@@ -13,7 +15,7 @@ use synthesis_config::secrets::{Binding, SecretText, Secrets, reference};
 use synthesis_config::{Env, ProjectTrust};
 
 use super::SettingsView;
-use super::model::{Cfg, Change, McpForm};
+use super::model::{Cfg, Change};
 use crate::tui_view::{TuiView, layout::Hidden};
 
 pub struct Args {
@@ -32,6 +34,10 @@ pub struct Args {
     opacity: Option<u8>,
     /// The state of the key field to show.
     key: Option<String>,
+    /// An allow rule whose confirmation is open.
+    rule: Option<String>,
+    /// The state of the MCP editor to show.
+    mcp: Option<String>,
 }
 
 /// `None` unless `--view settings` is given with `--shot`.
@@ -59,6 +65,8 @@ pub fn parse(args: &[String]) -> Option<Args> {
         tab: val("--tab").cloned(),
         opacity: val("--opacity").and_then(|s| s.parse().ok()),
         key: val("--key").cloned(),
+        rule: val("--rule").cloned(),
+        mcp: val("--mcp").cloned(),
     })
 }
 
@@ -82,11 +90,19 @@ pub fn render(a: Args) -> Result<(), Err> {
     std::fs::write(ws.join("AGENTS.md"), "rules")?;
     std::fs::write(
         home.join("settings.json"),
-        r#"{"synt":{"pricing":{"omniroute/m":{"input_per_mtok":1.5,"output_per_mtok":6}}}}"#,
+        r#"{"synt":{"pricing":{"omniroute/m":{"input_per_mtok":1.5,"output_per_mtok":6}}},"permissions":{"allow":["Bash(cargo test:*)"],"deny":["Read(./secrets/**)"]},"autoMode":{"hard_deny":["$defaults","Never push to main"]}}"#,
+    )?;
+    std::fs::write(
+        tmp.join("managed.json"),
+        r#"{"permissions":{"deny":["Bash(curl:*)"]}}"#,
     )?;
     if a.key.is_some() {
         fake_saved_key(&home)?;
     }
+    std::fs::write(
+        ws.join(".mcp.json"),
+        r#"{"mcpServers":{"repo-tools":{"command":"./scripts/mcp","args":["--root","."],"env":{"MODE":"ci"}}}}"#,
+    )?;
     // two remembered trusted folders, so the Guards tab shows its list
     {
         use synthesis_session::trust;
@@ -145,6 +161,27 @@ pub fn render(a: Args) -> Result<(), Err> {
             shell,
             stripes: opacity.is_some(),
         })
+    })?;
+    cx.run_until_parked();
+    if let Some(rule) = a.rule.clone() {
+        win.update(&mut cx, |behind, window, cx| {
+            let settings = behind.shell.read(cx).settings().clone();
+            settings.update(cx, |v, cx| {
+                v.apply("permissions.allow", Change::Add(rule), window, cx)
+            });
+        })?;
+        cx.run_until_parked();
+    }
+    if let Some(state) = a.mcp.clone() {
+        win.update(&mut cx, |behind, window, cx| {
+            let settings = behind.shell.read(cx).settings().clone();
+            settings.update(cx, |v, cx| v.seed_mcp(&state, &home, window, cx));
+        })?;
+        cx.run_until_parked();
+    }
+    // no frame loop here: what waits for the next frame (a question's scroll box) runs now
+    win.update(&mut cx, |_, window, cx| {
+        window.simulate_next_frame(cx);
     })?;
     cx.run_until_parked();
     if let Some(key) = a.key.as_deref() {
@@ -259,6 +296,33 @@ impl SettingsView {
         }
     }
 
+    /// Fills the MCP editor with a server and a made-up value; `confirm` asks to save it.
+    fn seed_mcp(
+        &mut self,
+        state: &str,
+        home: &std::path::Path,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if let Some(m) = &mut self.model {
+            m.use_secrets(Secrets::with_store(home, Err("shot".into())));
+        }
+        for (input, text) in [
+            (&self.mcp.name, "tracker"),
+            (&self.mcp.command, "npx"),
+            (&self.mcp.key, "TRACKER_TOKEN"),
+            (&self.mcp.value, "fake-shot-token-not-real"),
+        ] {
+            input.update(cx, |s, cx| s.set_value(text, window, cx));
+        }
+        self.mcp.args.update(cx, |s, cx| {
+            s.set_value("-y\n@scope/tracker-server", window, cx)
+        });
+        if state == "confirm" {
+            self.mcp_ask_save(window, cx);
+        }
+    }
+
     fn reveal_for_shot(&mut self, cx: &mut gpui::Context<Self>) {
         let saved = self.keys.saved.clone();
         self.toggle_reveal(super::keys::Slot::Custom, saved, cx);
@@ -289,14 +353,19 @@ impl SettingsView {
                 window,
                 cx,
             );
-            if let Some(m) = &mut self.model {
-                let _ = m.add_mcp(&McpForm {
+            if let Some(m) = &mut self.model
+                && let Ok((home, secrets)) = m.mcp_target()
+            {
+                // no value is saved here: the computer's credential store is never touched
+                let docs = synthesis_app::mcp_cfg::Form {
                     name: "docs".into(),
                     transport: "http".into(),
                     url: "https://example.com/mcp".into(),
-                    header: "Authorization: Bearer ${DOCS_TOKEN}".into(),
+                    headers: "Authorization: Bearer ${DOCS_TOKEN}".into(),
                     ..Default::default()
-                });
+                };
+                let _ = synthesis_app::mcp_cfg::save(&home, &secrets, &docs, &[], None, false);
+                m.mcp_saved();
             }
         } else {
             self.search

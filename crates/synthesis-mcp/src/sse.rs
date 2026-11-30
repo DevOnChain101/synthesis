@@ -41,7 +41,7 @@ fn blocked(ip: IpAddr) -> bool {
     synthesis_platform::net::ip_blocked(ip)
 }
 
-fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host
             .trim_matches(['[', ']'])
@@ -232,11 +232,14 @@ impl futures_util::Sink<TxJsonRpcMessage<RoleClient>> for SseTx {
 pub async fn connect(url: &str, headers: HeaderMap) -> Result<(SseTx, SseRx), String> {
     let url = Url::parse(url).map_err(|_| "invalid url".to_string())?;
     // redirects are handled above; no automatic ones
-    let client = Client::builder()
+    let mut client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .dns_resolver(crate::guard::GuardResolver::system())
-        .build()
-        .map_err(|e| e.to_string())?;
+        .dns_resolver(crate::guard::GuardResolver::system());
+    // a request to this computer, with its headers, never goes to a proxy
+    if url.host_str().is_some_and(is_loopback_host) {
+        client = client.no_proxy();
+    }
+    let client = client.build().map_err(|e| e.to_string())?;
     let resp = get_stream(&client, &url, &headers).await?;
     let base = resp.url().clone();
     let mut bytes = resp.bytes_stream();

@@ -388,6 +388,23 @@ async fn http_bearer_is_sent_on_every_request() {
     assert_all_carry(&log, "authorization", "Bearer tok-abc");
 }
 
+/// A saved key (settings-ui slice 5) is sent as it is: `${..}` in it is not expanded.
+#[tokio::test]
+async fn http_saved_headers_are_sent_literally_on_every_request() {
+    let saved = "Bearer tok-${TOK}-saved";
+    let (url, log, expire) = serve_http(
+        vec![("authorization", saved.into())],
+        vec![("authorization", saved.into(), "saved-user")],
+    )
+    .await;
+    let mut cfg = http_cfg(&url, &[]);
+    cfg.saved_headers
+        .insert("Authorization".into(), saved.into());
+    let m = McpManager::new(vec![cfg], opts_with(user_env(&[("TOK", "x")]), &["TOK"]));
+    http_lifecycle(&m, &expire, "saved-user").await;
+    assert_all_carry(&log, "authorization", saved);
+}
+
 #[tokio::test]
 async fn http_basic_authorization_works_and_is_sent_on_every_request() {
     let (url, log, expire) = serve_http(

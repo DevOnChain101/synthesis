@@ -385,6 +385,14 @@ denied in every mode; every saved key is registered with the session redactor.
 > from sandboxed commands and file tools, and never enter events, logs, transcripts, artifacts, screenshots or the clipboard.
 > (6) `{env:}` and `{file:}` references and `SYNT_*` variables keep working unchanged and keep their precedence. Rust still never
 > writes `auth.json`.
+>
+> **Amendment 1, extension for MCP servers (settings slice 5, 2026-11-30).** The same store also holds tokens the person pastes for
+> their own MCP servers (`mcp/<server>/env/<VAR>`, `mcp/<server>/header/<Name>`). Only the desktop Settings writes them, in process,
+> after showing what the server runs or calls; no engine method, tool, hook or project file does. Each is bound to the server name and
+> a digest of transport, command, arguments, URL and plain env and headers, and is given only to that definition of the user file, as
+> environment or header, never in arguments and never to a project definition. A stdio server given one runs in an empty private
+> folder, with a PATH of absolute folders outside the workspace, and does not start when its program or a path argument lies inside
+> the workspace. A server whose value cannot be registered with the redactor does not start.
 
 ## 4. UI design
 
@@ -498,9 +506,19 @@ minutes, price table, `authHeader` select, header values as saved secrets (this 
 `autoMode` form; the 6 Guards RO rows become Confirm. Acceptance: an invalid rule is refused with the parser's message; an allow
 rule needs the confirm; a managed deny cannot be removed or shadowed.
 
+**As built (slice 4).** `desktop.md` section 6 "Permissions section". Differences: the tool "select" is a row of buttons that wrap
+the typed pattern; the classifier model is a text box (no picker); deny and ask rules are added without a question and removed with
+one; rules of other files are listed under each list. A hand-written rule the editor would refuse stays as it is and can be removed.
+
 **Slice 5: MCP.** Security review: **yes**. Edit, enable, env/headers with saved secrets bound to the server, tool lists,
 approvals by hash, env passthrough. Acceptance: a stdio server with a pasted token starts and the token is masked in its tool output;
 changing the server command invalidates its saved values.
+
+**As built (slice 5).** The writers are `synthesis_app::mcp_cfg` (user `synt.json` `mcpServers` only; entries of other shapes can be
+turned off or removed, not edited), called by the desktop in process, so there is no new engine method and no MCP editor in WSL mode.
+Bindings and limits: `SECURITY.md` "MCP servers from Settings". `enabled: false` is now honoured in a `mcpServers` entry.
+`enableAllProjectMcpServers` stays read-only because the engine does not read it (4.4 asked for a switch). Not built: per-project
+(`projects.<path>`) editing, live status from a running session, the per-server network / writable / sandbox settings.
 
 **Slice 6: Hooks, verification checks, notify, worktree.** Security review: **yes** (commands). Acceptance: each command field
 needs confirm, is written atomically, runs in the next session; project hooks shown read-only.

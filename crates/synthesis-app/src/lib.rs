@@ -50,6 +50,7 @@ pub mod host;
 pub mod host_tools;
 pub mod login;
 pub mod mcp;
+pub mod mcp_cfg;
 pub mod mcpinput;
 pub mod memcmd;
 pub mod memory;

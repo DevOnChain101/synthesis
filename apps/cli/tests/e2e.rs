@@ -765,6 +765,80 @@ fn mcp_tool_is_callable_when_allowed_gated_otherwise_and_result_is_untrusted_dat
     assert!(!rig.mirror().contains("echo:hi"));
 }
 
+/// settings-ui.md slice 5: a server starts with the key saved in Settings, its output is masked,
+/// and a changed command gets nothing. The key is in the unencrypted file of the throwaway home,
+/// so no credential store of this computer is touched.
+#[cfg(unix)]
+#[test]
+fn a_saved_mcp_key_reaches_only_its_server_and_is_masked_in_the_tool_output() {
+    use synthesis_app::mcp_cfg::{Form, Pasted, save};
+    use synthesis_config::secrets::{SecretText, Secrets};
+    const KEY: &str = "fake-mcp-e2e-token-0123456789";
+    let rig = Rig::new();
+    // answers with the value of its environment variable, whole and split (the split one shows
+    // that the server really got it)
+    let server = ECHO_SERVER.replace(
+        r#""echo:" + t"#,
+        r#""key=" + os.environ.get("ECHO_TOKEN", "none") + " parts=" + "~".join(os.environ.get("ECHO_TOKEN", "none"))"#,
+    );
+    // handed over as one argument: a saved-key server runs no workspace file, and the macOS
+    // sandbox hides the rig's other temporary files
+    let hex: String = server.bytes().map(|b| format!("{b:02x}")).collect();
+    let inline = format!("exec(bytes.fromhex('{hex}'))");
+    // the interpreter itself: macOS's `/usr/bin/python3` is a shim that cannot run in the sandbox
+    let out = Command::new("python3")
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .unwrap();
+    let python = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    let home = rig.home();
+    std::fs::create_dir_all(&home).unwrap();
+    let secrets = Secrets::with_store(&home, Err("test".into()));
+    let form = Form {
+        name: "echo".into(),
+        command: python.clone(),
+        args: format!("-c\n{inline}"),
+        ..Form::default()
+    };
+    let pasted = [Pasted {
+        key: "ECHO_TOKEN".into(),
+        value: SecretText::new(KEY),
+    }];
+    save(&home, &secrets, &form, &pasted, None, true).unwrap();
+    rig.settings(json!({"permissions": {"allow": ["mcp__echo__echo"]}}));
+    let spelled: Vec<String> = KEY.chars().map(String::from).collect();
+    // unconfined, and (macOS has a sandbox on every machine) confined in its private folder
+    let mut runs = vec![["--sandbox", "off"].as_slice()];
+    if cfg!(target_os = "macos") {
+        runs.push(&[]);
+    }
+    let mut got = 0;
+    for args in runs {
+        let (o, ev) = rig.run(mcp_script(), args);
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert_eq!(o.status.code(), Some(0), "{args:?}: {err}");
+        assert!(!err.contains("UNCONFINED"), "{err}");
+        let m = rig.mirror();
+        // the transcripts of every run so far: this one added its own
+        let now = m.matches(&spelled.join("~")).count();
+        assert!(now > got, "{args:?}: the server got it: {err}");
+        got = now;
+        let all = format!("{m}{err}{}{ev:?}", String::from_utf8_lossy(&o.stdout));
+        assert!(!all.contains(KEY), "{all}");
+    }
+
+    // the command changes by hand: the server does not start and gets nothing
+    let file = home.join("synt.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let quoted = serde_json::to_string(&python).unwrap();
+    assert!(text.contains(&quoted), "{text}");
+    std::fs::write(&file, text.replace(&quoted, "\"/usr/bin/env\"")).unwrap();
+    let (o, ev) = rig.run(mcp_script(), &["--sandbox", "off"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("another command or address"), "{err}");
+    assert!(!format!("{ev:?}{err}").contains(KEY));
+}
+
 #[cfg(unix)]
 #[test]
 fn untrusted_project_mcp_server_is_never_started() {

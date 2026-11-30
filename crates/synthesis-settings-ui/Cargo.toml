@@ -14,6 +14,7 @@ synthesis-config = { path = "../synthesis-config" }
 # synthesis-settings, so this cannot live inside it)
 synthesis-harness = { path = "../synthesis-harness" }
 synthesis-mcp = { path = "../synthesis-mcp" }
+synthesis-permissions = { path = "../synthesis-permissions" }
 synthesis-settings = { path = "../synthesis-settings" }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 

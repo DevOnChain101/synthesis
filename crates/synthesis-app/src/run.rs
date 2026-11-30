@@ -2369,6 +2369,16 @@ pub fn prepare(
         notices.push(n);
         mplan.servers.clear();
     }
+    // saved MCP keys join the servers that start (a conductor or an attempt starts none)
+    // (one that cannot be masked does not start: the skipped notice below says so)
+    crate::mcp::resolve_saved(
+        &mut mplan,
+        &synthesis_config::secrets::Secrets::open(&h.synthesis),
+        |v| session_redactor.add_secret_min(v, 8).is_ok(),
+    );
+    mplan.private_dir = Some(artifact_root.join("mcp-cwd"));
+    mplan.workspace.extend([ws.root.clone(), ws.cwd.clone()]);
+    mplan.workspace.extend(ws.additional_dirs.iter().cloned());
     mplan.env_passthrough = crate::mcp::read_passthrough(&h.synthesis.join("settings.json"));
     mplan.guard = crate::mcp::read_guard(
         &h.synthesis.join("settings.json"),

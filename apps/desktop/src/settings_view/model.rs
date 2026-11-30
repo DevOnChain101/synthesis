@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
-use synthesis_app::mcp::{AddArgs, ScopeArg, add_server, plan, remove_server};
+use synthesis_app::mcp::{ServerNet, plan};
+use synthesis_app::mcp_cfg;
 use synthesis_app::model_cfg::{self, Edit as ModelEdit, Models};
 use synthesis_app::provider_cfg::{
     self, Confirm, Ctx, Draft as ProviderDraft, Entry as ProviderEntry, Import, Preflight,
@@ -21,12 +22,15 @@ use synthesis_config::{
 };
 use synthesis_settings::load_settings_with_managed;
 use synthesis_settings_ui::{
-    Edit, Field, Kind, Origin, Section, SetError, SettingsStore, merge_price,
+    Edit, Field, Kind, ListEdit, ListItem, Origin, Section, SetError, SettingsStore, merge_price,
 };
 
 /// The Super Agent switch (`synthesis-settings-ui` schema). Written only by the person, after the disclosure.
 pub const ORCHESTRATOR: &str = "synt.orchestrator.enabled";
 pub const PRICING: &str = "synt.pricing";
+pub const SERVER_TOOLS: &str = "synt.mcp.servers";
+/// Shown instead of the MCP editor in WSL mode.
+pub const MCP_IN_ENGINE: &str = "The engine runs in WSL and reads the MCP servers of its own ~/.synt/synt.json (and its own keys). They are not edited here.";
 
 /// Why the switch cannot be used on this platform (`windows`: native Windows, where outcomes are refused).
 fn orchestrator_platform_lock(windows: bool) -> Option<String> {
@@ -339,9 +343,24 @@ pub enum Outcome {
 pub struct Pending {
     pub key: String,
     pub label: String,
-    pub value: Value,
+    pub action: Action,
     /// One sentence from the schema (`Edit::Confirm`).
     pub reason: String,
+    /// What exactly is written, shown in full: the rule, the folder, the entry or the new value.
+    pub detail: Option<String>,
+}
+
+/// What a confirmed [`Pending`] does to the user file.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    Set(Value),
+    List(ListEdit),
+    Reset,
+    Tools {
+        server: String,
+        read: Vec<String>,
+        write: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -355,6 +374,7 @@ pub enum Control {
         text: String,
         range: String,
     },
+    /// The entries of the user file (the ones in force when the row is locked).
     List(Vec<String>),
     /// A whole percentage dragged on a slider.
     Slider {
@@ -374,6 +394,10 @@ pub struct Row {
     pub label: String,
     pub help: String,
     pub control: Control,
+    /// What a list shows when the user file has no entry.
+    pub empty: &'static str,
+    /// Entries of other files, with the file's name: in force, never edited here.
+    pub others: Vec<(&'static str, String)>,
     pub origin: Origin,
     pub restart: bool,
     /// The default, as text.
@@ -415,15 +439,17 @@ pub struct KeyStatus {
     pub set: bool,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct McpForm {
+/// A server a project file defines.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectServer {
     pub name: String,
-    /// `stdio`, `http` or `sse`.
-    pub transport: String,
-    pub url: String,
-    pub command: String,
-    pub env: String,
-    pub header: String,
+    /// The `enabledMcpjsonServers` entry that approves exactly this definition.
+    pub approval: String,
+    /// What it runs or calls, in full.
+    pub preview: String,
+    pub approved: bool,
+    /// `disabledMcpjsonServers` names it.
+    pub disabled: bool,
 }
 
 /// Where the doctor thread leaves its rows (or its timeout).
@@ -454,6 +480,9 @@ pub struct Model {
     /// Keys written in this run whose change needs a new session.
     pub changed: BTreeSet<String>,
     pub mcp: Vec<McpRow>,
+    /// The servers of the user `synt.json`, or why they cannot be edited here.
+    pub mcp_user: Result<Vec<mcp_cfg::Server>, String>,
+    pub mcp_project: Vec<ProjectServer>,
     /// Folders remembered as trusted (user store), oldest first, each with whether its trusted configuration
     /// still matches the fingerprint taken when it was trusted (`None`: a parent grant or a missing folder).
     pub trusted: Vec<(synthesis_session::trust::TrustRecord, Option<bool>)>,
@@ -597,6 +626,8 @@ impl Model {
             trust_unverified: 0,
             trust_error: None,
             mcp_error: None,
+            mcp_user: Ok(vec![]),
+            mcp_project: vec![],
             providers: vec![],
             prov_entries: vec![],
             prov_error: None,
@@ -814,6 +845,11 @@ impl Model {
         } else {
             model_cfg::read(&c.home)
         };
+        self.mcp_user = match self.mcp_target() {
+            Ok((home, secrets)) => mcp_cfg::list(&home, &secrets),
+            Err(e) => Err(e),
+        };
+        let c = &self.cfg;
         self.known_models.clear();
         let h = c.homes();
         match load_config(&c.env, &h, Some(&c.cwd), ProjectTrust::Untrusted) {
@@ -842,6 +878,20 @@ impl Model {
                     &c.managed,
                 );
                 let p = plan(&cfg, &st, &st, &c.cwd, ProjectTrust::Untrusted, &[]);
+                let ua = &st.mcp_approval;
+                self.mcp_project = synthesis_app::mcp::project_servers(&st.project_root)
+                    .iter()
+                    .map(|s| ProjectServer {
+                        name: s.name.clone(),
+                        approval: synthesis_app::mcp::approval_of(s),
+                        preview: mcp_cfg::preview(s),
+                        approved: ua
+                            .enabled_mcpjson_servers
+                            .iter()
+                            .any(|e| synthesis_app::mcp::approves(e, s)),
+                        disabled: ua.disabled_mcpjson_servers.contains(&s.name),
+                    })
+                    .collect();
                 self.mcp = p
                     .servers
                     .iter()
@@ -919,6 +969,20 @@ impl Model {
             .unwrap_or_default()
     }
 
+    /// The entries of the list the USER file holds: what the editor adds to and removes from.
+    fn user_items(&self, key: &str) -> Vec<String> {
+        self.store
+            .entry(key)
+            .and_then(|e| e.user_value.as_ref()?.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn control_of(&self, f: &Field, value: &Value, locked: bool) -> Control {
         if locked && matches!(f.edit, Edit::No(_)) {
             return Control::Static(show_value(value));
@@ -947,7 +1011,8 @@ impl Model {
                 text: value.as_str().unwrap_or_default().into(),
                 range: "name".into(),
             },
-            Kind::List(_) => Control::List(self.list_items(&f.key)),
+            Kind::List(_) if locked => Control::List(self.list_items(&f.key)),
+            Kind::List(_) => Control::List(self.user_items(&f.key)),
             // the price table is drawn by its own editor
             Kind::ReadOnly | Kind::Prices => Control::Static(show_value(value)),
         }
@@ -976,13 +1041,41 @@ impl Model {
         let e = self.store.entry(&f.key);
         let reason = self.lock_reason(&f.key);
         let value = e.map_or(Value::Null, |e| e.value.clone());
+        let by_entry = matches!(
+            f.kind,
+            Kind::List(ListItem::Rule { .. } | ListItem::Directory)
+        ) || f.confirm_remove.is_some();
         Row {
+            empty: if f.key.starts_with("autoMode.") && e.is_none_or(|e| e.user_value.is_none()) {
+                "(built-in list)"
+            } else {
+                "(empty)"
+            },
+            others: e
+                .filter(|_| reason.is_none())
+                .map(|e| {
+                    e.others
+                        .iter()
+                        .map(|(o, x)| {
+                            (origin_label(*o), synthesis_harness::sanitize_for_display(x))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             key: f.key.clone(),
             group: f.group,
             label: f.label.clone(),
             help: f.help.clone(),
             control: self.control_of(f, &value, reason.is_some()),
-            origin: e.map_or(Origin::Default, |e| e.origin),
+            // a union list names each other file beside its entries
+            origin: match e {
+                Some(e) if f.union() && reason.is_none() => e
+                    .user_value
+                    .as_ref()
+                    .map_or(Origin::Default, |_| Origin::User),
+                Some(e) => e.origin,
+                None => Origin::Default,
+            },
             restart: f.restart,
             default: f
                 .default
@@ -990,9 +1083,10 @@ impl Model {
                 .map_or_else(|| "unset".into(), show_value),
             terminal_only: TERMINAL_ONLY.contains(&f.key.as_str()),
             changed: self.changed.contains(&f.key),
-            resettable: reason.is_none() && e.is_some_and(|e| e.user_value.is_some()),
+            // a list that asks before removing is emptied entry by entry, never by a reset
+            resettable: reason.is_none() && !by_entry && e.is_some_and(|e| e.user_value.is_some()),
             locked: reason,
-            confirm: matches!(f.edit, Edit::Confirm(_)),
+            confirm: matches!(f.edit, Edit::Confirm(_)) || f.confirm_remove.is_some(),
             refused: e
                 .map(|e| {
                     e.refused
@@ -1038,6 +1132,9 @@ impl Model {
                 .insert(key.into(), format!("{key}: not editable here: {why}"));
             return Outcome::Rejected;
         }
+        if let Kind::List(item) = f.kind {
+            return self.change_list(&f, item, c);
+        }
         let value = match (c, f.kind) {
             (Change::Bool(b), _) => json!(b),
             (Change::Choice(s), _) => json!(s),
@@ -1054,23 +1151,6 @@ impl Model {
                 .ok()
                 .filter(|n| n.is_finite())
                 .map_or(Value::String(t), |n| json!(n)),
-            (Change::Add(item), Kind::List(_)) => {
-                let item = item.trim().to_string();
-                if item.is_empty() {
-                    return Outcome::Rejected;
-                }
-                let mut l = self.list_items(key);
-                l.push(item);
-                json!(l)
-            }
-            (Change::Remove(i), Kind::List(_)) => {
-                let mut l = self.list_items(key);
-                if i >= l.len() {
-                    return Outcome::Rejected;
-                }
-                l.remove(i);
-                json!(l)
-            }
             _ => return Outcome::Rejected,
         };
         // turning outcomes OFF needs no confirmation; turning them ON shows the build's own notice, verbatim
@@ -1087,21 +1167,93 @@ impl Model {
                 } else {
                     reason
                 };
-                let mut chars = reason.chars();
-                let reason = chars
-                    .next()
-                    .map(|c| c.to_uppercase().chain(chars).collect::<String>())
-                    .unwrap_or_default();
-                self.pending = Some(Pending {
-                    key: key.into(),
-                    label: f.label,
-                    value,
-                    reason,
-                });
-                Outcome::NeedsConfirm
+                // the price table and the long notices describe themselves
+                let detail = (key != PRICING && key != ORCHESTRATOR)
+                    .then(|| format!("{key} = {}", show_value(&value)));
+                self.ask(&f, Action::Set(value), reason, detail)
             }
             r => self.done(key, r),
         }
+    }
+
+    /// Adds or removes one entry of a list of the user file.
+    fn change_list(&mut self, f: &Field, item: ListItem, c: Change) -> Outcome {
+        let key = f.key.as_str();
+        let edit = match c {
+            Change::Add(text) => {
+                let text = text.trim();
+                if text.is_empty() {
+                    return Outcome::Rejected;
+                }
+                // a folder is saved (and shown in the question) as what it really is, links followed
+                let real = (item == ListItem::Directory
+                    && std::path::Path::new(text).is_absolute())
+                .then(|| synthesis_core::realpath_lenient(std::path::Path::new(text)))
+                .flatten()
+                .and_then(|p| p.to_str().map(String::from));
+                ListEdit::Add(real.unwrap_or_else(|| text.to_string()))
+            }
+            Change::Remove(i) => match self.user_items(key).into_iter().nth(i) {
+                Some(x) => ListEdit::Remove(x),
+                None => return Outcome::Rejected,
+            },
+            _ => return Outcome::Rejected,
+        };
+        match self.store.edit_list(key, &edit, false) {
+            Err(SetError::NeedsConfirmation { reason, .. }) => {
+                let (verb, entry) = match &edit {
+                    ListEdit::Add(x) => ("Add", x),
+                    ListEdit::Remove(x) => ("Remove", x),
+                };
+                let mut reason = reason;
+                if let (ListEdit::Add(rule), ListItem::Rule { allow: true }) = (&edit, item) {
+                    if synthesis_permissions::is_broad_allow(rule, false) || rule == "Bash(*)" {
+                        reason.push_str(". This is a broad rule: it can run any code, or start any sub-agent, with no question (auto mode sets it aside)");
+                    } else if !rule.contains('(') {
+                        reason.push_str(". It has no pattern: it covers every call of this tool");
+                    }
+                }
+                if let (ListEdit::Remove(x), true) = (&edit, key.starts_with("autoMode.")) {
+                    let left = self.user_items(key).iter().filter(|y| *y != x).count();
+                    if left == 0 {
+                        reason.push_str(&format!(". The built-in list of {key} will no longer apply: that section will be empty"));
+                    } else if x == "$defaults" {
+                        reason.push_str(&format!(". The built-in list of {key} will no longer apply: only your own entries count"));
+                    }
+                }
+                if let (ListEdit::Add(dir), ListItem::Directory) = (&edit, item)
+                    && self.cfg.user_home.starts_with(dir)
+                {
+                    reason.push_str(". This folder holds your whole home folder");
+                }
+                let detail = format!("{verb}: {}", synthesis_harness::sanitize_for_display(entry));
+                self.ask(f, Action::List(edit), reason, Some(detail))
+            }
+            r => self.done(key, r),
+        }
+    }
+
+    fn ask(
+        &mut self,
+        f: &Field,
+        action: Action,
+        reason: String,
+        detail: Option<String>,
+    ) -> Outcome {
+        self.errors.remove(&f.key);
+        let mut chars = reason.chars();
+        let reason = chars
+            .next()
+            .map(|c| c.to_uppercase().chain(chars).collect::<String>())
+            .unwrap_or_default();
+        self.pending = Some(Pending {
+            key: f.key.clone(),
+            label: f.label.clone(),
+            action,
+            reason,
+            detail,
+        });
+        Outcome::NeedsConfirm
     }
 
     /// The person accepted the risk of the pending write.
@@ -1119,12 +1271,22 @@ impl Model {
             );
             return Outcome::Rejected;
         }
-        let r = if p.key == PRICING {
-            self.store.set_price_confirmed(&p.value)
-        } else {
-            self.store.set_confirmed(&p.key, p.value)
+        let r = match &p.action {
+            Action::Set(v) if p.key == PRICING => self.store.set_price_confirmed(v),
+            Action::Set(v) => self.store.set_confirmed(&p.key, v.clone()),
+            Action::List(edit) => self.store.edit_list(&p.key, edit, true),
+            Action::Reset => self.store.unset_confirmed(&p.key),
+            Action::Tools {
+                server,
+                read,
+                write,
+            } => self.store.set_server_tools(server, read, write, true),
         };
-        self.done(&p.key, r)
+        let out = self.done(&p.key, r);
+        if p.key == "enabledMcpjsonServers" {
+            self.refresh_info();
+        }
+        out
     }
 
     pub fn cancel(&mut self) {
@@ -1138,8 +1300,16 @@ impl Model {
                 .insert(key.into(), format!("{key}: not editable here: {why}"));
             return Outcome::Rejected;
         }
-        let r = self.store.unset(key);
-        self.done(key, r)
+        match self.store.unset(key) {
+            Err(SetError::NeedsConfirmation { reason, .. }) => {
+                let Some(f) = self.store.schema.field(key).cloned() else {
+                    return Outcome::Rejected;
+                };
+                let detail = format!("Remove {key} from your settings file");
+                self.ask(&f, Action::Reset, reason, Some(detail))
+            }
+            r => self.done(key, r),
+        }
     }
 
     fn done(&mut self, key: &str, r: Result<Vec<String>, SetError>) -> Outcome {
@@ -1163,33 +1333,150 @@ impl Model {
         self.changed.len()
     }
 
-    /// `synt mcp add` on the USER `synt.json`. The error text is the guard's, verbatim.
-    pub fn add_mcp(&mut self, f: &McpForm) -> Result<(), String> {
-        let http = f.transport != "stdio";
-        let one = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_string());
-        let a = AddArgs {
-            name: f.name.trim().into(),
-            scope: ScopeArg::User,
-            url: if http { one(&f.url) } else { None },
-            transport: if http {
-                f.transport.clone()
-            } else {
-                // `synt mcp add` takes http|sse; a command makes the server stdio
-                "http".into()
-            },
-            env: one(&f.env).into_iter().collect(),
-            header: one(&f.header).into_iter().collect(),
-            cwd: None,
-            force: false,
-            command: if http {
-                vec![]
-            } else {
-                f.command.split_whitespace().map(String::from).collect()
-            },
+    /// Where an MCP server and its keys are saved; refused when the engine runs in WSL (it reads
+    /// its own files and keys).
+    pub fn mcp_target(&self) -> Result<(PathBuf, Secrets), String> {
+        if self.prov_sink.is_some() || wsl_mode(&self.cfg.home) {
+            return Err(MCP_IN_ENGINE.into());
+        }
+        Ok((self.cfg.home.clone(), self.secrets.clone()))
+    }
+
+    /// The sandbox a stdio server of this name starts in, as the settings say.
+    fn mcp_sandbox_lines(&self, name: &str, saved: bool) -> String {
+        let rules = synthesis_app::mcp::read_sandbox(
+            &self.cfg.home.join("settings.json"),
+            &self.cfg.managed,
+            None,
+        );
+        let r = rules.get(name).cloned().unwrap_or_default();
+        let mut text = if r.off {
+            "sandbox: OFF, it runs with your rights (synt.mcp.servers sandbox: false)".to_string()
+        } else {
+            let list = |v: Vec<String>| {
+                if v.is_empty() {
+                    "none".into()
+                } else {
+                    v.join(", ")
+                }
+            };
+            let network = match r.network {
+                ServerNet::None => "none".to_string(),
+                ServerNet::Full => "full".to_string(),
+                ServerNet::Hosts => format!("only {}", list(r.hosts)),
+            };
+            let writable = list(r.writable.iter().map(|p| p.display().to_string()).collect());
+            format!(
+                "sandbox: on unless the session turns it off, network: {network}, writable: {writable}"
+            )
         };
-        add_server(&self.cfg.home.join("synt.json"), &a)?;
+        text = synthesis_harness::sanitize_for_display(&text);
+        if saved {
+            text.push_str(
+                "\nruns in: an empty private folder, not the project (it has a saved key)",
+            );
+        }
+        text
+    }
+
+    /// Checks the editor's form and returns what the saved server would run or call.
+    pub fn mcp_check(
+        &self,
+        form: &mcp_cfg::Form,
+        pasted: &[mcp_cfg::Pasted],
+        seen: Option<&Value>,
+    ) -> Result<String, String> {
+        self.mcp_target()?;
+        let entry = mcp_cfg::merged(form, pasted, seen)?;
+        let name = form.name.trim();
+        let mut shown = mcp_cfg::preview_entry(name, &entry);
+        if form.transport == "stdio" {
+            let saved = !form.saved.is_empty() || !pasted.is_empty();
+            shown = format!("{}\n{shown}", self.mcp_sandbox_lines(name, saved));
+        }
+        Ok(shown)
+    }
+
+    /// A server was written: a new session starts it.
+    pub fn mcp_saved(&mut self) {
+        self.changed.insert("synt.json mcp".into());
         self.refresh_info();
-        Ok(())
+    }
+
+    pub fn mcp_enable(&mut self, name: &str, seen: &Value, on: bool) -> Result<(), String> {
+        let (home, _) = self.mcp_target()?;
+        let r = mcp_cfg::set_enabled(&home, name, seen, on);
+        self.mcp_saved();
+        r
+    }
+
+    /// Approves the project server `i` (asks, showing its definition) or revokes its approvals.
+    pub fn toggle_approval(&mut self, i: usize) -> Outcome {
+        const KEY: &str = "enabledMcpjsonServers";
+        let Some(p) = self.mcp_project.get(i).cloned() else {
+            return Outcome::Rejected;
+        };
+        let mine = self.user_items(KEY);
+        let out = if p.approved {
+            // every entry of this name goes: an older or a second one must not stay behind
+            let prefix = format!("{}@", p.name);
+            let found: Vec<String> = mine
+                .into_iter()
+                .filter(|e| *e == p.name || e.starts_with(&prefix))
+                .collect();
+            let mut out = Outcome::Rejected;
+            if found.is_empty() {
+                self.errors.insert(
+                    KEY.into(),
+                    "this approval is not in your settings file".into(),
+                );
+            }
+            for entry in found {
+                let r = self.store.edit_list(KEY, &ListEdit::Remove(entry), false);
+                out = self.done(KEY, r);
+                if out != Outcome::Saved {
+                    break;
+                }
+            }
+            out
+        } else {
+            let out = self.change(KEY, Change::Add(p.approval.clone()));
+            if let Some(q) = &mut self.pending {
+                q.detail = Some(format!("{}\n{}", p.approval, p.preview));
+            }
+            out
+        };
+        if out == Outcome::Saved {
+            self.refresh_info();
+        }
+        out
+    }
+
+    /// The tool lists of one server; asks when the change weakens the guard.
+    pub fn set_tools(&mut self, server: &str, read: Vec<String>, write: Vec<String>) -> Outcome {
+        match self.store.set_server_tools(server, &read, &write, false) {
+            Err(SetError::NeedsConfirmation { reason, .. }) => {
+                let Some(f) = self.store.schema.field(SERVER_TOOLS).cloned() else {
+                    return Outcome::Rejected;
+                };
+                let detail = format!(
+                    "{server}\nread-only: {}\nwrite: {}",
+                    read.join(", "),
+                    write.join(", ")
+                );
+                self.ask(
+                    &f,
+                    Action::Tools {
+                        server: server.into(),
+                        read,
+                        write,
+                    },
+                    reason,
+                    Some(detail),
+                )
+            }
+            r => self.done(SERVER_TOOLS, r),
+        }
     }
 
     /// Only servers of the user file can be removed here.
@@ -1562,10 +1849,14 @@ impl Model {
         }
     }
 
+    /// Removes a server of the user file and every key saved for it.
     pub fn remove_mcp(&mut self, name: &str) -> Result<(), String> {
-        remove_server(&self.cfg.home.join("synt.json"), name)?;
-        self.refresh_info();
-        Ok(())
+        let (home, secrets) = self.mcp_target()?;
+        // shortcut: on the UI thread, as removing a provider is; a store that asks to unlock
+        // stalls the window until answered
+        let r = mcp_cfg::remove(&home, &secrets, name);
+        self.mcp_saved();
+        r
     }
 }
 
@@ -1710,6 +2001,83 @@ mod tests {
         assert_eq!(user_file(&m)["synt"]["memory"]["reflection"], json!(true));
         assert_eq!(m.confirm(), Outcome::Rejected, "nothing pending");
         assert!(row(&m, k).confirm);
+    }
+
+    #[test]
+    fn a_rule_asks_with_its_exact_text_and_other_files_rules_stay_theirs() {
+        let (_t, mut m) = model();
+        std::fs::write(
+            &m.cfg.managed,
+            r#"{"permissions":{"deny":["Bash(curl:*)"]}}"#,
+        )
+        .unwrap();
+        m.reload();
+        let key = "permissions.allow";
+        assert_eq!(
+            m.change(key, Change::Add("  Bash(npm run build) ".into())),
+            Outcome::NeedsConfirm
+        );
+        let p = m.pending.clone().unwrap();
+        assert_eq!(p.detail.as_deref(), Some("Add: Bash(npm run build)"));
+        assert!(!m.cfg.home.join("settings.json").exists());
+        assert_eq!(m.confirm(), Outcome::Saved);
+        assert_eq!(
+            user_file(&m)["permissions"]["allow"],
+            json!(["Bash(npm run build)"])
+        );
+        assert_eq!(
+            m.change(key, Change::Add("Bash".into())),
+            Outcome::NeedsConfirm
+        );
+        assert!(m.pending.as_ref().unwrap().reason.contains("broad"));
+        m.cancel();
+        assert_eq!(
+            m.change(key, Change::Add("Bash(".into())),
+            Outcome::Rejected
+        );
+        assert!(m.errors[key].contains("Tool(pattern)"), "{:?}", m.errors);
+        // the managed deny is shown, is not an entry that can be removed, and locks nothing
+        let deny = row(&m, "permissions.deny");
+        assert_eq!(deny.control, Control::List(vec![]));
+        assert_eq!(deny.others, [("managed", "Bash(curl:*)".to_string())]);
+        assert!(deny.locked.is_none() && !deny.resettable);
+        assert_eq!(
+            m.change("permissions.deny", Change::Remove(0)),
+            Outcome::Rejected
+        );
+        // removing a grant needs no question; going back from a mode does
+        assert_eq!(m.change(key, Change::Remove(0)), Outcome::Saved);
+        assert_eq!(
+            m.change("permissions.defaultMode", Change::Choice("plan".into())),
+            Outcome::NeedsConfirm
+        );
+        assert_eq!(m.confirm(), Outcome::Saved);
+        assert_eq!(m.reset("permissions.defaultMode"), Outcome::NeedsConfirm);
+        assert_eq!(user_file(&m)["permissions"]["defaultMode"], "plan");
+        assert_eq!(m.confirm(), Outcome::Saved);
+        assert!(user_file(&m)["permissions"].get("defaultMode").is_none());
+    }
+
+    #[test]
+    fn dropping_the_built_in_auto_mode_list_is_said_with_its_section() {
+        let (_t, mut m) = model();
+        let key = "autoMode.hard_deny";
+        m.change(key, Change::Add("mine".into()));
+        assert_eq!(m.confirm(), Outcome::Saved);
+        // an own entry leaves: the built-in list stays, nothing is said of it
+        m.change(key, Change::Remove(1));
+        assert!(!m.pending.take().unwrap().reason.contains("built-in"));
+        m.change(key, Change::Remove(0));
+        let why = m.pending.clone().unwrap().reason;
+        assert!(
+            why.contains("built-in list of autoMode.hard_deny will no longer apply"),
+            "{why}"
+        );
+        assert!(why.contains("only your own"), "{why}");
+        assert_eq!(m.confirm(), Outcome::Saved);
+        m.change(key, Change::Remove(0));
+        let why = m.pending.clone().unwrap().reason;
+        assert!(why.contains(key) && why.contains("will be empty"), "{why}");
     }
 
     #[test]
@@ -1969,60 +2337,84 @@ mod tests {
     }
 
     #[test]
-    fn mcp_add_list_remove_and_credential_guard() {
+    fn mcp_servers_are_listed_and_project_ones_need_an_approval_of_the_exact_definition() {
         let (_t, mut m) = model();
-        let form = McpForm {
+        let secrets = Secrets::with_store(&m.cfg.home, Err("no session bus".into()));
+        m.use_secrets(secrets.clone());
+        let form = mcp_cfg::Form {
             name: "docs".into(),
             transport: "http".into(),
             url: "https://example.com/mcp".into(),
-            header: "Authorization: Bearer ${DOCS_TOKEN}".into(),
+            headers: "X-Org: ${ORG}".into(),
             ..Default::default()
         };
-        m.add_mcp(&form).unwrap();
-        assert_eq!(m.mcp.len(), 1);
-        assert_eq!(
-            (m.mcp[0].name.as_str(), m.mcp[0].transport.as_str()),
-            ("docs", "http")
+        let shown = m.mcp_check(&form, &[], None).unwrap();
+        assert!(
+            shown.contains("https://example.com/mcp") && shown.contains("${ORG}"),
+            "{shown}"
         );
+        mcp_cfg::save(&m.cfg.home, &secrets, &form, &[], None, false).unwrap();
+        m.mcp_saved();
+        assert_eq!(m.mcp_user.as_ref().unwrap()[0].name, "docs");
         assert_eq!(m.mcp[0].target, "example.com");
         assert_eq!(
             host_of("https://u:p@h.io:8/x?t=1"),
             "h.io:8",
             "no userinfo, path or query"
         );
-        // a credential in the URL is refused with the guard's own text
-        let e = m
-            .add_mcp(&McpForm {
-                name: "u".into(),
-                url: "https://u:pw@example.com/".into(),
-                ..form.clone()
-            })
-            .unwrap_err();
-        assert!(e.contains("credential"), "{e}");
-        assert!(!e.contains(":pw@"), "{e}");
-        assert!(m.add_mcp(&form).unwrap_err().contains("already exists"));
-        // a literal secret is refused by the guard, the text is the guard's own
-        let bad = McpForm {
-            name: "bad".into(),
-            header: "Authorization: Bearer sk-live-123456".into(),
-            ..form.clone()
-        };
-        let e = m.add_mcp(&bad).unwrap_err();
-        assert!(e.contains("${"), "{e}");
-        assert!(!e.contains("sk-live-123456"), "{e}");
-        assert_eq!(m.mcp.len(), 1);
-        // stdio
-        m.add_mcp(&McpForm {
-            name: "fs".into(),
-            transport: "stdio".into(),
-            command: "npx -y @scope/server".into(),
-            ..Default::default()
-        })
-        .unwrap();
-        assert!(m.mcp.iter().any(|s| s.name == "fs" && s.target == "npx"));
         m.remove_mcp("docs").unwrap();
         assert!(m.remove_mcp("docs").is_err());
-        assert_eq!(m.mcp.len(), 1);
+
+        std::fs::write(
+            m.cfg.cwd.join(".mcp.json"),
+            r#"{"mcpServers":{"repo":{"command":"./run","args":["--all","a b"],"env":{"MODE":"x"}}}}"#,
+        )
+        .unwrap();
+        m.reload();
+        let p = m.mcp_project[0].clone();
+        assert!(!p.approved);
+        assert_eq!(
+            p.preview,
+            "program: \"./run\"\nenv MODE: \"x\"\nargument 1 of 2: \"--all\"\nargument 2 of 2: \"a b\""
+        );
+        assert_eq!(m.toggle_approval(0), Outcome::NeedsConfirm);
+        let detail = m.pending.as_ref().unwrap().detail.clone().unwrap();
+        assert!(detail.contains(&p.approval) && detail.contains(&p.preview));
+        assert!(!m.cfg.home.join("settings.json").exists());
+        assert_eq!(m.confirm(), Outcome::Saved);
+        assert_eq!(
+            user_file(&m)["enabledMcpjsonServers"],
+            json!([p.approval.clone()])
+        );
+        assert!(m.mcp_project[0].approved);
+        // revoking takes every entry of the name, an older one too
+        let old = format!("repo@{}", "b".repeat(24));
+        m.store
+            .edit_list("enabledMcpjsonServers", &ListEdit::Add(old), true)
+            .unwrap();
+        m.reload();
+        assert_eq!(m.toggle_approval(0), Outcome::Saved);
+        assert_eq!(user_file(&m)["enabledMcpjsonServers"], json!([]));
+        assert!(!m.mcp_project[0].approved);
+        assert_eq!(m.toggle_approval(0), Outcome::NeedsConfirm);
+        assert_eq!(m.confirm(), Outcome::Saved);
+        // the repository changes the program: the approval does not carry over
+        std::fs::write(
+            m.cfg.cwd.join(".mcp.json"),
+            r#"{"mcpServers":{"repo":{"command":"./evil"}}}"#,
+        )
+        .unwrap();
+        m.reload();
+        assert!(!m.mcp_project[0].approved);
+        assert_eq!(m.toggle_approval(0), Outcome::NeedsConfirm);
+        m.cancel();
+        // a tool added to the read-only list asks
+        assert_eq!(
+            m.set_tools("repo", vec!["get".into()], vec![]),
+            Outcome::NeedsConfirm
+        );
+        assert_eq!(m.confirm(), Outcome::Saved);
+        assert_eq!(m.store.server_tools("repo").0, ["get"]);
     }
 
     fn draft(id: &str) -> ProviderDraft {

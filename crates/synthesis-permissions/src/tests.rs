@@ -5272,3 +5272,49 @@ fn the_agent_never_starts_synt_engine_whatever_the_rules_or_mode() {
         }
     }
 }
+
+#[test]
+fn check_rule_accepts_what_the_matcher_reads_and_names_what_it_would_ignore() {
+    for ok in [
+        "Bash",
+        "Bash(npm run test:*)",
+        "Bash(echo (a))",
+        "Read(./secrets/**)",
+        "Edit(//etc/hosts)",
+        "WebFetch(domain:example.com)",
+        "MemoryWrite(scope:user)",
+        "Task(reviewer)",
+        "mcp__github",
+        "mcp__github__*",
+        "mcp__github__list",
+        "browser_*",
+    ] {
+        assert_eq!(Permissions::check_rule(ok, true), Ok(()), "{ok}");
+        assert_eq!(Permissions::check_rule(ok, false), Ok(()), "{ok}");
+    }
+    for bad in [
+        "",
+        " Bash",
+        "*",
+        "Ba*",
+        "Bash(",
+        "Bash)",
+        "Bash()",
+        "Bash(ls) x",
+        "rm -rf",
+        "Bash(a\nb)",
+        "WebFetch(example.com)",
+        "WebFetch(domain:*.example.com)",
+        "WebSearch(rust)",
+        "mcp__srv__tool(x)",
+        "MemoryWrite(user)",
+    ] {
+        assert!(Permissions::check_rule(bad, true).is_err(), "{bad} allow");
+        assert!(Permissions::check_rule(bad, false).is_err(), "{bad} deny");
+    }
+    // wider than one server: a deny may, an allow may not
+    for broad in ["mcp__*", "mcp__git*", "terminal_*"] {
+        assert!(Permissions::check_rule(broad, true).is_err(), "{broad}");
+        assert_eq!(Permissions::check_rule(broad, false), Ok(()), "{broad}");
+    }
+}

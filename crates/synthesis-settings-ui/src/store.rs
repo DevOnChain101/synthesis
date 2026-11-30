@@ -10,7 +10,9 @@ use synthesis_settings::{
     UiSettings, edit_json_atomic, load_settings_layers, local_settings_path, read_json,
 };
 
-use crate::schema::{Edit, Field, Kind, Scope, SettingsSchema, merge_price, validate_kind};
+use crate::schema::{
+    Edit, Field, Kind, ListItem, Scope, SettingsSchema, merge_price, validate_item, validate_kind,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
@@ -34,6 +36,15 @@ pub struct Entry {
     pub user_value: Option<Value>,
     /// Layers that hold the key but cannot set it, with the reason.
     pub refused: Vec<(Origin, String)>,
+    /// Entries in force from other files than the user's (union lists): shown, never edited.
+    pub others: Vec<(Origin, String)>,
+}
+
+/// One change of one entry of a list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListEdit {
+    Add(String),
+    Remove(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -169,7 +180,7 @@ impl SettingsStore {
         let f = self.schema.field(key)?;
         match f.edit {
             Edit::No(r) => Some(r.into()),
-            _ if self.entry(key).is_some_and(|e| e.origin == Origin::Managed) => {
+            _ if !f.union() && self.entry(key).is_some_and(|e| e.origin == Origin::Managed) => {
                 Some("set by the managed settings file".into())
             }
             _ => None,
@@ -226,9 +237,173 @@ impl SettingsStore {
         Ok(self.diagnostics.clone())
     }
 
-    /// Removes `key` from the USER file (back to the default or a lower layer).
+    /// The `read_tools` / `write_tools` lists of one MCP server in the USER file.
+    pub fn server_tools(&self, server: &str) -> (Vec<String>, Vec<String>) {
+        let doc = read_json(&self.user_path, "settings").ok().flatten();
+        let list = |k: &str| -> Vec<String> {
+            doc.as_ref()
+                .and_then(|d| d["synt"]["mcp"]["servers"][server][k].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        };
+        (list("read_tools"), list("write_tools"))
+    }
+
+    /// Replaces both tool lists of one server; its other keys stay. A tool added to `read_tools`
+    /// or taken from `write_tools` weakens the read-before-write guard and needs `confirmed`.
+    pub fn set_server_tools(
+        &mut self,
+        server: &str,
+        read: &[String],
+        write: &[String],
+        confirmed: bool,
+    ) -> Result<Vec<String>, SetError> {
+        let key = "synt.mcp.servers";
+        let bad = |why: &str| SetError::Invalid {
+            key: key.into(),
+            why: why.into(),
+        };
+        if !synthesis_mcp::valid_server_name(server) {
+            return Err(bad("invalid server name"));
+        }
+        if read.iter().chain(write).any(|t| {
+            t.is_empty()
+                || t.len() > 128
+                || !t
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-./:".contains(&b))
+        }) {
+            return Err(bad("a tool name is letters, digits and _ - . / :"));
+        }
+        let (old_read, old_write) = self.server_tools(server);
+        let weaker = read.iter().any(|t| !old_read.contains(t))
+            || old_write.iter().any(|t| !write.contains(t));
+        if weaker && !confirmed {
+            return Err(SetError::NeedsConfirmation {
+                key: key.into(),
+                reason: "a tool treated as read-only may write without having read first".into(),
+            });
+        }
+        edit_json_atomic(&self.user_path, "user settings", |doc| {
+            for (name, list) in [("read_tools", read), ("write_tools", write)] {
+                let value = (!list.is_empty()).then(|| serde_json::json!(list));
+                apply(doc, &["synt", "mcp", "servers", server, name], value)?;
+            }
+            Ok(())
+        })
+        .map_err(|e| SetError::Io {
+            key: key.into(),
+            msg: e.to_string(),
+        })?;
+        self.reload();
+        Ok(self.diagnostics.clone())
+    }
+
+    /// Removes `key` from the USER file (back to the default or a lower layer). A permission or
+    /// auto mode key needs [`Self::unset_confirmed`]: going back can widen what runs.
     pub fn unset(&mut self, key: &str) -> Result<Vec<String>, SetError> {
+        // nor may a reset drop safeguards whose removal one by one is asked about
+        let guarded = self
+            .schema
+            .field(key)
+            .is_some_and(|f| f.confirm_remove.is_some());
+        if guarded || resets_need_confirmation(key) {
+            return Err(SetError::NeedsConfirmation {
+                key: key.into(),
+                reason: "going back to the default can change what runs without asking".into(),
+            });
+        }
         self.write(key, None, true)
+    }
+
+    /// [`Self::unset`] after the person confirmed it.
+    pub fn unset_confirmed(&mut self, key: &str) -> Result<Vec<String>, SetError> {
+        self.write(key, None, true)
+    }
+
+    /// Adds or removes one entry of a list in the USER file, applied to the list the file holds at
+    /// the moment of writing: entries of other files are never copied into it.
+    pub fn edit_list(
+        &mut self,
+        key: &str,
+        edit: &ListEdit,
+        confirmed: bool,
+    ) -> Result<Vec<String>, SetError> {
+        let bad = |why: String| SetError::Invalid {
+            key: key.into(),
+            why,
+        };
+        let f = self
+            .schema
+            .field(key)
+            .ok_or_else(|| SetError::UnknownKey(key.into()))?
+            .clone();
+        let Kind::List(item) = f.kind else {
+            return Err(bad("is not a list".into()));
+        };
+        if let Edit::No(r) = f.edit {
+            return Err(SetError::NotEditable {
+                key: key.into(),
+                reason: r.into(),
+            });
+        }
+        self.reload();
+        if !f.union() && self.entry(key).is_some_and(|e| e.origin == Origin::Managed) {
+            return Err(SetError::Locked { key: key.into() });
+        }
+        // checked before the question: no confirmation is asked for an entry that cannot be saved
+        if let ListEdit::Add(s) = edit {
+            validate_item(item, s).map_err(bad)?;
+            if has_secret_literal(&Value::String(s.clone())) {
+                return Err(bad(
+                    "looks like a credential; settings never hold credentials".into(),
+                ));
+            }
+        }
+        if let Some(r) = f.list_confirm(matches!(edit, ListEdit::Add(_)))
+            && !confirmed
+        {
+            return Err(SetError::NeedsConfirmation {
+                key: key.into(),
+                reason: r.into(),
+            });
+        }
+        let path: Vec<&str> = f.path().collect();
+        // an auto mode list replaces the built-in one: a first entry keeps it
+        let built_in = key.starts_with("autoMode.");
+        edit_json_atomic(&self.user_path, "user settings", |doc| {
+            let found = path.iter().try_fold(&*doc, |d, seg| d.get(seg));
+            let mut list = match found {
+                None if matches!(edit, ListEdit::Remove(_)) => return Ok(()),
+                None if built_in => vec![Value::String(DEFAULTS.into())],
+                None => vec![],
+                Some(Value::Array(a)) => a.clone(),
+                Some(_) => return Err(invalid(format!("{key}: it is not a list"))),
+            };
+            match edit {
+                ListEdit::Add(s) => {
+                    if !list.iter().any(|x| x.as_str() == Some(s)) {
+                        list.push(Value::String(s.clone()));
+                    }
+                }
+                ListEdit::Remove(s) => list.retain(|x| x.as_str() != Some(s)),
+            }
+            let only_default = built_in && list.len() == 1 && list[0] == DEFAULTS;
+            apply(doc, &path, (!only_default).then_some(Value::Array(list)))?;
+            check_loaders(doc, key)
+        })
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::InvalidInput => bad(e.to_string()),
+            _ => SetError::Io {
+                key: key.into(),
+                msg: e.to_string(),
+            },
+        })?;
+        self.reload();
+        Ok(self.diagnostics.clone())
     }
 
     fn write(
@@ -261,8 +436,20 @@ impl SettingsStore {
             }
             _ => {}
         }
-        if self.entry(key).is_some_and(|e| e.origin == Origin::Managed) {
+        if !f.union() && self.entry(key).is_some_and(|e| e.origin == Origin::Managed) {
             return Err(SetError::Locked { key: key.into() });
+        }
+        // rules and folders change one entry at a time, so that removing one is asked about
+        if value.is_some()
+            && matches!(
+                f.kind,
+                Kind::List(ListItem::Rule { .. } | ListItem::Directory)
+            )
+        {
+            return Err(SetError::NotEditable {
+                key: key.into(),
+                reason: "its entries are added and removed one at a time".into(),
+            });
         }
         if let Some(v) = &value {
             validate_kind(f.kind, v).map_err(bad)?;
@@ -290,6 +477,13 @@ impl SettingsStore {
         self.reload();
         Ok(self.diagnostics.clone())
     }
+}
+
+/// In an `autoMode` list: the built-in list.
+const DEFAULTS: &str = "$defaults";
+
+fn resets_need_confirmation(key: &str) -> bool {
+    key.starts_with("permissions.") || key.starts_with("autoMode.")
 }
 
 fn invalid(msg: String) -> std::io::Error {
@@ -404,13 +598,22 @@ fn refusal(f: &Field, o: Origin, v: &Value, trusted: bool) -> Option<String> {
 }
 
 fn entry_of(f: &Field, layers: &[Layer], trusted: bool) -> Entry {
-    let is_list = matches!(f.kind, Kind::List(_));
+    let mut others = vec![];
     let mut value: Option<Value> = None;
     let mut origin = Origin::Default;
     let mut refused = vec![];
     let mut user_value = None;
     for l in layers {
-        let Some(v) = l.doc.as_ref().and_then(|d| lookup(d, f)) else {
+        let found = l.doc.as_ref().and_then(|d| lookup(d, f));
+        // a layer's `autoMode` object replaces the whole section, the keys it does not name too
+        if f.key.starts_with("autoMode.")
+            && l.origin == Origin::Managed
+            && l.doc.as_ref().is_some_and(|d| d["autoMode"].is_object())
+        {
+            (value, origin) = (found.cloned(), l.origin);
+            continue;
+        }
+        let Some(v) = found else {
             continue;
         };
         if l.origin == Origin::User {
@@ -420,7 +623,17 @@ fn entry_of(f: &Field, layers: &[Layer], trusted: bool) -> Entry {
             refused.push((l.origin, format!("{}: {why}", layer_name(l.origin))));
             continue;
         }
-        value = match (is_list, value.take(), v) {
+        if f.union()
+            && l.origin != Origin::User
+            && let Some(a) = v.as_array()
+        {
+            others.extend(
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(|x| (l.origin, x.to_string())),
+            );
+        }
+        value = match (f.union(), value.take(), v) {
             (true, Some(Value::Array(mut a)), Value::Array(b)) => {
                 for x in b {
                     if !a.contains(x) {
@@ -439,6 +652,7 @@ fn entry_of(f: &Field, layers: &[Layer], trusted: bool) -> Entry {
         origin,
         user_value,
         refused,
+        others,
     }
 }
 

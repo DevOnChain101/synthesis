@@ -478,9 +478,31 @@ fn validate_mcp_server(v: &Value, at: &str, p: &mut P) {
         "env",
         "environment",
         "headers",
+        // per-server limits and filters the MCP client reads (docs/MCP.md)
+        "enabled_tools",
+        "disabled_tools",
+        "tool_timeout_sec",
+        "toolTimeoutSec",
+        "tool_timeout_ms",
+        "timeout",
+        "startup_timeout_sec",
+        "startupTimeoutSec",
+        "startup_timeout_ms",
     ];
     if !allowed_keys(v, &fields, at, p) {
         return;
+    }
+    for key in ["enabled_tools", "disabled_tools"] {
+        if let Some(x) = v.get(key) {
+            string_array(x, &format!("{at}.{key}"), p);
+        }
+    }
+    for key in &fields[10..] {
+        if v.get(key)
+            .is_some_and(|x| !finite(Some(x)).is_some_and(|f| f > 0.0))
+        {
+            p.push(format!("{at}.{key} must be a positive number"));
+        }
     }
     if v.get("type")
         .is_some_and(|t| !one_of(t, &["local", "remote", "stdio", "http", "sse"]))
