@@ -188,6 +188,10 @@ pub(super) struct Editors {
     pub notify_timeout: Entity<InputState>,
     pub network: bool,
     pub include_text: bool,
+    pub env_name: Entity<InputState>,
+    pub env_value: Entity<InputState>,
+    /// The variable being edited, as it was read.
+    pub env: Option<(String, Value)>,
     pub browser: BrowserEditors,
 }
 
@@ -210,6 +214,9 @@ impl Editors {
             notify_timeout: line("10", window, cx),
             network: false,
             include_text: false,
+            env_name: line("NAME", window, cx),
+            env_value: line("value", window, cx),
+            env: None,
             browser: BrowserEditors::new(window, cx),
         }
     }
@@ -276,6 +283,7 @@ impl SettingsView {
             Compound::Login { .. } => self.login_saved(c, window, cx),
             Compound::Profile { .. } => self.profile_clear(window, cx),
             Compound::Approve { .. } => {}
+            Compound::Env { .. } => self.env_clear(window, cx),
         }
     }
 
@@ -663,6 +671,100 @@ impl SettingsView {
             );
         }
         out.push(actions.into_any_element());
+        out
+    }
+
+    fn env_clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editors.env = None;
+        for i in [&self.editors.env_name, &self.editors.env_value] {
+            set_line(&i.clone(), "", window, cx);
+        }
+    }
+
+    pub(super) fn env_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let e = &self.editors;
+        let name = e.env_name.read(cx).value().trim().to_string();
+        let old = match &e.env {
+            Some((n, v)) if *n == name => Some(v.clone()),
+            _ => None,
+        };
+        let new = Some(e.env_value.read(cx).value().to_string());
+        self.ask_compound(Compound::Env { name, old, new }, window, cx);
+    }
+
+    pub(super) fn env_block(&self, m: &Model, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut out = vec![
+            anchor(&["env"]),
+            note(
+                "Variables the agent's commands, your hooks and the checks start with. Names that look like secrets are refused.",
+                t::MUTED,
+            ),
+        ];
+        let mut n = 0;
+        for (origin, v) in m.store.layers(&["env"]) {
+            for (name, value) in v.as_object().into_iter().flatten() {
+                let text = value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), String::from);
+                let mut lines = vec![san(&format!("{name}={text}"))];
+                if matches!(origin, Origin::Project | Origin::Local) && !m.trusted_project() {
+                    lines.push("not set: the project is not trusted".into());
+                }
+                let mut buttons = vec![];
+                if origin == Origin::User {
+                    let (k, old, shown) = (name.clone(), value.clone(), text.clone());
+                    if !text.chars().any(char::is_control) {
+                        buttons.push(button(format!("env-edit-{n}"), "Edit", false).on_click(
+                            cx.listener(move |this, _: &ClickEvent, w, cx| {
+                                let (a, b) = (
+                                    this.editors.env_name.clone(),
+                                    this.editors.env_value.clone(),
+                                );
+                                set_line(&a, &k, w, cx);
+                                set_line(&b, &shown, w, cx);
+                                this.editors.env = Some((k.clone(), old.clone()));
+                                cx.notify();
+                            }),
+                        ));
+                    }
+                    let (name, old) = (name.clone(), value.clone());
+                    buttons.push(button(format!("env-rm-{n}"), "Remove", false).on_click(
+                        cx.listener(move |this, _: &ClickEvent, w, cx| {
+                            let c = Compound::Env {
+                                name: name.clone(),
+                                old: Some(old.clone()),
+                                new: None,
+                            };
+                            this.ask_compound(c, w, cx)
+                        }),
+                    ));
+                }
+                n += 1;
+                let other = (origin != Origin::User).then(|| origin_label(origin));
+                out.push(entry_row(lines, other, buttons));
+            }
+        }
+        if n == 0 {
+            out.push(note("No variables.", t::MUTED));
+        }
+        for (text, input) in [
+            ("Name", &self.editors.env_name),
+            ("Value", &self.editors.env_value),
+        ] {
+            out.push(label(text));
+            out.push(Input::new(input).into_any_element());
+        }
+        out.extend(self.error_of(m, "env"));
+        out.push(
+            div()
+                .flex()
+                .mt(px(6.))
+                .child(
+                    button("env-save", "Save variable", true)
+                        .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.env_save(w, cx))),
+                )
+                .into_any_element(),
+        );
         out
     }
 

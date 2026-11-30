@@ -362,7 +362,7 @@ fn every_key_belongs_to_a_named_group_of_its_tab() {
         let mut uniq = groups.clone();
         uniq.sort();
         uniq.dedup();
-        assert!(uniq.len() <= 9, "{sec:?}: {uniq:?}");
+        assert!(uniq.len() <= 11, "{sec:?}: {uniq:?}");
     }
 }
 

@@ -376,6 +376,11 @@ pub enum Control {
         text: String,
         range: String,
     },
+    /// Choices that can be on together; none: every one asks.
+    Multi {
+        opts: &'static [&'static str],
+        on: Vec<String>,
+    },
     /// The entries of the user file (the ones in force when the row is locked).
     List(Vec<String>),
     /// A whole percentage dragged on a slider.
@@ -1015,6 +1020,16 @@ impl Model {
             },
             Kind::List(_) if locked => Control::List(self.list_items(&f.key)),
             Kind::List(_) => Control::List(self.user_items(&f.key)),
+            Kind::Choices(opts) => Control::Multi {
+                opts,
+                on: value["auto"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect(),
+            },
             // a program path is typed like a number
             Kind::Program => Control::Number {
                 text: value.as_str().unwrap_or_default().into(),
@@ -1144,6 +1159,28 @@ impl Model {
         }
         let value = match (c, f.kind) {
             (Change::Bool(b), _) => json!(b),
+            // a click turns one choice on or off, in the schema's order
+            (Change::Choice(s), Kind::Choices(opts)) => {
+                let Control::Multi { mut on, .. } = self.row(&f).control else {
+                    return Outcome::Rejected;
+                };
+                match on.iter().position(|x| *x == s) {
+                    Some(i) => {
+                        on.remove(i);
+                    }
+                    None => on.push(s),
+                }
+                let auto: Vec<&str> = opts
+                    .iter()
+                    .copied()
+                    .filter(|o| on.iter().any(|x| x == o))
+                    .collect();
+                if auto.is_empty() {
+                    json!("all")
+                } else {
+                    json!({ "auto": auto })
+                }
+            }
             (Change::Choice(s), _) => json!(s),
             // an unparsable text goes on as a string: the schema's own message says what is expected
             (Change::Text(t), Kind::Int { .. } | Kind::Percent { .. }) => t
@@ -1175,8 +1212,22 @@ impl Model {
                     reason
                 };
                 // the price table and the long notices describe themselves
-                let detail = (key != PRICING && key != ORCHESTRATOR)
-                    .then(|| format!("{key} = {}", show_value(&value)));
+                let detail = (key != PRICING && key != ORCHESTRATOR).then(|| match f.kind {
+                    // one chosen action per line
+                    Kind::Choices(_) => std::iter::once(format!("{key}:"))
+                        .chain(
+                            value["auto"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                                .map(|a| format!("may skip the card: {a}")),
+                        )
+                        .chain((value == "all").then(|| "every action waits for your click".into()))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    _ => format!("{key} = {}", show_value(&value)),
+                });
                 self.ask(&f, Action::Set(value), reason, detail)
             }
             r => self.done(key, r),
@@ -1979,6 +2030,33 @@ mod tests {
         let r = row(&m, "enableAllProjectMcpServers");
         assert!(r.locked.as_deref().unwrap().contains("does not honour"));
         assert_eq!(r.origin, Origin::Default);
+    }
+
+    #[test]
+    fn the_conductor_choices_toggle_one_at_a_time_and_ask_with_each_on_a_line() {
+        let (_t, mut m) = model();
+        const KEY: &str = "synt.conductor.confirm";
+        for (click, auto) in [
+            ("interrupt", json!({"auto": ["interrupt"]})),
+            (
+                "send_message",
+                json!({"auto": ["send_message", "interrupt"]}),
+            ),
+            ("interrupt", json!({"auto": ["send_message"]})),
+            ("send_message", json!("all")),
+        ] {
+            assert_eq!(
+                m.change(KEY, Change::Choice(click.into())),
+                Outcome::NeedsConfirm
+            );
+            let detail = m.pending.as_ref().unwrap().detail.clone().unwrap();
+            assert!(
+                detail.starts_with(KEY) && detail.lines().count() >= 2,
+                "{detail}"
+            );
+            assert_eq!(m.confirm(), Outcome::Saved);
+            assert_eq!(user_file(&m)["synt"]["conductor"]["confirm"], auto);
+        }
     }
 
     #[test]

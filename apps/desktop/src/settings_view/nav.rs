@@ -73,9 +73,9 @@ impl Nav {
             Nav::Notifications
         } else if is("synt.browser.") {
             Nav::Browser
-        } else if is("synt.orchestrator.") {
+        } else if is("synt.orchestrator.") || is("synt.conductor.") {
             Nav::SuperAgent
-        } else if is("synt.desktop.sessions.") || key == "synt.peers" {
+        } else if is("synt.desktop.sessions.") || is("synt.peers.") {
             Nav::Sessions
         } else if is("synt.desktop.wsl.")
             || key == "synt.desktop.max_cost_usd"
@@ -136,7 +136,9 @@ impl Nav {
                 "synt.notify.include_text notification",
             ],
             Nav::Instructions => &["agents.md instructions", "skills", "sub-agents commands"],
+            Nav::Sandbox => &["env command environment variables"],
             Nav::Advanced => &[
+                "claude.readuserconfig",
                 "settings.json synt.json",
                 "open file",
                 "reveal folder",

@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use synthesis_config::{Env, LoadContext, ProjectTrust};
 use synthesis_settings_ui::{
-    Approval, CheckForm, Compound, HookAt, HookForm, LoginForm, NotifyForm, SetError, SettingsStore,
+    Approval, CheckForm, Compound, HookAt, HookForm, ListEdit, LoginForm, NotifyForm, SetError,
+    SettingsStore,
 };
 
 struct Fx {
@@ -443,5 +444,95 @@ fn profiles_take_domains_only_and_keep_what_they_hold() {
     assert_eq!(
         fx.read()["synt"]["browser"]["approved"]["profiles"],
         json!([])
+    );
+}
+
+#[test]
+fn env_variables_are_shown_as_written_and_never_secret_or_pointing_into_the_project() {
+    let fx = Fx::new();
+    fx.write(&fx.user(), json!({"env": {"KEEP": 1, "FOO": "old"}}));
+    let mut s = fx.open();
+    let set = |name: &str, old: Option<Value>, new: &str| Compound::Env {
+        name: name.into(),
+        old,
+        new: Some(new.into()),
+    };
+    let inside = fx.path("proj/hook.py");
+    let bad_path = std::env::join_paths([fx.path("bin"), fx.path("proj")]).unwrap();
+    let require = format!("--require={inside}");
+    for (name, v) in [
+        ("MY_API_KEY", "x"),
+        ("SYNT_HOME", "x"),
+        ("1BAD", "x"),
+        ("A", "line\nbreak"),
+        ("A", "ghp_abcdefgh12345678"),
+        ("PATH", "bin"),
+        ("PATH", bad_path.to_str().unwrap()),
+        ("BASH_ENV", inside.as_str()),
+        ("BASH_ENV", "./rc"),
+        ("NODE_OPTIONS", require.as_str()),
+    ] {
+        assert!(s.commit(&set(name, None, v), true).is_err(), "{name}={v}");
+    }
+    let c = set("FOO", Some(json!("old")), "two  words ");
+    let q = s.question(&c).unwrap();
+    assert!(q.detail.ends_with("FOO=\"two  words \""), "{}", q.detail);
+    assert!(s.commit(&c, false).is_err());
+    s.commit(&c, true).unwrap();
+    // a variable that is already set is edited, never silently replaced
+    assert!(s.commit(&set("FOO", None, "x"), true).is_err());
+    s.commit(&set("PATH", None, &fx.path("bin")), true).unwrap();
+    assert_eq!(fx.read()["env"]["KEEP"], 1);
+    assert_eq!(fx.read()["env"]["FOO"], "two  words ");
+    fx.write(&fx.root.join("m.json"), json!({"env": {"FOO": "managed"}}));
+    let c = set("FOO", Some(json!("two  words ")), "x");
+    assert!(matches!(s.commit(&c, true), Err(SetError::Locked { .. })));
+}
+
+#[test]
+fn the_remaining_keys_are_written_as_their_loaders_read_them() {
+    let fx = Fx::new();
+    let mut s = fx.open();
+    for (key, value) in [
+        ("synt.orchestrator.max_parallel_workers", json!(4)),
+        ("synt.orchestrator.attempt.max_wall_secs", json!(60)),
+        ("synt.orchestrator.planner.mode", json!("model")),
+        ("synt.orchestrator.planner.model", json!("acme/big")),
+        ("synt.conductor.confirm", json!({"auto": ["interrupt"]})),
+        ("synt.conductor.model", json!("acme/big")),
+        ("synt.peers.enabled", json!(true)),
+        ("synt.peers.max_cost_usd", json!(0.5)),
+    ] {
+        s.set_confirmed(key, value.clone())
+            .or_else(|_| s.set(key, value))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(s.diagnostics.is_empty(), "{key}: {:?}", s.diagnostics);
+    }
+    for (key, bad) in [
+        ("synt.conductor.confirm", json!({"auto": ["close"]})),
+        ("synt.conductor.confirm", json!({"auto": []})),
+        ("synt.conductor.model", json!("big")),
+        ("synt.orchestrator.planner.model", json!("a b")),
+        ("synt.orchestrator.planner.max_cost_usd", json!(11)),
+    ] {
+        assert!(s.set_confirmed(key, bad.clone()).is_err(), "{key} {bad}");
+    }
+    let add = ListEdit::Add("git log\u{202e}".into());
+    assert!(
+        s.edit_list("synt.peers.share_commands", &add, true)
+            .is_err()
+    );
+    let add = ListEdit::Add("git status".into());
+    let k = "synt.peers.share_commands";
+    assert!(s.edit_list(k, &add, false).is_err());
+    s.edit_list(k, &add, true).unwrap();
+    // a reset can widen what peers may do: it asks
+    assert!(matches!(
+        s.unset("synt.peers.allow"),
+        Err(SetError::NeedsConfirmation { .. })
+    ));
+    assert_eq!(
+        fx.read()["synt"]["peers"]["share_commands"],
+        json!(["git status"])
     );
 }

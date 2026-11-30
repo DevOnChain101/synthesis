@@ -408,7 +408,7 @@ impl SettingsView {
                     continue;
                 }
                 let (placeholder, number) = match f.kind {
-                    Kind::Text if f.key == "autoMode.model" => ("provider/model", true),
+                    Kind::Text if f.key.ends_with("model") => ("provider/model", true),
                     Kind::Int { .. } | Kind::Float { .. } => ("unset", true),
                     Kind::Program => ("/absolute/path/to/program, then Enter", true),
                     Kind::Text => ("default distro", true),
@@ -1332,7 +1332,7 @@ impl SettingsView {
                 }
                 ctl = ctl.child(s);
             }
-            Control::Choice { opts, cur } => {
+            Control::Choice { opts, .. } | Control::Multi { opts, .. } => {
                 let mut seg = div()
                     .debug_selector({
                         let k = key.clone();
@@ -1346,7 +1346,12 @@ impl SettingsView {
                     .rounded(px(9.))
                     .bg(alpha(t::TEXT, 0.07));
                 for &o in *opts {
-                    let (k, v, on) = (key.clone(), o.to_string(), o == cur);
+                    let on = match &r.control {
+                        Control::Choice { cur, .. } => o == cur,
+                        Control::Multi { on, .. } => on.iter().any(|x| x == o),
+                        _ => false,
+                    };
+                    let (k, v) = (key.clone(), o.to_string());
                     let (k2, v2) = (k.clone(), v.clone());
                     let mut b = div()
                         .id(SharedString::from(format!("opt-{key}-{o}")))
@@ -1755,6 +1760,10 @@ impl SettingsView {
                 .chain([("Hooks of each event", self.hooks_block(m, cx))])
                 .collect(),
             Nav::Execution => vec![("Required checks", self.checks_block(m, cx))],
+            Nav::Sandbox => Self::wsl_note(m)
+                .into_iter()
+                .chain([("Command environment (env)", self.env_block(m, cx))])
+                .collect(),
             Nav::Browser => Self::wsl_note(m)
                 .into_iter()
                 .chain([
@@ -1799,6 +1808,16 @@ impl SettingsView {
                 ),
             ],
             Nav::Advanced => vec![
+                (
+                    "Not used",
+                    vec![
+                        small(
+                            "claude.readUserConfig in synt.json is accepted but does nothing: Synthesis reads no settings of other tools, so there is no switch.",
+                            t::MUTED,
+                        )
+                        .into_any_element(),
+                    ],
+                ),
                 ("Files", self.files_block(m, cx)),
                 ("Doctor", self.doctor_block(m, cx)),
             ],

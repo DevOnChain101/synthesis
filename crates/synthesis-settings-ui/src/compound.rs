@@ -117,6 +117,48 @@ pub enum Compound {
     },
     /// Adds or removes one pre-approval.
     Approve { what: Approval, add: bool },
+    /// Sets or removes one variable of `env`.
+    Env {
+        name: String,
+        old: Option<Value>,
+        new: Option<String>,
+    },
+}
+
+/// A variable the loader takes and that points hooks at no project code.
+fn env_ok(name: &str, value: &str, guard: &Guard) -> Result<(), String> {
+    let mut c = name.chars();
+    if name.len() > 200
+        || !c
+            .next()
+            .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
+        || !c.all(|x| x.is_ascii_alphanumeric() || x == '_')
+    {
+        return Err("name: letters, digits and _, not starting with a digit".into());
+    }
+    if synthesis_settings::is_secret_env_key(name) {
+        return Err(format!(
+            "{name}: a secret-shaped name is refused (settings never hold credentials)"
+        ));
+    }
+    plain("value", value, 4096)?;
+    let inside =
+        || format!("value: {name} would point into the workspace; hooks run outside the sandbox");
+    if name.eq_ignore_ascii_case("PATH") {
+        // an empty or relative folder is the current one
+        if std::env::split_paths(value)
+            .any(|p| !p.is_absolute() || guard.names(&p.to_string_lossy(), true))
+        {
+            return Err("value: every PATH folder is absolute and outside the workspace".into());
+        }
+        return Ok(());
+    }
+    // `NODE_OPTIONS=--require=/w/x.js`, `BASH_ENV`, `LD_PRELOAD`, path lists
+    let named = value
+        .split([' ', '='])
+        .flat_map(|w| std::env::split_paths(w.trim_matches(['"', '\''])).collect::<Vec<_>>())
+        .any(|p| guard.names(&p.to_string_lossy(), true));
+    if named { Err(inside()) } else { Ok(()) }
 }
 
 fn lines(text: &str) -> impl Iterator<Item = &str> {
@@ -978,6 +1020,51 @@ impl SettingsStore {
                         confirm: add,
                     },
                     edit: Box::new(move |doc| change_approval(doc, &value, list, add)),
+                })
+            }
+            Compound::Env { name, old, new } => {
+                let key = "env";
+                if self.managed_has(&["env", name]) {
+                    return Err(SetError::Locked { key: key.into() });
+                }
+                if let Some(v) = new {
+                    env_ok(name, v, &guard).map_err(bad(key))?;
+                }
+                let line = |v: &Value| {
+                    format!(
+                        "{}={}",
+                        sanitize_for_display(name),
+                        sanitize_for_display(&v.to_string())
+                    )
+                };
+                let new = new.as_ref().map(|v| json!(v));
+                let mut detail = vec![];
+                if let Some(o) = old {
+                    detail.push(format!(
+                        "{}: {}",
+                        if new.is_some() { "replaces" } else { "removes" },
+                        line(o)
+                    ));
+                }
+                detail.extend(new.as_ref().map(line));
+                let (name, old) = (name.clone(), old.clone());
+                Ok(Plan {
+                    question: Question {
+                        key,
+                        label: "the command environment",
+                        reason: "Every command of the agent, your hooks and the checks start with this environment; a variable can change which programs and code they load".into(),
+                        detail: detail.join("\n"),
+                        confirm: true,
+                    },
+                    edit: Box::new(move |doc| {
+                        if doc.get("env").and_then(|e| e.get(&name)) != old.as_ref() {
+                            return Err(match old {
+                                Some(_) => GONE.into(),
+                                None => format!("{name}: it is already set; edit it"),
+                            });
+                        }
+                        apply(doc, &["env", &name], new.clone()).map_err(|e| e.to_string())
+                    }),
                 })
             }
             Compound::Notify(form) => {

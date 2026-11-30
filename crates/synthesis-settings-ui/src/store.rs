@@ -525,6 +525,18 @@ impl SettingsStore {
                 ));
             }
         }
+        // the loaders ignore a model name with blanks; the conductor wants provider/model
+        if matches!(
+            key,
+            "synt.conductor.model" | "synt.orchestrator.planner.model"
+        ) && let Some(m) = value.as_ref().and_then(Value::as_str)
+            && (m.len() > 200
+                || m.chars()
+                    .any(|c| c.is_whitespace() || synthesis_config::is_invisible_or_blank(c))
+                || (key == "synt.conductor.model" && !m.contains('/')))
+        {
+            return Err(bad("write a model as provider/model, without spaces".into()));
+        }
         if let (Kind::Program, Some(p)) = (f.kind, value.as_ref().and_then(Value::as_str)) {
             self.guard().program(p).map_err(bad)?;
         }
@@ -552,7 +564,14 @@ impl SettingsStore {
 const DEFAULTS: &str = "$defaults";
 
 fn resets_need_confirmation(key: &str) -> bool {
-    key.starts_with("permissions.") || key.starts_with("autoMode.")
+    [
+        "permissions.",
+        "autoMode.",
+        "synt.peers.",
+        "synt.conductor.",
+    ]
+    .iter()
+    .any(|p| key.starts_with(p))
 }
 
 pub(crate) fn invalid(msg: String) -> std::io::Error {
