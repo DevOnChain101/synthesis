@@ -1,6 +1,6 @@
 //! Development only (feature `shot`): the home alone, on the sample data, inside the panel's frame, offscreen to a PNG.
 //! `cargo run -p synthesis-desktop --features shot --example home_shot -- /dir` writes
-//! `home-{normal,card,empty,loading,error}.png` and `home-welcome{,-empty,-models,-picker}.png` (the main thread is needed, so it is an example, not a test).
+//! `home-{normal,queue,queue-card,card,empty,loading,error}.png` and `home-welcome{,-empty,-models,-picker}.png` (the main thread is needed, so it is an example, not a test).
 //! `main.rs` does not know this view: the shell's own `--view super-agent` shot shows the home once it is wired in.
 
 use std::{path::Path, sync::Arc};
@@ -88,7 +88,7 @@ fn sample_usage() -> UsageData {
     b.finish()
 }
 
-/// `state`: normal, queue, card, empty, loading, error, welcome, welcome-empty, welcome-models, welcome-picker.
+/// `state`: normal, queue, queue-card, card, empty, loading, error, welcome, welcome-empty, welcome-models, welcome-picker.
 pub fn render(path: &Path, state: &str, (w, h): (f32, f32)) -> Result<(), Err> {
     let text = gpui_platform::current_platform(true).text_system();
     let mut cx = HeadlessAppContext::with_platform(
@@ -108,8 +108,9 @@ pub fn render(path: &Path, state: &str, (w, h): (f32, f32)) -> Result<(), Err> {
             if state == "normal" || state == "queue" {
                 o.set_waiting_tools(vec![("s1".into(), "Fix the flaky login test".into())], cx);
             }
-            if state == "queue" {
+            if state.starts_with("queue") {
                 o.state.queue = Some(crate::superagent::outcomes::sample::queue());
+                o.state.one_tap = true;
             }
             match state {
                 "empty" => o.state.items.clear(),
@@ -125,6 +126,9 @@ pub fn render(path: &Path, state: &str, (w, h): (f32, f32)) -> Result<(), Err> {
             if state == "card" {
                 v.review("o_auth", cx);
             }
+            if state == "queue-card" {
+                v.review_decision("o_auth", Some("d_7f3a".into()), cx);
+            }
             if state.starts_with("welcome") {
                 v.welcome.set_data(Some(if state == "welcome-empty" {
                     UsageData::default()
@@ -138,6 +142,9 @@ pub fn render(path: &Path, state: &str, (w, h): (f32, f32)) -> Result<(), Err> {
             if state == "queue" {
                 v.show_lapsed = true;
                 v.show_answered = true;
+                // the contract row was put off; the cursor is on the one-tap row
+                v.snoozed = Some([("d_7f3a".to_string(), SAMPLE_NOW + 3_000_000)].into());
+                v.cursor = Some(3);
             }
             v
         });

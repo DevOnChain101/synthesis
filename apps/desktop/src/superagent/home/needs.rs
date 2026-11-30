@@ -11,6 +11,7 @@ use gpui::{
 use super::data::{Model, NeedRow};
 use super::{HomeView, RowSpec, row, section};
 use crate::approvals::Kind;
+use crate::superagent::chat::asks::real;
 use crate::superagent::kit::{self, ButtonKind, Status};
 use crate::superagent::tokens as t;
 use synthesis_view::outcomes::Tier;
@@ -55,6 +56,17 @@ impl HomeView {
                     .into_any_element(),
             );
         }
+        if let Some(n) = self.tap_note(cx) {
+            rows.push(
+                kit::text(t::T2, t::W_REGULAR, t::SOFT_BEIGE)
+                    .debug_selector(|| "home-tap-note".to_string())
+                    .whitespace_normal()
+                    .px(px(t::S4))
+                    .py(px(t::S2))
+                    .child(n)
+                    .into_any_element(),
+            );
+        }
         if m.needs.is_empty() && m.gaps.is_none() {
             rows.push(
                 kit::text(t::T2, t::W_REGULAR, t::TEXT)
@@ -83,18 +95,45 @@ impl HomeView {
         section("home-needs", "Needs you", m.needs.len(), rows).into_any_element()
     }
 
+    /// What became of the last one-tap sent from here.
+    fn tap_note(&self, cx: &Context<Self>) -> Option<String> {
+        let o = self.outcomes.read(cx);
+        o.state.ask.notice.clone().filter(|_| self.tapped)
+    }
+
     fn need_row(&self, i: usize, r: &NeedRow, reading: bool, cx: &mut Context<Self>) -> AnyElement {
         let tool = r.kind == Kind::Tool;
         let mut meta = vec![r.detail.clone(), r.age.clone()];
         meta.extend(r.expires.clone());
+        meta.extend(r.snoozed.clone());
         meta.retain(|s| !s.is_empty());
         let mut trailing = vec![];
-        // the one-tap slot: only ever drawn when the gate is open, the answer is recommended and the risk is low
-        if r.one_tap(self.gates) {
-            // approvals-concept A1/A4 (ship later): the recommended answer's button goes here
-        }
         if let Some(t) = r.tier {
             trailing.push(kit::composer_chip("home-risk", t.chip()).into_any_element());
+        }
+        if let Some(tap) = r.one_tap(self.gates).filter(|_| !self.tap_blocked(cx)) {
+            let id = super::tap_id(tap);
+            // the words are ours for the one answer the server recommends today
+            let label = if tap.choice == "retry" {
+                "Run again".to_string()
+            } else {
+                tap.choice.clone()
+            };
+            trailing.push(
+                kit::button(
+                    "home-one-tap",
+                    label,
+                    ButtonKind::Primary,
+                    false,
+                    Some(Box::new(cx.listener(move |v, e, _, cx| {
+                        if real(e) {
+                            v.one_tap(&id, false, cx);
+                        }
+                    }))),
+                )
+                .child(kit::keycap("home-one-tap-key", "A".to_string()))
+                .into_any_element(),
+            );
         }
         trailing.push(if reading {
             kit::text(t::T2, t::W_REGULAR, t::TEXT)

@@ -12,7 +12,7 @@
 //! Off by default: while `synt.orchestrator.enabled` is false every method but
 //! `orchestrator.status` is refused and nothing is opened, created or written.
 
-use crate::approvals_queue;
+use crate::approvals_queue::{self, Rating};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -48,7 +48,9 @@ const MAX_NOTE: usize = 1024;
 pub fn serve(env: &synthesis_config::Env, h: &crate::Homes, call: Call) -> Result<Value, String> {
     let st = settings_of(env, h);
     let on = crate::outcome_policy::outcome_policy(&st.synthesis.orchestrator).enabled;
-    Service::read_only(&h.synthesis, on).handle(call)
+    Service::read_only(&h.synthesis, on)
+        .with_settings(&st)
+        .handle(call)
 }
 
 /// `synt.orchestrator.enabled` of the user and managed settings (a project file can never turn it on).
@@ -70,6 +72,8 @@ pub struct Service {
     enabled: bool,
     /// May queue commands (the orchestrator endpoint's authenticated clients only).
     may_queue: bool,
+    /// What the queue's rows are rated with.
+    rating: Rating,
 }
 
 fn s<E: ToString>(e: E) -> String {
@@ -88,7 +92,17 @@ impl Service {
             home: home.to_path_buf(),
             enabled,
             may_queue: true,
+            rating: Rating::default(),
         }
+    }
+
+    /// The settings the queue offers one-tap by (without them it offers none).
+    pub fn with_settings(mut self, st: &synthesis_settings::Settings) -> Self {
+        self.rating = Rating {
+            one_tap: st.synthesis.approvals.one_tap,
+            max_attempts: st.synthesis.orchestrator.max_attempts_per_work_item,
+        };
+        self
     }
 
     /// Reads only: every call that would queue a command is refused (the stdio engine's).
@@ -307,7 +321,10 @@ impl Service {
             }
             Call::ApprovalsQueue { workspace } => {
                 let r = Reader::open(&self.home).map_err(s)?;
-                approvals_queue::queue(&r, workspace.as_deref())
+                // a link that cannot queue an answer offers no way to send one
+                let mut rating = self.rating;
+                rating.one_tap &= self.may_queue;
+                approvals_queue::queue(&r, workspace.as_deref(), rating)
             }
             Call::ApprovalsHistory {
                 outcome,
@@ -400,6 +417,7 @@ impl Service {
                 choice,
                 brief_sha256,
                 note,
+                mechanism,
                 cmd,
             } => {
                 if note.as_ref().is_some_and(|n| n.len() > MAX_NOTE) {
@@ -409,6 +427,9 @@ impl Service {
                     json!({"decision_id": id, "choice": choice, "brief_sha256": brief_sha256});
                 if let Some(n) = note {
                     params["note"] = json!(n);
+                }
+                if let Some(m) = mechanism {
+                    params["mechanism"] = json!(m);
                 }
                 self.queue(
                     &outcome,
@@ -522,7 +543,7 @@ fn outcome_json(
     // Derived from rows, so it survives restarts (ADR-021 section 4). There is no `critical` (dropped, ADR-021 B2 notes).
     Ok(
         json!({"id": o.id, "workspace_id": o.workspace_id, "goal": o.goal, "state": o.state,
-        "revision": o.revision, "contract_version": o.contract_version, "plan_version": o.plan_version,
+        "repo_root": o.repo_root, "revision": o.revision, "contract_version": o.contract_version, "plan_version": o.plan_version,
         "control_session_id": o.control_session_id, "created_at": o.created_at, "updated_at": o.updated_at,
         "needs_you": {"decisions_pending": pending, "blocked": o.state == OutcomeState::Blocked,
                       "verified_awaiting_ack": o.state == OutcomeState::Verified}}),

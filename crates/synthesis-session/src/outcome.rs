@@ -1649,6 +1649,11 @@ pub const EVIDENCE_FLAGS: [&str; 4] = [
 ];
 
 impl OutcomeWriter {
+    /// Attempts per work item this writer's policy allows, whatever a contract asks.
+    pub fn max_attempts_ceiling(&self) -> u32 {
+        self.policy.max_attempts_per_work_item
+    }
+
     fn new(w: SessionWriter, id: OutcomeId, policy: OutcomePolicy) -> Self {
         Self {
             w,

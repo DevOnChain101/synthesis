@@ -571,6 +571,15 @@ pub fn rows(env: &Env, cwd: &Path, trusted: bool) -> Vec<Row> {
     add(level, text);
     if st.synthesis.orchestrator.enabled {
         add(Level::Ok, planner_row(&st.synthesis.orchestrator.planner));
+        let one_tap = if st.synthesis.approvals.one_tap {
+            "on"
+        } else {
+            "off"
+        };
+        add(
+            Level::Ok,
+            format!("approvals: one-tap on low-risk answers is {one_tap}"),
+        );
     }
     if st.synthesis.orchestrator.fail_closed {
         add(

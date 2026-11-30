@@ -38,6 +38,8 @@ struct Fake {
     draft_v2: bool,
     /// `outcome.contract.diff` is refused.
     diff_fails: bool,
+    /// An older orchestrator: `outcome.get` names no folder.
+    no_folder: bool,
     /// `outcome.contract.get` for version 2 reports another hash than the revise reply did.
     wrong_hash: bool,
     /// What `attempt.message` answers: `live`, `queued`, `denied` (a rate limit) or `pending` (never applied).
@@ -74,6 +76,14 @@ impl Transport for Fake {
         self.log.borrow_mut().push(m.clone());
         Ok(match m.as_str() {
             "outcome.list" => json!({"outcomes": sample::rows()}),
+            "outcome.get" => {
+                let mut v = sample::rows().remove(0);
+                v["id"] = p["id"].clone();
+                if !self.no_folder {
+                    v["repo_root"] = json!("/work/app");
+                }
+                v
+            }
             "outcome.budget" => sample::budget(p["id"].as_str().unwrap()),
             "outcome.contract.get" => {
                 let mut v = match p["version"].as_u64() {
@@ -1214,4 +1224,21 @@ fn the_queue_is_read_only_when_the_engine_has_it_and_history_resumes_at_its_curs
     // the second read asked after the cursor and still holds the record of the first
     assert_eq!(reads[1].answered.len(), 1);
     assert_eq!(reads[1].answered[0].0, "o_auth");
+}
+
+#[test]
+fn the_review_shows_the_stored_folder_and_cannot_be_approved_without_one() {
+    for no_folder in [false, true] {
+        let f = Fake {
+            no_folder,
+            ..fake()
+        };
+        let msgs = run(&f, vec![revise("revise-k1")]);
+        let fm = forms(&msgs);
+        let [FormMsg::Review(r)] = fm.as_slice() else {
+            panic!()
+        };
+        assert_eq!(r.folder.as_deref(), (!no_folder).then_some("/work/app"));
+        assert_eq!(r.approvable(), !no_folder);
+    }
 }

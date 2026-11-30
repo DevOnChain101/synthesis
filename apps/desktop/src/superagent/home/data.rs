@@ -2,7 +2,7 @@
 //! `pub(crate)` wrappers over the view's public API that the home acts through. Nothing here computes a state or a
 //! verdict (ADR-021): a row is a field of a `synthesis_view::outcomes` model, a word or a count.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use gpui::Context;
 use synthesis_view::outcomes::{NeedsYou, Source, Tier, WSL2_REFUSAL, ts_ms};
@@ -11,10 +11,10 @@ use crate::approvals::{self, Kind, Row};
 use crate::live::now_ms;
 use crate::superagent::kit::Status;
 use crate::superagent::outcomes::OutcomesView;
-use crate::superagent::outcomes::model::{Effect, Item, Screen, State};
+use crate::superagent::outcomes::model::{Effect, Item, Screen, State, Tap};
 
-/// What ships later (approvals-concept A1 queue view model, A4 `resolve_many`): the one-tap recommended button, batch
-/// apply and Undo. The home is built so they slot into a row, and nothing draws them while a gate is false.
+/// The mechanisms of docs/specs/approvals.md this build draws: one-tap (P2). Batch apply (P4) and Undo (P3) come
+/// later; nothing draws them while their gate is false.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Gates {
     pub one_tap: bool,
@@ -24,7 +24,7 @@ pub struct Gates {
 
 impl Gates {
     pub const SHIPPED: Self = Self {
-        one_tap: false,
+        one_tap: true,
         batch: false,
         undo: false,
     };
@@ -48,13 +48,19 @@ pub struct NeedRow {
     pub blocks: Option<String>,
     /// The server's tier; `None` (a tool ask, an older orchestrator) never gets a one-tap.
     pub tier: Option<Tier>,
-    pub recommended: Option<String>,
+    /// The server offers its recommended answer for one-tap (and the engine can take it).
+    pub tap: Option<Tap>,
+    pub expires_ms: Option<i64>,
+    /// "snoozed until 14:30".
+    pub snoozed: Option<String>,
 }
 
 impl NeedRow {
-    /// The one-tap button: gated, T1 only, and only when the server named a recommended answer.
-    pub fn one_tap(&self, g: Gates) -> bool {
-        g.one_tap && self.tier == Some(Tier::T1) && self.recommended.is_some()
+    /// The one-tap answer: gated, T1 only, and only the one the server offers.
+    pub fn one_tap(&self, g: Gates) -> Option<&Tap> {
+        self.tap
+            .as_ref()
+            .filter(|_| g.one_tap && self.tier == Some(Tier::T1))
     }
 
     /// Unique in the list (the same rule as `approvals::Row::id`).
@@ -232,9 +238,19 @@ pub fn build(st: &State, rows: Vec<Row>, now: i64) -> Model {
                 tier: ask
                     .map(|a| a.tier)
                     .or_else(|| (r.kind == Kind::Tool && st.queue.is_some()).then_some(Tier::T2)),
-                recommended: ask
-                    .and_then(|a| a.recommended.as_ref())
-                    .map(|a| a.label.clone()),
+                tap: ask
+                    .filter(|a| st.one_tap && a.one_tap && a.source == Source::Decision)
+                    .and_then(|a| {
+                        Some(Tap {
+                            outcome: a.outcome.clone(),
+                            decision: a.decision_id.clone()?,
+                            revision: a.revision,
+                            brief_sha256: a.hash.clone(),
+                            choice: a.recommended.as_ref()?.id.clone(),
+                        })
+                    }),
+                expires_ms: ask.and_then(|a| a.expires_ms),
+                snoozed: None,
                 title: r.subject,
                 key: r.key,
                 kind: r.kind,
@@ -323,6 +339,21 @@ pub fn build(st: &State, rows: Vec<Row>, now: i64) -> Model {
         }
     }
     m
+}
+
+/// Rows the person put off: they say until when and go to the end of their tier group. Nothing is hidden and
+/// nothing leaves a count. `tz_min`: the local offset the time is written in.
+pub fn snooze(m: &mut Model, until: &HashMap<String, i64>, now: i64, tz_min: i32) {
+    for r in &mut m.needs {
+        let t = r.decision.as_ref().and_then(|d| until.get(d));
+        r.snoozed = t.filter(|t| **t > now).map(|t| {
+            let min = (t / 60_000 + i64::from(tz_min)).rem_euclid(1440);
+            format!("snoozed until {:02}:{:02}", min / 60, min % 60)
+        });
+    }
+    for tier in m.needs.chunk_by_mut(|a, b| a.tier == b.tier) {
+        tier.sort_by_key(|r| r.snoozed.is_some());
+    }
 }
 
 /// The model of what the view holds now.

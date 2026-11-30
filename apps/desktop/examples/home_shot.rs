@@ -7,6 +7,7 @@ fn main() {
     for s in [
         "normal",
         "queue",
+        "queue-card",
         "card",
         "empty",
         "loading",

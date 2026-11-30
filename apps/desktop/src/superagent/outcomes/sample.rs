@@ -131,6 +131,7 @@ pub fn review(revision: bool) -> Review {
         hash: v["hash"].as_str().unwrap_or_default().into(),
         contract: CriteriaView::from_json(&v),
         diff,
+        folder: Some("/Users/you/payments-api".into()),
         key: "approve-sample".into(),
     }
 }
@@ -207,12 +208,15 @@ pub fn queue() -> QueueData {
     };
     let auth = "Migrate auth to OIDC and keep the old API answering";
     // the sample clock (`SAMPLE_NOW`) is 2023-11-14T22:13:20Z
-    let rows = json!({"rows": [
+    let mut rows = json!({"rows": [
         row("o_cfg", "Rename config keys", "contract", "", "contract", "T3", "2023-11-14T21:10:00.000Z", &[], 0),
         row("o_auth", auth, "decision", "d_7f3a", "approval_needed", "T2", "2023-11-14T22:04:20.000Z", &["w3"], 2),
         row("o_auth", auth, "decision", "d_91bc", "blocked", "T1", "2023-11-14T22:01:20.000Z", &["w5"], 0),
         row("o_ci", "Speed up the CI cache", "lapsed", "d_0a11", "ambiguity", "T0", "2023-11-13T09:00:00.000Z", &[], 0),
     ]});
+    // the low-risk retry the server offers for one-tap
+    rows["rows"][2]["recommended"] = json!({"id": "retry", "label": "run the work item again"});
+    rows["rows"][2]["one_tap"] = json!(true);
     let record = json!({"event_id": 9, "ts": "2023-11-14T20:13:20.000Z", "type": "decision.resolved",
         "payload": {"decision_id": "d_44e0", "choice": "retry", "approver": "user:cli",
                     "audit": {"mechanism": "cli", "tier": "T1"}}});

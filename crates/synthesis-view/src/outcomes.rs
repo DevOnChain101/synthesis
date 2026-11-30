@@ -78,6 +78,8 @@ pub struct OutcomeRow {
     pub state: String,
     pub revision: i64,
     pub needs_you: NeedsYou,
+    /// The folder the outcome works in, as stored; `None` from an older orchestrator.
+    pub repo_root: Option<String>,
 }
 
 fn text(v: &Value, k: &str) -> Option<String> {
@@ -92,6 +94,7 @@ impl OutcomeRow {
             state: text(v, "state")?,
             revision: v.get("revision")?.as_i64()?,
             needs_you: serde_json::from_value(v.get("needs_you")?.clone()).ok()?,
+            repo_root: text(v, "repo_root").filter(|r| !r.is_empty()),
         })
     }
 }

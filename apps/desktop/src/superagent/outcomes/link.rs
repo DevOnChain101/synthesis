@@ -23,7 +23,7 @@ use synthesis_view::outcomes::{
 };
 
 use super::form::{DiffView, Review, Submit};
-use super::model::{Detail, Item, QueueData, Screen};
+use super::model::{Detail, Item, QueueData, Screen, Tap};
 
 /// How long without a hint before the worker looks again.
 const POLL: Duration = Duration::from_secs(20);
@@ -54,6 +54,8 @@ pub enum Req {
         card: Box<DecisionCard>,
         choice: String,
     },
+    /// A row's one-tap answer.
+    OneTap(Tap),
     /// Create or revise (the key is the form's: a retry after a lost reply sends the same one).
     Submit(Submit),
     Approve {
@@ -118,6 +120,8 @@ pub enum Msg {
     ReadOnlyGoal(bool),
     /// The engine advertised `attempt_message`.
     AttemptMessage(bool),
+    /// The engine advertised `approvals_one_tap`.
+    OneTapFeature(bool),
     /// What became of the message sent with `key`: the delivery, or the words of the refusal.
     Sent {
         key: String,
@@ -348,6 +352,7 @@ fn run(env: &Env, rx: &Receiver<Req>, out: &UnboundedSender<Msg>) {
                             has("read_only_goal") && has("report_review"),
                         ));
                         let _ = out.unbounded_send(Msg::AttemptMessage(has("attempt_message")));
+                        let _ = out.unbounded_send(Msg::OneTapFeature(has("approvals_one_tap")));
                         let queue = has("approvals_queue");
                         match serve(&mut c, rx, out, HINT_WAIT, queue, &|ws| {
                             synthesis_view::project::head_commit(std::path::Path::new(ws), env)
@@ -475,6 +480,12 @@ pub(super) fn serve<T: Transport>(
                     choice,
                 }) => {
                     let note = answer(c, &outcome, &card, &choice)?;
+                    let _ = out.unbounded_send(Msg::Answered(note));
+                    refresh(c, &mut w, out)?;
+                    last = Instant::now();
+                }
+                Ok(Req::OneTap(t)) => {
+                    let note = one_tap(c, &t)?;
                     let _ = out.unbounded_send(Msg::Answered(note));
                     refresh(c, &mut w, out)?;
                     last = Instant::now();
@@ -851,6 +862,34 @@ fn answer<T: Transport>(
     Ok(format!("Answer {choice}: {}", r.describe()))
 }
 
+/// Sends a row's one-tap answer with the row's own revision and hash: the owner refuses it if anything
+/// moved, so nothing is re-read first.
+fn one_tap<T: Transport>(c: &mut OutcomeClient<T>, t: &Tap) -> Result<String, String> {
+    let key = uuid::Uuid::new_v4().to_string();
+    let sent = c.one_tap(
+        &t.outcome,
+        &t.decision,
+        t.revision,
+        &t.brief_sha256,
+        &t.choice,
+        &key,
+    );
+    let r = match soft(sent)? {
+        Ok(r) => r,
+        Err(e) => return Ok(format!("Not sent: {e}")),
+    };
+    Ok(match settle(c, &t.outcome, r, &key)? {
+        Ok(r) => {
+            let why = r.result.get("reason").and_then(Value::as_str);
+            let why = why.map_or_else(String::new, |w| {
+                format!(" ({})", synthesis_harness::sanitize_for_display(w))
+            });
+            format!("Answer {}: {}{why}", t.choice, r.describe())
+        }
+        Err(e) => format!("Sent; the state could not be read: {e}"),
+    })
+}
+
 /// Tells the form that the request failed. A failed link or a server that broke the protocol also ends the
 /// worker (the window shows the screen for it; the form stays open with its text and the same key).
 fn form_fail(out: &UnboundedSender<Msg>, e: &ClientError) -> Result<(), String> {
@@ -916,6 +955,7 @@ fn review<T: Transport>(
         hash: hash.to_string(),
         contract,
         diff,
+        folder: soft(c.outcome(outcome))?.ok().and_then(|o| o.repo_root),
         key: format!("approve-{}", uuid::Uuid::new_v4()),
     })
 }

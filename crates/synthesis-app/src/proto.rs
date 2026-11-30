@@ -31,13 +31,23 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// not be offered. `attempt_message` (S1 4.6, P2c): the owner delivers a person's line to a running
 /// worker or queues it; a surface that does not see it must not offer the control.
 /// `approvals_queue` (docs/specs/approvals.md P1): `approvals.queue` and `approvals.history`.
-pub const FEATURES: [&str; 4] = [
+/// `approvals_one_tap` (P2): `decision.resolve` takes `mechanism`; an owner without it would ignore the
+/// field, so a surface that does not see it must not offer one-tap.
+pub const FEATURES: [&str; 5] = [
     "read_only_goal",
     "report_review",
     "attempt_message",
     "approvals_queue",
+    "approvals_one_tap",
 ];
 // ---- end S1 P2a/P2b --------------------------------------------------------------------------------
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mechanism {
+    Card,
+    OneTap,
+}
+
 /// Longest accepted line (a tool result can carry a big file).
 pub const MAX_LINE: usize = 8 << 20;
 
@@ -419,6 +429,9 @@ pub enum Call {
         brief_sha256: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        /// How the person answered (default: the card). The owner checks a `one_tap` again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mechanism: Option<Mechanism>,
         #[serde(flatten)]
         cmd: CommandArgs,
     },

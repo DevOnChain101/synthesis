@@ -8,6 +8,7 @@ use super::card::{more_label, shown_rows, why_not};
 use super::data::{self, Gates, Target};
 use super::*;
 use crate::approvals::{Ages, Popup, decision_rows};
+use crate::superagent::outcomes::model::Tap;
 use crate::superagent::outcomes::popup::SAMPLE_NOW;
 use crate::superagent::outcomes::sample;
 
@@ -48,20 +49,27 @@ fn the_sections_are_needs_running_finished_and_nothing_is_dropped() {
 }
 
 #[test]
-fn the_recommended_one_tap_is_gated_off_and_never_for_high_risk() {
+fn one_tap_needs_the_gate_an_offer_and_t1() {
     let mut r = sample_model().needs.remove(0);
     let open = Gates {
         one_tap: true,
         ..Gates::SHIPPED
     };
-    assert_eq!(Gates::SHIPPED, Gates::default());
-    assert!(!r.one_tap(open), "the model carries no risk yet");
+    assert!(r.one_tap(open).is_none(), "the model carries no offer");
     r.tier = Some(Tier::T1);
-    r.recommended = Some("keep".into());
-    assert!(r.one_tap(open));
-    assert!(!r.one_tap(Gates::SHIPPED), "the gate is shut");
-    r.tier = Some(Tier::T2);
-    assert!(!r.one_tap(open), "high risk never");
+    r.tap = Some(Tap {
+        outcome: "o".into(),
+        decision: "d".into(),
+        revision: 2,
+        brief_sha256: "a".repeat(64),
+        choice: "retry".into(),
+    });
+    assert!(r.one_tap(open).is_some() && r.one_tap(Gates::SHIPPED).is_some());
+    assert!(r.one_tap(Gates::default()).is_none(), "the gate is shut");
+    for t in [Tier::T0, Tier::T2, Tier::T3] {
+        r.tier = Some(t);
+        assert!(r.one_tap(open).is_none(), "high risk never");
+    }
 }
 
 #[test]
@@ -70,6 +78,7 @@ fn the_keyboard_map() {
     assert_eq!(act("down", false, false), Some(Act::Down));
     assert_eq!(act("k", false, false), Some(Act::Up));
     assert_eq!(act("enter", false, false), Some(Act::Open));
+    assert_eq!(act("a", false, false), Some(Act::OneTap));
     assert_eq!(
         act("r", false, false),
         None,
@@ -501,7 +510,10 @@ fn the_queue_makes_one_row_per_decision_with_tier_blocks_and_real_age(cx: &mut T
     );
     assert_eq!(r.tier, Some(Tier::T2));
     assert_eq!(m.needs[0].detail, "Contract v2 waits for approval");
-    assert!(!m.needs[2].one_tap(Gates::SHIPPED));
+    assert!(
+        m.needs[2].one_tap(Gates::SHIPPED).is_none(),
+        "the engine does not take it"
+    );
     assert_eq!((m.lapsed.len(), m.answered.len()), (1, 1));
     assert_eq!(m.running[0].notes, ["w3, w5 wait for your decision"]);
     assert!(v.debug_bounds("home-risk").is_some());
@@ -594,4 +606,234 @@ fn the_workspace_menu_goes_when_something_waits_for_the_person(cx: &mut TestAppC
     v.run_until_parked();
     assert!(v.debug_bounds("sa-usage-ws-0").is_none());
     assert!(!h.read_with(v, |h, _| h.welcome.menu));
+}
+
+// ------------------------------------------------------------------------------------ one-tap and snooze
+
+/// The home on the sample queue: the contract (T3), `d_7f3a` (T2), then `d_91bc` (T1, offered).
+fn tap_home(
+    cx: &mut TestAppContext,
+) -> (
+    Entity<HomeView>,
+    Entity<OutcomesView>,
+    &mut VisualTestContext,
+) {
+    let (h, o, v) = open(cx);
+    o.update(v, |o, cx| {
+        o.state.queue = Some(sample::queue());
+        o.state.one_tap = true;
+        cx.notify();
+    });
+    clock(v, &o, SAMPLE_NOW);
+    redraw(v, &h);
+    (h, o, v)
+}
+
+fn redraw(v: &mut VisualTestContext, h: &Entity<HomeView>) {
+    h.update(v, |_, cx| cx.notify());
+    v.run_until_parked();
+}
+
+/// The clock moves and the home draws.
+fn wait(v: &mut VisualTestContext, h: &Entity<HomeView>, o: &Entity<OutcomesView>, ms: i64) {
+    clock(v, o, SAMPLE_NOW + ms);
+    redraw(v, h);
+}
+
+/// Answers sent (the sample replies at once: nothing leaves the window).
+fn sent(v: &mut VisualTestContext, o: &Entity<OutcomesView>) -> u64 {
+    o.read_with(v, |o, _| o.state.answers)
+}
+
+fn click(v: &mut VisualTestContext, id: &'static str) {
+    let b = v.debug_bounds(id).unwrap_or_else(|| panic!("{id}"));
+    v.simulate_click(b.center(), Modifiers::default());
+    v.run_until_parked();
+}
+
+#[gpui::test]
+fn the_a_key_sends_only_from_a_cursor_that_has_stood_on_the_offered_row(cx: &mut TestAppContext) {
+    let (h, o, v) = tap_home(cx);
+    let none = Modifiers::default;
+    assert!(v.debug_bounds("home-one-tap").is_some(), "the button");
+    // no cursor, then the cursor on the T3 and the T2 row: nothing, however long
+    assert!(!press(v, &h, "a", none()));
+    for n in 1..=2 {
+        press(v, &h, "j", none());
+        redraw(v, &h);
+        wait(v, &h, &o, n * 10_000);
+        assert!(!press(v, &h, "a", none()), "row {n}");
+    }
+    press(v, &h, "j", none());
+    redraw(v, &h);
+    assert!(!press(v, &h, "a", none()), "just arrived");
+    wait(v, &h, &o, 20_000 + ARM_MS - 1);
+    assert!(!press(v, &h, "a", none()), "not yet");
+    wait(v, &h, &o, 20_000 + ARM_MS);
+    // a held key answers nothing
+    let held = KeyDownEvent {
+        keystroke: Keystroke::parse("a").unwrap(),
+        is_held: true,
+        prefer_character_input: false,
+    };
+    h.update(v, |h, cx| h.on_key(&held, cx));
+    assert_eq!(sent(v, &o), 0);
+    assert!(press(v, &h, "a", none()));
+    assert_eq!(sent(v, &o), 1);
+    assert!(v.debug_bounds("home-tap-note").is_some(), "what came of it");
+    // the same row again: it waits again
+    assert!(!press(v, &h, "a", none()));
+    assert_eq!(sent(v, &o), 1);
+}
+
+#[gpui::test]
+fn a_row_that_moves_or_changes_under_the_cursor_waits_again(cx: &mut TestAppContext) {
+    let (h, o, v) = tap_home(cx);
+    for _ in 0..3 {
+        press(v, &h, "j", Modifiers::default());
+    }
+    redraw(v, &h);
+    wait(v, &h, &o, 10_000);
+    // the brief moved: it is another row, even before the next draw
+    o.update(v, |o, _| {
+        o.state.queue.as_mut().unwrap().queue.rows[2].revision += 1;
+    });
+    assert!(!press(v, &h, "a", Modifiers::default()));
+    redraw(v, &h);
+    assert!(!press(v, &h, "a", Modifiers::default()));
+    wait(v, &h, &o, 10_000 + ARM_MS);
+    assert!(press(v, &h, "a", Modifiers::default()));
+    assert_eq!(sent(v, &o), 1);
+}
+
+#[gpui::test]
+fn a_click_needs_a_row_that_stayed_put(cx: &mut TestAppContext) {
+    let (h, o, v) = tap_home(cx);
+    click(v, "home-one-tap");
+    assert_eq!(sent(v, &o), 0, "just drawn");
+    wait(v, &h, &o, ARM_MS);
+    // a row above is answered: the button is somewhere else now
+    o.update(v, |o, cx| {
+        o.state.queue.as_mut().unwrap().queue.rows.remove(0);
+        cx.notify();
+    });
+    v.run_until_parked();
+    click(v, "home-one-tap");
+    assert_eq!(sent(v, &o), 0, "moved under the pointer");
+    wait(v, &h, &o, 2 * ARM_MS);
+    click(v, "home-one-tap");
+    assert_eq!(sent(v, &o), 1);
+    assert!(
+        v.debug_bounds("home-card").is_none(),
+        "the click opened no card"
+    );
+}
+
+#[gpui::test]
+fn nothing_is_one_tapped_while_something_else_is_pending_or_without_the_offer(
+    cx: &mut TestAppContext,
+) {
+    let (h, o, v) = tap_home(cx);
+    for _ in 0..3 {
+        press(v, &h, "j", Modifiers::default());
+    }
+    redraw(v, &h);
+    let mut t = 0;
+    let mut blocked = |v: &mut VisualTestContext, what: &str| {
+        t += 10_000;
+        wait(v, &h, &o, t);
+        assert!(v.debug_bounds("home-one-tap").is_none(), "{what}");
+        press(v, &h, "a", Modifiers::default());
+        assert_eq!(sent(v, &o), 0, "{what}");
+    };
+    // a chat's permission question
+    o.update(v, |o, cx| {
+        o.set_chat_asks(vec![("chat:1".into(), "Run a command".into())], cx)
+    });
+    blocked(v, "chat ask");
+    o.update(v, |o, cx| o.set_chat_asks(vec![], cx));
+    // the kind picker, the enable dialog, an answer in flight, an older engine
+    o.update(v, |o, cx| {
+        o.state.open_picker();
+        cx.notify();
+    });
+    blocked(v, "picker");
+    o.update(v, |o, cx| {
+        o.state.picker = None;
+        o.state.ask.sending = true;
+        cx.notify();
+    });
+    blocked(v, "in flight");
+    o.update(v, |o, cx| {
+        o.state.ask.sending = false;
+        o.state.one_tap = false;
+        cx.notify();
+    });
+    blocked(v, "no feature");
+    o.update(v, |o, cx| {
+        o.state.one_tap = true;
+        cx.notify();
+    });
+    // an open card
+    h.update(v, |h, cx| {
+        h.review_decision("o_auth", Some("d_7f3a".into()), cx)
+    });
+    blocked(v, "card");
+    // it all closed: the delay starts over
+    assert!(press(v, &h, "escape", Modifiers::default()));
+    redraw(v, &h);
+    assert!(v.debug_bounds("home-one-tap").is_some());
+    assert!(!press(v, &h, "a", Modifiers::default()));
+    assert_eq!(sent(v, &o), 0);
+}
+
+#[test]
+fn a_snoozed_row_says_until_when_and_goes_to_the_end_of_its_tier_only() {
+    let mut st = sample::state();
+    st.queue = Some(sample::queue());
+    let rows = crate::approvals::queue_rows(vec![], &sample::queue().queue, SAMPLE_NOW);
+    let mut m = data::build(&st, rows, SAMPLE_NOW);
+    // two rows of one tier
+    m.needs[2].tier = Some(Tier::T2);
+    let n = m.needs.len();
+    let until = [("d_7f3a".to_string(), SAMPLE_NOW + 3_600_000)].into();
+    data::snooze(&mut m, &until, SAMPLE_NOW, 60);
+    let ids: Vec<_> = m.needs.iter().map(|r| r.id().to_string()).collect();
+    assert_eq!(ids, ["o_cfg", "d_91bc", "d_7f3a"]);
+    assert_eq!(m.needs.len(), n, "nothing leaves the count");
+    // 22:13:20Z plus an hour, one hour east
+    assert_eq!(m.needs[2].snoozed.as_deref(), Some("snoozed until 00:13"));
+    // over: it says nothing
+    data::snooze(&mut m, &until, SAMPLE_NOW + 3_600_000, 60);
+    assert!(m.needs.iter().all(|r| r.snoozed.is_none()));
+}
+
+#[gpui::test]
+fn snooze_on_the_card_is_kept_on_disk_never_past_expiry_and_pruned(cx: &mut TestAppContext) {
+    let (h, o, v) = tap_home(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_path_buf();
+    let stale = [("gone".to_string(), SAMPLE_NOW + 9_000_000)].into();
+    h.update(v, |h, _| {
+        h.welcome.home = Some(home.clone());
+        h.snoozed = Some(stale);
+    });
+    // this one expires in ten minutes
+    o.update(v, |o, _| {
+        o.state.queue.as_mut().unwrap().queue.rows[1].expires_ms = Some(SAMPLE_NOW + 600_000);
+    });
+    h.update(v, |h, cx| {
+        h.review_decision("o_auth", Some("d_7f3a".into()), cx)
+    });
+    v.run_until_parked();
+    click(v, "home-snooze");
+    assert!(v.debug_bounds("home-card").is_none(), "the card closed");
+    assert_eq!(h.read_with(v, |h, cx| h.model(cx).needs.len()), 3);
+    let saved = crate::last_session::load_snoozed(&home);
+    assert_eq!(
+        saved,
+        [("d_7f3a".to_string(), SAMPLE_NOW + 600_000)].into(),
+        "capped at expiry; the gone one is pruned"
+    );
+    assert_eq!(sent(v, &o), 0);
 }

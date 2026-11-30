@@ -1,6 +1,6 @@
 # Spec: Approvals A1/A4 (risk tiers, Needs you queue, one-tap, batch, Undo, auto-decide, blocks-wN)
 
-Status: Proposed (2026-11-26); P1 built (section 15 records where the code differs from the first draft). Implementation spec for backlog item F ("Approvals A1/A4") and the owner direction of 2026-11-26 ("allow several approval mechanisms").
+Status: Proposed (2026-11-26); P1 and P2 built (sections 15 and 16 record where the code differs from the first draft). Implementation spec for backlog item F ("Approvals A1/A4") and the owner direction of 2026-11-26 ("allow several approval mechanisms").
 Builds on `docs/specs/approvals-concept.md` (the concept; its tier idea, threat list and classifier rules stay) and replaces its delivery rows A1, A4 (the mechanism part) and A6 with the slices of section 12. The concept's A2 (brief fields), A3 (non-blocking asks inside an attempt), A4-provisional (T1 `assumption_review` with checkpoints) and A7 (deferred asks in own sessions) are NOT in this spec; section 14 says how they plug in later.
 Owner principle: HANDOFF 7bl (2026-11-18); owner Q1 2026-11-18 (HANDOFF 7bq); home decision D10 2026-11-21 (`super-agent-s1.md` 5.5); 2026-11-26 "several mechanisms".
 Related: ADR-016, ADR-019, ADR-021 (protocol, `needs_you`, brief rules), `docs/specs/super-agent-s1.md` 5.5 and 6, `docs/specs/permissions.md`, `docs/specs/conductor.md` 3.2, `docs/specs/config.md` 6.1, `docs/specs/events.md` 7.
@@ -580,3 +580,20 @@ Nothing runs on `auto_eligible` today (`Confirm::Auto` only marks it). Before an
 | T3 raises name Write/Edit content | also `MultiEdit` `edits[].new_string`, `NotebookEdit` `new_source`, `Grep`/`Glob` `pattern` and `glob` naming a secret, and an action with no call and no needed rule |
 | `blocked` is T1 unless the budget is spent | also T2 when the stored action is absent or holds anything but harmless `Read`, `Grep`, `Glob` or `ExitPlanMode` calls (P5 would retry a T1 without a person) |
 | 6.1 rows capped at 1000; counts cover every row | waiting asks are kept before lapsed ones, newest first, and cut before the per-row reads; `counts.t0..t3` count listed rows, `counts.waiting` every ask, `counts.omitted` the cut ones. `blocks` names at most 20 items, `blocks_total` counts them. An outcome that cannot be read is listed in `unreadable` and the rest of the queue is served (a row that makes `list_outcomes` itself fail still fails the read) |
+
+## 16. P2 as built (where the code differs from the draft)
+
+| Draft | Code |
+|---|---|
+| P2 reads `one_tap` and `batch_max` (9, 12) | only `synt.approvals.one_tap`; `batch_max` comes with P4, which gives it an effect. A wrong value (or a non-object `synt.approvals`) in the managed file switches one-tap off; other unknown keys inside it are ignored without a diagnostic. Read by `synthesis-settings`, not `outcome_policy.rs` |
+| 3.3 row 1: `blocked` T1 | stricter than P1: every rule in the stored action's `needed` must also be a plain read (`Read`, `Grep`, `Glob`, `ExitPlanMode`) |
+| 3.3 retry budget from the contract | the smaller of the contract's budget, the owner's current `max_attempts_per_work_item` and the writer's own ceiling (the P1 shortcut is gone) |
+| `policy.one_tap` = the setting (6.1) | also false on the read-only stdio engine, which could not take the answer; row `one_tap` follows it |
+| 4.2 label: the brief's cleaned label, else the id | the surface writes "Run again" for `retry` (the only recommendation today); the brief's words are never on the button |
+| 4.2 a click is a real mouse click | also: the row must have stood at the same place for `ARM_MS`; the A key needs the cursor on the same decision, revision and hash for `ARM_MS` while the home holds the keyboard. No button is drawn or taken while a card, the kind picker, the enable dialog, the workspace menu, an orchestrator chat ask or an answer in flight exists |
+| Keyboard activation of a focused button (4.2, 7.3) | the button is not a tab stop; A is the keyboard path |
+| One answer, then the row | the reply ("Sending the answer...", then the result and the server's reason) is a line under the rows (`home-tap-note`) |
+| 4.6 snooze | "Snooze 1 h" on the card for every tier (no 4 h choice), never past `expires_at`; offered only for queue rows. The row says "snoozed until HH:MM" (local time) |
+| 7.4 `outcome.get.repo_root` | also on `outcome.list` rows (one builder). Against an orchestrator that does not send it, the Super Agent cannot approve: update `synt` |
+| 11 `ap-forged-recommended-denied` | covered by the owner test: a one-tap with any other choice is `denied` |
+

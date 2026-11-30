@@ -99,6 +99,37 @@ pub fn save_active(
     write(home, &doc)
 }
 
+/// Needs you rows the person put off (`approvals.snoozed`: decision id -> until, ms); missing or
+/// damaged: none, so a lost write only shows a row again.
+pub fn load_snoozed(home: &Path) -> std::collections::HashMap<String, i64> {
+    let doc: Option<serde_json::Value> = std::fs::read(home.join(FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    doc.as_ref()
+        .and_then(|d| d.get("approvals")?.get("snoozed")?.as_object())
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_i64()?)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Records the snoozed rows, keeping everything else.
+pub fn save_snoozed(
+    home: &Path,
+    snoozed: &std::collections::HashMap<String, i64>,
+) -> std::io::Result<()> {
+    let mut doc: serde_json::Value = std::fs::read(home.join(FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    doc["version"] = 1.into();
+    doc["approvals"] = serde_json::json!({"snoozed": snoozed});
+    write(home, &doc)
+}
+
 /// The remembered display order of one scope: workspace keys, and per workspace key its session ids.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Order {

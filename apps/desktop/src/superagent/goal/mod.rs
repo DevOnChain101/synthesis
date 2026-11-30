@@ -289,6 +289,7 @@ impl GoalForm {
             | Msg::Answered(_)
             | Msg::Enabled(..)
             | Msg::AttemptMessage(_)
+            | Msg::OneTapFeature(_)
             | Msg::Sent { .. }
             | Msg::Queue(_) => {}
         }

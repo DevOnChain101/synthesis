@@ -198,6 +198,14 @@ fn review_body(f: &GoalForm, r: &Review) -> Div {
             )
         }
     }
+    if r.folder.is_none() {
+        d = d.child(
+            text(t::T2, t::W_REGULAR, t::SOFT_BEIGE)
+                .debug_selector(|| "sa-goal-no-folder".to_string())
+                .whitespace_normal()
+                .child("The orchestrator did not say which folder this outcome works in, so it cannot be approved here. Update synt, then reload."),
+        );
+    }
     match &r.contract {
         Ok(c) => d.child(kit::card("sa-goal-contract", false).child(contract(c))),
         Err(e) => d.child(
@@ -297,7 +305,6 @@ pub(super) fn dialog(
     };
     let approving = matches!(f.form.stage, Stage::Approving(_));
     let armed = approve_ok(*since, Instant::now(), false, false, false);
-    let typed = f.text(cx);
     let mut rows = vec![
         (
             "Goal",
@@ -310,7 +317,8 @@ pub(super) fn dialog(
         ("Kind", plain(kind_line(f.kind))),
         (
             "Folder",
-            mono(sanitize_for_display(typed.workspace.trim()), t::TEXT_STRONG),
+            // the stored outcome's folder, not what is typed in the form
+            mono(r.folder.clone().unwrap_or_default(), t::TEXT_STRONG),
         ),
     ];
     // a legacy money cap is shown only when the stored contract carries one

@@ -14,7 +14,9 @@ use synthesis_app::outcome_service::Service;
 use synthesis_app::proto::{Call, PROTOCOL, VERSION};
 use synthesis_core::WorkspaceContext;
 use synthesis_core::outcome::*;
-use synthesis_orchestrator::{apply_queued, compile_envelope, decision_binding};
+use synthesis_orchestrator::{
+    DecisionDriver, apply_queued, apply_queued_with, compile_envelope, decision_binding,
+};
 use synthesis_session::outcome::*;
 use synthesis_session::{Reader, SCHEMA_VERSION_OUTCOMES, Store, StoreOptions};
 use time::OffsetDateTime;
@@ -232,6 +234,7 @@ fn off_by_default_every_method_but_status_is_refused_and_nothing_is_created() {
         features.push("attempt_message");
     }
     features.push("approvals_queue");
+    features.push("approvals_one_tap");
     assert_eq!(st["features"], json!(features));
     assert!(matches!(c.outcomes(None), Err(ClientError::Refused(e)) if e.contains("off")));
     assert!(
@@ -1354,4 +1357,195 @@ fn proto_approvals_queue_skips_an_outcome_it_cannot_read_and_says_so() {
         out.contains("1 outcome(s) could not be read") && out.contains("2 waiting"),
         "{out}"
     );
+}
+
+// --------------------------------------------------------------- one-tap (approvals.md P2)
+
+fn settings(one_tap: bool) -> synthesis_settings::Settings {
+    let mut st = synthesis_settings::Settings::default();
+    st.synthesis.approvals.one_tap = one_tap;
+    st
+}
+
+/// The queue an attached surface sees with the default settings, as `(decision id, row)`.
+fn rows(svc: Service) -> (Value, Vec<synthesis_view::outcomes::QueueRow>) {
+    let q = svc
+        .handle(Call::ApprovalsQueue { workspace: None })
+        .unwrap();
+    let parsed = synthesis_view::outcomes::Queue::from_json(&q).unwrap();
+    (q["policy"].clone(), parsed.rows)
+}
+
+impl Rig {
+    /// The owner's tick with the settings a one-tap is checked against.
+    fn owner_with(&mut self, one_tap: bool, max_attempts: u32) {
+        let mut d = DecisionDriver::default();
+        d.set_approvals(one_tap, max_attempts);
+        apply_queued_with(self.wm(), OffsetDateTime::now_utc(), &mut d).unwrap();
+    }
+
+    fn pending(&self, id: &str) -> bool {
+        let all = self.w().list_decisions(self.w().id()).unwrap();
+        let d = all.iter().find(|d| d.id.to_string() == id).unwrap();
+        d.row_state == DecisionState::Pending
+            && self.w().decision_approvals(&d.id).unwrap().is_empty()
+    }
+}
+
+fn quiet_action() -> Option<Value> {
+    Some(json!({"needed": [], "calls": [], "grant_rules": []}))
+}
+
+#[test]
+fn ap_one_tap_is_offered_only_where_it_can_be_sent_and_applies_once() {
+    let mut r = rig();
+    let id = open_kind(&mut r, "blocked", quiet_action());
+    let on = || Service::new(&r.home, true).with_settings(&settings(true));
+    let (policy, listed) = rows(on());
+    assert_eq!(policy["one_tap"], true);
+    assert!(listed[0].one_tap, "{listed:?}");
+    // no settings, the setting off, a read-only link, or no attempt left under the ceiling: no offer
+    let mut capped = settings(true);
+    capped.synthesis.orchestrator.max_attempts_per_work_item = 1;
+    for svc in [
+        Service::new(&r.home, true),
+        Service::new(&r.home, true).with_settings(&settings(false)),
+        Service::read_only(&r.home, true).with_settings(&settings(true)),
+        Service::new(&r.home, true).with_settings(&capped),
+    ] {
+        assert!(!rows(svc).1[0].one_tap);
+    }
+    let row = listed[0].clone();
+    let mut c = OutcomeClient::new(InProc(on()), Surface::Superagent);
+    let choice = row.recommended.as_ref().unwrap().id.clone();
+    let outcome = r.outcome.clone();
+    let tap = |c: &mut OutcomeClient<InProc>, key: &str| {
+        c.one_tap(&outcome, &id, row.revision, &row.hash, &choice, key)
+            .unwrap()
+    };
+    assert_eq!(tap(&mut c, "tap-1").state, CommandState::Queued);
+    tap(&mut c, "tap-2");
+    r.owner_with(true, 10);
+    let first = c.command_status(&r.outcome, "tap-1").unwrap();
+    assert_eq!(first.state, CommandState::Applied, "{first:?}");
+    assert_eq!(
+        c.command_status(&r.outcome, "tap-2").unwrap().state,
+        CommandState::AlreadyResolved
+    );
+    // a replay of the same key is the same stored result, with no second effect
+    assert_eq!(tap(&mut c, "tap-1").state, CommandState::Applied);
+    r.owner_with(true, 10);
+    let d = r.w().list_decisions(r.w().id()).unwrap().remove(0);
+    assert_eq!(r.w().decision_approvals(&d.id).unwrap().len(), 1);
+    let (page, _) = c.approvals_history(&r.outcome, 0).unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0]["payload"]["audit"]["mechanism"], "one_tap");
+    assert_eq!(page[0]["payload"]["audit"]["tier"], "T1");
+}
+
+#[test]
+fn ap_one_tap_refused_on_t2_forged_choices_a_spent_budget_and_when_off() {
+    let mut r = rig();
+    let t2 = open_kind(
+        &mut r,
+        "approval_needed",
+        Some(json!({"needed": ["Bash(cargo build)"], "grant_rules": [],
+            "calls": [{"tool": "Bash", "input": {"command": "cargo build"}}]})),
+    );
+    let t1 = open_kind(&mut r, "blocked", quiet_action());
+    let cards = r.client(Surface::Superagent).decisions(&r.outcome).unwrap();
+    let card = |id: &str| cards.iter().find(|c| c.id == id).unwrap().clone();
+    // (decision, choice, the owner's setting, its attempt ceiling)
+    let tries = [
+        (&t2, "retry", true, 10),
+        (&t1, "reject", true, 10),
+        (&t1, "request_evidence", true, 10),
+        (&t1, "retry", false, 10),
+        (&t1, "retry", true, 1),
+    ];
+    for (n, (id, choice, on, ceiling)) in tries.into_iter().enumerate() {
+        let c = card(id);
+        let key = format!("k{n}");
+        let mut client = r.client(Surface::Superagent);
+        client
+            .one_tap(&r.outcome, id, c.revision, &c.brief_sha256, choice, &key)
+            .unwrap();
+        r.owner_with(on, ceiling);
+        let got = client.command_status(&r.outcome, &key).unwrap();
+        assert_eq!(got.state, CommandState::Denied, "{n}: {got:?}");
+        assert_eq!(got.result["code"], "not_one_tap", "{n}");
+        assert!(r.pending(id), "{n}: nothing was answered");
+    }
+    // a driver nobody gave the setting to takes none
+    let c = card(&t1);
+    let mut client = r.client(Surface::Superagent);
+    client
+        .one_tap(&r.outcome, &t1, c.revision, &c.brief_sha256, "retry", "d")
+        .unwrap();
+    r.owner();
+    assert_eq!(
+        client.command_status(&r.outcome, "d").unwrap().state,
+        CommandState::Denied
+    );
+    // what was shown has moved (revision, brief): stale, never applied
+    for (key, revision, hash) in [
+        ("old-rev", c.revision - 1, c.brief_sha256.clone()),
+        ("old-brief", c.revision, "0".repeat(64)),
+    ] {
+        client
+            .one_tap(&r.outcome, &t1, revision, &hash, "retry", key)
+            .unwrap();
+        r.owner_with(true, 10);
+        assert_eq!(
+            client.command_status(&r.outcome, key).unwrap().state,
+            CommandState::Stale,
+            "{key}"
+        );
+        assert!(r.pending(&t1), "{key}");
+    }
+    // the card still answers the T2 decision
+    client
+        .resolve(&r.outcome, &card(&t2), "retry", "card", None)
+        .unwrap();
+    r.owner();
+    assert_eq!(
+        client.command_status(&r.outcome, "card").unwrap().state,
+        CommandState::Applied
+    );
+}
+
+#[test]
+fn ap_one_tap_wire_form_and_unknown_mechanisms_are_refused() {
+    let line = r#"{"id":9,"method":"decision.resolve","params":{"outcome":"o","id":"d","expected_revision":2,"choice":"retry","brief_sha256":"h","mechanism":"one_tap","idempotency_key":"k","surface":"superagent"}}"#;
+    let req: synthesis_app::proto::Request = serde_json::from_str(line).unwrap();
+    assert_eq!(serde_json::to_string(&req).unwrap(), line);
+    for bad in ["batch", "auto", ""] {
+        let line = line.replace("one_tap", bad);
+        assert!(serde_json::from_str::<synthesis_app::proto::Request>(&line).is_err());
+    }
+    // a row written into the store with another word is denied by the owner
+    let mut r = rig();
+    let id = open_kind(&mut r, "blocked", quiet_action());
+    let d = r.w().list_decisions(r.w().id()).unwrap().remove(0);
+    r.store
+        .enqueue_command(NewCommand {
+            outcome_id: r.w().id().clone(),
+            idempotency_key: "raw".into(),
+            kind: "decision.resolve".into(),
+            params: json!({"decision_id": id, "choice": "retry",
+                "brief_sha256": d.brief_sha256, "mechanism": "batch"}),
+            expected_revision: Some(d.revision),
+            from_surface: Surface::Superagent,
+        })
+        .unwrap();
+    r.owner_with(true, 10);
+    let got = r
+        .client(Surface::Superagent)
+        .command_status(&r.outcome, "raw")
+        .unwrap();
+    assert_eq!(got.state, CommandState::Denied);
+    assert!(r.pending(&id));
+    // outcome.get names the folder the approve dialog shows
+    let o = r.client(Surface::Superagent).outcome(&r.outcome).unwrap();
+    assert!(o.repo_root.unwrap().ends_with("repo"));
 }

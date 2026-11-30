@@ -117,14 +117,18 @@ fn above_t1(action: &Value) -> bool {
     ) else {
         return true;
     };
-    needed.iter().any(dangerous_rule)
-        || calls.iter().any(|c| {
-            let read = matches!(
-                c.get("tool").and_then(Value::as_str),
-                Some("Read" | "Grep" | "Glob" | "ExitPlanMode")
-            );
-            !read || dangerous_call(c)
-        })
+    needed.iter().any(|r| {
+        // the worker asked for more than a plain read: running it again needs review
+        let tool = r.as_str().map(|r| r.split_once('(').map_or(r, |(t, _)| t));
+        !tool.is_some_and(plain_read) || dangerous_rule(r)
+    }) || calls.iter().any(|c| {
+        let tool = c.get("tool").and_then(Value::as_str);
+        !tool.is_some_and(plain_read) || dangerous_call(c)
+    })
+}
+
+fn plain_read(tool: &str) -> bool {
+    matches!(tool, "Read" | "Grep" | "Glob" | "ExitPlanMode")
 }
 
 fn dangerous_call(c: &Value) -> bool {
@@ -284,12 +288,11 @@ pub struct Assessment {
     pub recommended: Option<(String, String)>,
 }
 
-/// Reads the facts of `d` from the store and classifies it. The queue a surface shows and the record
-/// the owner writes when it applies an answer both come from here.
-pub fn assess(r: &Reader, o: &OutcomeRecord, d: &DecisionRecord) -> Assessment {
+/// Reads the facts of `d` from the store and classifies it. The queue a surface shows and the check
+/// and record the owner makes when it applies an answer both come from here. `max_attempts` is the
+/// settings ceiling: the store refuses a retry above the smaller of it and the contract's budget.
+pub fn assess(r: &Reader, o: &OutcomeRecord, d: &DecisionRecord, max_attempts: u32) -> Assessment {
     let action = r.decision_action(&d.id).ok().flatten();
-    // shortcut: the contract's own budget, not lowered by a settings ceiling tightened after
-    // approval (the store still refuses that retry); pass the ceiling in when one-tap ships.
     let item = || -> Option<ItemFacts> {
         let id = d.binding.get("work_item_id")?.as_str()?;
         let id = synthesis_core::outcome::WorkItemId::parse(id).ok()?;
@@ -297,7 +300,11 @@ pub fn assess(r: &Reader, o: &OutcomeRecord, d: &DecisionRecord) -> Assessment {
         Some(ItemFacts {
             retries_used: r.get_work_item(&id).ok()?.retries_used,
             attempts: u32::try_from(r.list_attempts(&id).ok()?.len()).ok()?,
-            max_attempts: contract.envelope.budgets.max_attempts_per_work_item,
+            max_attempts: contract
+                .envelope
+                .budgets
+                .max_attempts_per_work_item
+                .min(max_attempts),
         })
     };
     // a stored action that no longer verifies is tampering, whatever the kind
@@ -489,6 +496,19 @@ mod tests {
         assert_eq!(t(None), Tier::T2);
         assert_eq!(t(Some(&json!({}))), Tier::T2);
         assert_eq!(t(Some(&quiet())), Tier::T1);
+        // a rule the worker needed that is more than a read raises, even with no call listed
+        for rule in [
+            "Write(src/a.rs)",
+            "Edit(src/**)",
+            "Bash(cargo test)",
+            "Read(.env)",
+            "Other",
+        ] {
+            let a = json!({"calls": [], "needed": [rule], "grant_rules": []});
+            assert_eq!(t(Some(&a)), Tier::T2, "{rule}");
+        }
+        let read = json!({"calls": [], "needed": ["Read(src/a.rs)"], "grant_rules": []});
+        assert_eq!(t(Some(&read)), Tier::T1);
         assert_eq!(t(Some(&action("ExitPlanMode", json!({})))), Tier::T1);
         assert_eq!(
             t(Some(&action("Read", json!({"file_path": "src/a.rs"})))),

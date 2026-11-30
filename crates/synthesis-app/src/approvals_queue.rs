@@ -29,6 +29,23 @@ const SCAN_PAGES: usize = 20;
 /// How long an expired or invalidated decision stays listed.
 const LAPSED: time::Duration = time::Duration::hours(24);
 
+/// The settings a row is rated and offered by.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Rating {
+    pub one_tap: bool,
+    /// `synt.orchestrator.max_attempts_per_work_item`.
+    pub max_attempts: u32,
+}
+
+impl Default for Rating {
+    fn default() -> Self {
+        Self {
+            one_tap: false,
+            max_attempts: u32::MAX,
+        }
+    }
+}
+
 fn s<E: ToString>(e: E) -> String {
     e.to_string()
 }
@@ -168,7 +185,13 @@ fn asks_of(r: &Reader, i: usize, o: &OutcomeRecord, since: &str) -> Result<Vec<A
     Ok(asks)
 }
 
-fn rate(r: &Reader, o: &OutcomeRecord, plan: &Plan, ask: &Ask) -> Result<Row, String> {
+fn rate(
+    r: &Reader,
+    o: &OutcomeRecord,
+    plan: &Plan,
+    ask: &Ask,
+    rating: Rating,
+) -> Result<Row, String> {
     let Some(d) = &ask.decision else {
         let (_, hash, _) = r.get_contract(&o.id, o.contract_version).map_err(s)?;
         return Ok(row(
@@ -186,7 +209,7 @@ fn rate(r: &Reader, o: &OutcomeRecord, plan: &Plan, ask: &Ask) -> Result<Row, St
     let (tier, recommended, held) = if lapsed {
         (Tier::T0, None, vec![])
     } else {
-        let a = tier::assess(r, o, d);
+        let a = tier::assess(r, o, d, rating.max_attempts);
         (a.tier, a.recommended, blocks(plan, d))
     };
     let mut body = json!({
@@ -196,6 +219,7 @@ fn rate(r: &Reader, o: &OutcomeRecord, plan: &Plan, ask: &Ask) -> Result<Row, St
     });
     if let Some((id, label)) = recommended {
         body["recommended"] = json!({"id": capped(&id), "label": capped(&label)});
+        body["one_tap"] = json!(rating.one_tap);
     }
     Ok(row(
         o,
@@ -208,7 +232,7 @@ fn rate(r: &Reader, o: &OutcomeRecord, plan: &Plan, ask: &Ask) -> Result<Row, St
     ))
 }
 
-pub(crate) fn queue(r: &Reader, workspace: Option<&str>) -> Result<Value, String> {
+pub(crate) fn queue(r: &Reader, workspace: Option<&str>, rating: Rating) -> Result<Value, String> {
     // shortcut: an invalidated row has no time of its own, so "the last 24 h" is judged by its
     // expiry (never later than 24 h after it was made); add a column if the Lapsed list gets noisy
     let since = ts(OffsetDateTime::now_utc() - LAPSED);
@@ -240,7 +264,7 @@ pub(crate) fn queue(r: &Reader, workspace: Option<&str>) -> Result<Value, String
         match plan
             .as_ref()
             .map_err(Clone::clone)
-            .and_then(|p| rate(r, o, p, ask))
+            .and_then(|p| rate(r, o, p, ask, rating))
         {
             Ok(row) => rows.push(row),
             Err(_) => {
@@ -272,8 +296,8 @@ pub(crate) fn queue(r: &Reader, workspace: Option<&str>) -> Result<Value, String
         .collect();
     Ok(json!({
         "classifier_version": CLASSIFIER_VERSION,
-        // no mechanism is offered by this build (slices P2 to P4)
-        "policy": {"one_tap": false, "batch_max": 0, "undo_seconds": 0},
+        // batch and Undo come with slices P3 and P4
+        "policy": {"one_tap": rating.one_tap, "batch_max": 0, "undo_seconds": 0},
         // the tiers count the listed rows; `waiting` counts every ask, listed or omitted
         "counts": {"t0": count(&all, Tier::T0), "t1": count(&all, Tier::T1),
                    "t2": count(&all, Tier::T2), "t3": count(&all, Tier::T3),
@@ -299,7 +323,9 @@ fn row(
     body["goal"] = json!(capped(&o.goal));
     body["tier"] = json!(tier.as_str());
     body["created_at"] = json!(created_at);
-    body["one_tap"] = json!(false);
+    if body.get("one_tap").is_none() {
+        body["one_tap"] = json!(false);
+    }
     body["batchable"] = json!(false);
     body["blocks"] = held
         .iter()

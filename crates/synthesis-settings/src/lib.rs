@@ -153,6 +153,8 @@ pub struct SynthesisSettings {
     pub sandbox_limits: std::collections::BTreeMap<String, u64>,
     /// `orchestrator` (outcome orchestration): user and managed settings only, managed wins.
     pub orchestrator: OrchestratorSettings,
+    /// `approvals` (Needs you mechanisms): user and managed settings only, managed wins.
+    pub approvals: ApprovalSettings,
     pub compat: Compat,
     /// `secrets.deny` (user, managed AND project settings, any trust): extra path patterns that count as
     /// secret. The union of all scopes; it can only add denials, so a repository's list is honoured even
@@ -279,6 +281,42 @@ impl Default for OrchestratorSettings {
             idle_exit_minutes: 10,
             planner: PlannerSettings::default(),
             fail_closed: false,
+        }
+    }
+}
+
+/// `synt.approvals.*` (docs/specs/approvals.md section 9): how a person may answer, never what they
+/// may allow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApprovalSettings {
+    /// One-tap on a low-risk row whose answer the orchestrator recommends.
+    pub one_tap: bool,
+}
+
+impl Default for ApprovalSettings {
+    fn default() -> Self {
+        Self { one_tap: true }
+    }
+}
+
+impl ApprovalSettings {
+    /// A wrong value keeps the previous one; in the managed file it switches the mechanism off.
+    fn apply(&mut self, o: &Value, what: &str, diags: &mut Vec<String>) {
+        let one_tap = match o.as_object().map(|o| o.get("one_tap")) {
+            Some(None) => return,
+            Some(Some(v)) => v.as_bool(),
+            None => None,
+        };
+        match one_tap {
+            Some(b) => self.one_tap = b,
+            None => {
+                diags.push(format!(
+                    "{what}: synt.approvals.one_tap must be true or false, kept"
+                ));
+                if what == "managed settings" {
+                    self.one_tap = false;
+                }
+            }
         }
     }
 }
@@ -1364,6 +1402,17 @@ impl Settings {
             } else {
                 self.synthesis
                     .orchestrator
+                    .apply(o, what, &mut self.diagnostics);
+            }
+        }
+        if let Some(o) = n.get("approvals") {
+            if what != "user settings" && what != "managed settings" {
+                self.diagnostics.push(format!(
+                    "{what}: synt.approvals is read from user or managed settings only, ignored"
+                ));
+            } else {
+                self.synthesis
+                    .approvals
                     .apply(o, what, &mut self.diagnostics);
             }
         }
