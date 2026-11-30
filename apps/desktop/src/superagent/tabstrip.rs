@@ -216,7 +216,7 @@ impl SuperAgentView {
                 glyph,
                 tip,
                 (30., 28.),
-                (a.has(seg), shown == Some(seg)),
+                (a.has(seg), shown.contains(&seg)),
                 cx.listener(move |v, _, _, cx| v.toggle_side(seg, cx)),
             )
         };

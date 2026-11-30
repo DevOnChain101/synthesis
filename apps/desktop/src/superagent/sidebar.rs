@@ -1,43 +1,47 @@
-//! The right sidebar: Details, Terminal, Browser (phase C2, spec 5.3). One sidebar per window; its open state,
-//! segment and width are the window's. The Terminal and Browser panes are the TUI view's own (`TuiView::embed_pane`),
-//! one pair per session, kept by `SessionHost`; the person's shell and page never leave those panes: nothing here
-//! reads a file, sends an event or touches the conductor (guard test below).
-
-use std::rc::Rc;
+//! The right column: the panes Terminal, Browser, Files, Diff and Details (phase C2, spec 5.3). Each title-bar button
+//! opens and closes its own pane; the open ones are stacked, each with a header (title, close), with a splitter
+//! between neighbours. One column per window; which panes are open, their share of the height and the width are the
+//! window's. The Terminal, Browser, Files and Diff panes are the TUI view's own (`TuiView::embed_pane`), one set per
+//! session, kept by `SessionHost`; the person's shell and page never leave those panes: nothing here reads a file,
+//! sends an event or touches the conductor (guard test below).
 
 use gpui::{
     AnyElement, App, Context, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Styled as _, Window, div, prelude::*, px,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
+    prelude::*, px,
 };
 
-use super::SuperAgentView;
 use super::frames::Frame;
 use super::kit;
 use super::tokens::{self as t, hsla};
+use super::{SuperAgentView, ib};
 use crate::tui_view::ChatTab;
 
 pub const DEFAULT_W: f32 = 340.;
 pub const MIN_W: f32 = 280.;
 pub const MAX_W: f32 = 640.;
 pub const STEP: f32 = 16.;
-/// Below this window width the sidebar floats over the panel instead of sharing the row.
+/// A splitter never makes a pane lower than this; panes that do not fit scroll.
+pub const MIN_H: f32 = 160.;
+/// Below this window width the column floats over the panel instead of sharing the row.
 pub const OVERLAY_BELOW: f32 = 1100.;
 
+/// One pane of the column; the order is the title bar's and the stack's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Segment {
-    Details,
     Terminal,
     Browser,
     Files,
     Diff,
+    Details,
 }
 
-const ALL: [Segment; 5] = [
-    Segment::Details,
+pub const ALL: [Segment; 5] = [
     Segment::Terminal,
     Segment::Browser,
     Segment::Files,
     Segment::Diff,
+    Segment::Details,
 ];
 
 impl Segment {
@@ -48,6 +52,21 @@ impl Segment {
             Self::Browser => "Browser",
             Self::Files => "Files",
             Self::Diff => "Diff",
+        }
+    }
+
+    /// The element names of the pane, its close button and the splitter under it.
+    fn ids(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Terminal => (
+                "sa-pane-terminal",
+                "sa-pane-x-terminal",
+                "sa-split-terminal",
+            ),
+            Self::Browser => ("sa-pane-browser", "sa-pane-x-browser", "sa-split-browser"),
+            Self::Files => ("sa-pane-files", "sa-pane-x-files", "sa-split-files"),
+            Self::Diff => ("sa-pane-diff", "sa-pane-x-diff", "sa-split-diff"),
+            Self::Details => ("sa-pane-details", "sa-pane-x-details", "sa-split-details"),
         }
     }
 
@@ -87,14 +106,6 @@ impl Avail {
             Segment::Diff => self.diff,
         }
     }
-
-    pub fn first(self) -> Option<Segment> {
-        ALL.into_iter().find(|s| self.has(*s))
-    }
-
-    fn list(self) -> Vec<Segment> {
-        ALL.into_iter().filter(|s| self.has(*s)).collect()
-    }
 }
 
 /// `remote`: the session runs in WSL, which has a shell through `wsl.exe` and no browser.
@@ -119,7 +130,7 @@ pub fn avail(f: &Frame, remote: bool) -> Avail {
 /// Why `s` is dimmed in front frame `f` (the tooltip).
 pub fn why_not(f: &Frame, s: Segment) -> &'static str {
     match (f, s) {
-        (Frame::Home, _) => "the home has no sidebar",
+        (Frame::Home, _) => "the home has no panes",
         (Frame::Session(_), Segment::Browser) => "no browser when the session runs in WSL",
         (Frame::Outcome(_), _) => "an outcome has Details only",
         (Frame::Worker(..), _) => {
@@ -130,26 +141,27 @@ pub fn why_not(f: &Frame, s: Segment) -> &'static str {
     }
 }
 
-/// The window's sidebar state.
+/// The window's column state.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Side {
-    pub open: bool,
-    pub seg: Segment,
+    open: [bool; 5],
+    /// Share of the column's height of each pane, relative to the other open ones.
+    weight: [f32; 5],
     pub width: f32,
 }
 
 impl Default for Side {
     fn default() -> Self {
         Self {
-            open: false,
-            seg: Segment::Details,
+            open: [false; 5],
+            weight: [1.; 5],
             width: DEFAULT_W,
         }
     }
 }
 
 impl Side {
-    /// The widest the sidebar may be in a window `win` px wide: 640 or 60 % of it, the smaller (never below 280).
+    /// The widest the column may be in a window `win` px wide: 640 or 60 % of it, the smaller (never below 280).
     pub fn max_width(win: f32) -> f32 {
         MAX_W.min(win * 0.6).max(MIN_W)
     }
@@ -158,36 +170,41 @@ impl Side {
         self.width = w.clamp(MIN_W, Self::max_width(win));
     }
 
-    /// The segment on screen: the chosen one, else the first the frame offers; `None`: closed or nothing to show.
-    pub fn shown(&self, a: Avail) -> Option<Segment> {
-        if !self.open {
-            return None;
-        }
-        if a.has(self.seg) {
-            Some(self.seg)
-        } else {
-            a.first()
-        }
+    pub fn is_open(&self, s: Segment) -> bool {
+        self.open[s as usize]
     }
 
-    /// A title-bar icon or shortcut: open on `s`, or close when it is the one on screen. `false`: `s` is not offered.
+    /// The panes on screen, top to bottom: the open ones the frame offers (the others stay open for later).
+    pub fn shown(&self, a: Avail) -> Vec<Segment> {
+        ALL.into_iter()
+            .filter(|s| self.is_open(*s) && a.has(*s))
+            .collect()
+    }
+
+    pub fn set_open(&mut self, s: Segment, open: bool) {
+        self.open[s as usize] = open;
+    }
+
+    /// A title-bar icon or shortcut: opens the pane, or closes it. `false`: `s` is not offered here.
     pub fn toggle(&mut self, s: Segment, a: Avail) -> bool {
         if !a.has(s) {
             return false;
         }
-        if self.shown(a) == Some(s) {
-            self.open = false;
-        } else {
-            (self.open, self.seg) = (true, s);
-        }
+        self.set_open(s, !self.is_open(s));
         true
     }
 
-    /// The segment header: the person picked `s` (ignored when not offered).
-    pub fn pick(&mut self, s: Segment, a: Avail) {
-        if a.has(s) {
-            self.seg = s;
+    /// The splitter between `above` (`ha` px high) and `below` (`hb`) moved so that `above` wants `want` px:
+    /// neither goes under [`MIN_H`], and what the two hold together stays the same.
+    pub fn split(&mut self, above: Segment, below: Segment, ha: f32, hb: f32, want: f32) {
+        let room = ha + hb;
+        if room < 2. * MIN_H {
+            return;
         }
+        let a = want.clamp(MIN_H, room - MIN_H);
+        let sum = self.weight[above as usize] + self.weight[below as usize];
+        self.weight[above as usize] = sum * a / room;
+        self.weight[below as usize] = sum - self.weight[above as usize];
     }
 }
 
@@ -216,25 +233,30 @@ impl SuperAgentView {
         }
     }
 
-    pub(crate) fn side_shown(&self, cx: &App) -> Option<Segment> {
+    pub(crate) fn side_shown(&self, cx: &App) -> Vec<Segment> {
         self.side.shown(self.side_avail(cx))
     }
 
-    /// Tells the hosted sessions which pane the sidebar shows: only the front session, only while this view is on
-    /// screen, gets its Terminal or Browser pane (and with it the keys, the casting browser); the others hide theirs.
+    /// Tells the hosted sessions which panes the column shows: only the front session, only while this view is on
+    /// screen, gets its Terminal, Browser, Files and Diff panes (and with them the keys, the casting browser); the
+    /// others hide theirs.
     pub(crate) fn sync_side(&mut self, cx: &mut Context<Self>) {
-        let want = self
-            .side_shown(cx)
-            .and_then(Segment::tab)
-            .filter(|_| self.visible);
-        let front = self.front_session(cx).zip(want);
+        let want: Vec<ChatTab> = if self.visible {
+            self.side_shown(cx)
+                .into_iter()
+                .filter_map(Segment::tab)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let front = self.front_session(cx);
         self.host.update(cx, |h, cx| {
-            h.set_sides(front.as_ref().map(|(id, k)| (id.as_str(), *k)), cx)
+            h.set_sides(front.as_deref().map(|id| (id, want.as_slice())), cx)
         });
         cx.notify();
     }
 
-    /// A Run click in the chat of session `id`: its Terminal pane opens in the sidebar (only for the front session).
+    /// A Run click in the chat of session `id`: its Terminal pane opens (only for the front session).
     pub(crate) fn show_terminal(&mut self, id: &str, cx: &mut Context<Self>) {
         // the orchestrator chat's Run comes from the home: the session whose terminal it is comes forward first
         if self.host.read(cx).ids().iter().any(|i| i == id)
@@ -242,62 +264,61 @@ impl SuperAgentView {
         {
             self.open(Frame::Session(id.to_string()), cx);
         }
-        let a = self.side_avail(cx);
-        if self.front_session(cx).as_deref() == Some(id) && a.has(Segment::Terminal) {
-            (self.side.open, self.side.seg) = (true, Segment::Terminal);
-            self.sync_side(cx);
-        }
+        self.show_segment(id, Segment::Terminal, cx);
     }
 
-    /// `/files` or `/diff` in session `id`: its pane opens in the sidebar (only for the front session).
+    /// `/files` or `/diff` in session `id`: its pane opens (only for the front session).
     pub(crate) fn show_pane(&mut self, id: &str, tab: ChatTab, cx: &mut Context<Self>) {
-        let (a, seg) = (self.side_avail(cx), Segment::of(tab));
-        if let Some(s) = seg.filter(|s| a.has(*s))
-            && self.front_session(cx).as_deref() == Some(id)
-        {
-            (self.side.open, self.side.seg) = (true, s);
+        if let Some(s) = Segment::of(tab) {
+            self.show_segment(id, s, cx);
+        }
+    }
+
+    fn show_segment(&mut self, id: &str, s: Segment, cx: &mut Context<Self>) {
+        if self.side_avail(cx).has(s) && self.front_session(cx).as_deref() == Some(id) {
+            self.side.set_open(s, true);
             self.sync_side(cx);
         }
     }
 
-    /// A title-bar icon or shortcut.
+    /// A title-bar icon, a shortcut or a pane's close button.
     pub(crate) fn toggle_side(&mut self, s: Segment, cx: &mut Context<Self>) {
         let a = self.side_avail(cx);
-        if self.side.toggle(s, a) {
-            self.notice = None;
-        } else {
-            self.notice = Some(format!(
+        let offered = self.side.toggle(s, a);
+        self.notice = (!offered).then(|| {
+            format!(
                 "{} is not available here: {}.",
                 s.label(),
                 why_not(self.frames.active(), s)
-            ));
-        }
+            )
+        });
         self.sync_side(cx);
+        // one click to a browser that is ready to use; only the person's own opening starts one
+        if offered
+            && s == Segment::Browser
+            && self.side.is_open(s)
+            && let Some(id) = self.front_session(cx)
+        {
+            self.host.update(cx, |h, cx| h.open_browser(&id, cx));
+        }
     }
 
-    fn pick_segment(&mut self, i: usize, cx: &mut Context<Self>) {
-        let a = self.side_avail(cx);
-        if let Some(s) = a.list().get(i) {
-            self.side.pick(*s, a);
-        }
-        self.sync_side(cx);
-    }
-
-    /// Closing the last inner tab of the shown pane closes the sidebar.
+    /// Closing the last shell of the Terminal pane closes the pane.
     pub(crate) fn close_side_if_empty(&mut self, cx: &mut Context<Self>) {
-        let (Some(seg), Some(id)) = (self.side_shown(cx), self.front_session(cx)) else {
+        let Some(id) = self.front_session(cx) else {
             return;
         };
-        if seg
-            .tab()
-            .is_some_and(|k| self.host.read(cx).pane_closed(&id, k, cx))
-        {
-            self.side.open = false;
+        let empty = self.side_shown(cx).into_iter().find(|s| {
+            s.tab()
+                .is_some_and(|k| self.host.read(cx).pane_closed(&id, k, cx))
+        });
+        if let Some(s) = empty {
+            self.side.set_open(s, false);
             self.sync_side(cx);
         }
     }
 
-    /// Left widens, Right narrows (the grip is the sidebar's left edge), in steps of 16.
+    /// Left widens, Right narrows (the grip is the column's left edge), in steps of 16.
     pub(crate) fn resize_side(&mut self, by: f32, window: &Window, cx: &mut Context<Self>) {
         let w = self.side.width + by;
         self.side
@@ -305,42 +326,189 @@ impl SuperAgentView {
         cx.notify();
     }
 
-    /// `x`: the pointer while the grip is dragged (window px); the sidebar's right edge is 8 px inside the window.
+    /// `x`: the pointer while the grip is dragged (window px); the column's right edge is 8 px inside the window.
     pub(crate) fn drag_side(&mut self, x: f32, window: &Window, cx: &mut Context<Self>) {
         let win = f32::from(window.viewport_size().width);
         self.side.set_width(win - t::S2 - x, win);
         cx.notify();
     }
 
-    /// The sidebar (header, body, grip) when it has something to show; `overlay`: it floats over the panel.
+    /// The splitter under pane `above` moves: `to` gives the height `above` wants from its top and height now.
+    fn split_side(
+        &mut self,
+        above: Segment,
+        to: impl FnOnce(f32, f32) -> f32,
+        cx: &mut Context<Self>,
+    ) {
+        let shown = self.side_shown(cx);
+        let Some(below) = shown
+            .iter()
+            .position(|s| *s == above)
+            .and_then(|i| shown.get(i + 1))
+        else {
+            return;
+        };
+        let (a, b) = {
+            let h = self.pane_bounds.borrow();
+            (h[above as usize], h[*below as usize])
+        };
+        let (top, ha) = (f32::from(a.origin.y), f32::from(a.size.height));
+        let want = to(top, ha);
+        self.side
+            .split(above, *below, ha, f32::from(b.size.height), want);
+        cx.notify();
+    }
+
+    /// `y`: the pointer while the splitter under `above` is dragged (window px).
+    pub(crate) fn drag_split(&mut self, above: Segment, y: f32, cx: &mut Context<Self>) {
+        self.split_side(above, |top, _| y - top, cx);
+    }
+
+    /// Up and Down on the focused splitter, in steps of 16; true when one had the focus.
+    pub(crate) fn split_key(&mut self, key: &str, window: &Window, cx: &mut Context<Self>) -> bool {
+        let by = match key {
+            "up" => -STEP,
+            "down" => STEP,
+            _ => return false,
+        };
+        let Some(above) = ALL
+            .into_iter()
+            .find(|s| self.split_focus[*s as usize].is_focused(window))
+        else {
+            return false;
+        };
+        self.split_side(above, |_, h| h + by, cx);
+        true
+    }
+
+    fn splitter(&self, above: Segment, cx: &mut Context<Self>) -> AnyElement {
+        let (_, _, id) = above.ids();
+        let focus = self.split_focus[above as usize].clone();
+        div()
+            .id(id)
+            .debug_selector(move || id.to_string())
+            .track_focus(&focus)
+            .flex_none()
+            .h(px(t::S2))
+            .w_full()
+            .rounded(px(t::R_PILL))
+            .cursor_row_resize()
+            .hover(|d| d.bg(hsla(t::ACCENT).opacity(0.35)))
+            .focus(|d| d.bg(hsla(t::ACCENT).opacity(0.6)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, _, window, cx| {
+                    v.split_drag = Some(above);
+                    window.focus(&focus, cx);
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// One pane: its header (title, close) over its body, `share` of the column's height.
+    fn side_pane(
+        &mut self,
+        seg: Segment,
+        share: f32,
+        overlay: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let body = match (seg.tab(), self.front_session(cx)) {
+            (Some(k), Some(id)) => self
+                .host
+                .update(cx, |h, cx| h.pane(&id, k, window, cx))
+                .unwrap_or_else(|| div().into_any_element()),
+            _ => div()
+                .id("sa-details-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .child(self.details(cx))
+                .into_any_element(),
+        };
+        let (id, close, _) = seg.ids();
+        let header = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(t::S2))
+            .child(
+                kit::text(t::T2, t::W_MEDIUM, t::TEXT_STRONG)
+                    .flex_1()
+                    .child(seg.label()),
+            )
+            .child(ib(
+                close,
+                "close",
+                format!("Close {}", seg.label()),
+                (24., 24.),
+                (true, false),
+                cx.listener(move |v, _, _, cx| v.toggle_side(seg, cx)),
+            ));
+        let bounds = self.pane_bounds.clone();
+        let card = div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(t::S2))
+            .p(px(t::S3))
+            .pt(px(t::S2))
+            .overflow_hidden()
+            .rounded(px(t::R_PANEL))
+            .bg(if overlay {
+                hsla(t::ELEVATED)
+            } else {
+                t::surface_fill()
+            })
+            .border_1()
+            .border_color(t::stroke())
+            .child(header)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(body),
+            );
+        // the flex item has no padding or border, so the panes' heights are exactly in the ratio of their shares
+        let mut pane = div()
+            .debug_selector(move || id.to_string())
+            .relative()
+            .flex_basis(px(0.))
+            .min_h(px(MIN_H))
+            .flex()
+            .flex_col()
+            .child(
+                canvas(
+                    move |b, _, _| bounds.borrow_mut()[seg as usize] = b,
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+            .child(card);
+        pane.style().flex_grow = Some(share);
+        pane.into_any_element()
+    }
+
+    /// The column (grip, stacked panes) when it has a pane to show; `overlay`: it floats over the panel.
     pub(super) fn sidebar(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let a = self.side_avail(cx);
-        // not on screen: drawing a pane would hand it the keys again (`embed_pane` marks its side)
-        let seg = self.side.shown(a).filter(|_| self.visible)?;
+        let shown = self.side_shown(cx);
+        // not on screen: drawing a pane would hand it the keys again (`embed_pane` marks it open)
+        if shown.is_empty() || !self.visible {
+            return None;
+        }
         let win = f32::from(window.viewport_size().width);
         let overlay = win < OVERLAY_BELOW;
-        let labels: Vec<_> = a.list();
-        let at = labels.iter().position(|s| *s == seg).unwrap_or(0);
-        let me = cx.entity();
-        let header = kit::segmented(
-            "sa-side-seg",
-            &labels.iter().map(|s| s.label()).collect::<Vec<_>>(),
-            at,
-            Some(Rc::new(move |i, _, app: &mut App| {
-                me.update(app, |v, cx| v.pick_segment(i, cx))
-            })),
-        );
-        let body = match (seg.tab(), self.front_session(cx)) {
-            (Some(k), Some(id)) => self
-                .host
-                .update(cx, |h, cx| h.pane(&id, k, cx))
-                .unwrap_or_else(|| div().into_any_element()),
-            _ => self.details(cx),
-        };
         let grip = div()
             .id("sa-side-grip")
             .debug_selector(|| "sa-side-grip".to_string())
@@ -358,37 +526,31 @@ impl SuperAgentView {
                     window.focus(&v.grip_focus, cx);
                 }),
             );
-        let panel = div()
+        let total: f32 = shown.iter().map(|s| self.side.weight[*s as usize]).sum();
+        let mut stack = Vec::new();
+        for (i, seg) in shown.iter().enumerate() {
+            if i > 0 {
+                stack.push(self.splitter(shown[i - 1], cx));
+            }
+            let share = self.side.weight[*seg as usize] / total;
+            stack.push(self.side_pane(*seg, share, overlay, window, cx));
+        }
+        let column = div()
+            .id("sa-side")
             .debug_selector(|| "sa-side".to_string())
             .w(px(self.side.width))
             .flex_none()
             .h_full()
             .flex()
             .flex_col()
-            .gap(px(t::S3))
-            .p(px(t::S3))
-            .overflow_hidden()
-            .rounded(px(t::R_PANEL))
-            .bg(if overlay {
-                hsla(t::ELEVATED)
-            } else {
-                t::surface_fill()
+            .overflow_y_scroll()
+            .when(overlay, |d| {
+                d.rounded(px(t::R_PANEL))
+                    .bg(hsla(t::BG))
+                    .shadow(kit::raised())
             })
-            .border_1()
-            .border_color(t::stroke())
-            .when(overlay, |d| d.shadow(kit::raised()))
-            .child(div().flex().child(header))
-            .child(
-                div()
-                    .id("sa-side-body")
-                    .flex_1()
-                    .min_h(px(0.))
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .child(body),
-            );
-        let row = div().h_full().flex().flex_none().child(grip).child(panel);
+            .children(stack);
+        let row = div().h_full().flex().flex_none().child(grip).child(column);
         Some(if overlay {
             div()
                 .absolute()
@@ -494,7 +656,8 @@ mod tests {
     #[test]
     fn width_is_clamped_between_280_and_640_or_60_percent() {
         let mut d = Side::default();
-        assert_eq!((d.open, d.seg, d.width), (false, Segment::Details, 340.));
+        assert_eq!(d.width, 340.);
+        assert!(ALL.iter().all(|s| !d.is_open(*s)));
         d.set_width(100., 1600.);
         assert_eq!(d.width, MIN_W);
         d.set_width(900., 1600.);
@@ -508,17 +671,16 @@ mod tests {
     }
 
     #[test]
-    fn icons_toggle_and_an_unavailable_one_does_nothing() {
+    fn each_icon_toggles_its_own_pane_and_an_unavailable_one_does_nothing() {
         let a = avail(&s(), false);
         let mut d = Side::default();
+        assert!(d.toggle(Segment::Browser, a));
         assert!(d.toggle(Segment::Terminal, a));
-        assert_eq!(d.shown(a), Some(Segment::Terminal));
-        // another icon only moves the segment
+        // both open, stacked in the title bar's order whatever the click order was
+        assert_eq!(d.shown(a), [Segment::Terminal, Segment::Browser]);
+        // the same icon again closes that pane only
         assert!(d.toggle(Segment::Browser, a));
-        assert_eq!((d.open, d.shown(a)), (true, Some(Segment::Browser)));
-        // the same icon again closes
-        assert!(d.toggle(Segment::Browser, a));
-        assert_eq!(d.shown(a), None);
+        assert_eq!(d.shown(a), [Segment::Terminal]);
         // not offered: no change
         let out = avail(&Frame::Outcome("o".into()), false);
         let before = d;
@@ -527,20 +689,43 @@ mod tests {
     }
 
     #[test]
-    fn an_unavailable_segment_falls_back_to_the_first_offered_or_hides() {
+    fn an_unavailable_pane_hides_and_stays_open_for_the_next_frame_that_offers_it() {
+        let a = avail(&s(), false);
         let mut d = Side::default();
-        d.toggle(Segment::Terminal, avail(&s(), false));
+        for p in [Segment::Terminal, Segment::Browser, Segment::Details] {
+            d.toggle(p, a);
+        }
         assert_eq!(
             d.shown(avail(&Frame::Outcome("o".into()), false)),
-            Some(Segment::Details)
+            [Segment::Details]
         );
-        assert_eq!(d.shown(avail(&Frame::Home, false)), None);
-        // the choice is kept for the next session
-        assert_eq!(d.seg, Segment::Terminal);
-        assert_eq!(d.shown(avail(&s(), false)), Some(Segment::Terminal));
-        // WSL: the browser segment is gone, the shell stays
-        d.pick(Segment::Browser, avail(&s(), true));
-        assert_eq!(d.seg, Segment::Terminal);
+        assert!(d.shown(avail(&Frame::Home, false)).is_empty());
+        // WSL: the browser pane is not offered, the shell stays
+        assert_eq!(
+            d.shown(avail(&s(), true)),
+            [Segment::Terminal, Segment::Details]
+        );
+        assert_eq!(d.shown(a).len(), 3);
+    }
+
+    #[test]
+    fn a_splitter_moves_height_between_its_two_panes_down_to_the_minimum() {
+        let mut d = Side::default();
+        let (a, b) = (Segment::Terminal, Segment::Diff);
+        let weights = |d: &Side| (d.weight[a as usize], d.weight[b as usize]);
+        d.split(a, b, 300., 300., 400.);
+        let (x, y) = weights(&d);
+        assert!((x / y - 2.).abs() < 1e-4 && (x + y - 2.).abs() < 1e-4);
+        d.split(a, b, 400., 200., 0.);
+        let (x, y) = weights(&d);
+        assert!((x * 600. / 2. - MIN_H).abs() < 1e-3, "{x} {y}");
+        d.split(a, b, 400., 200., 10_000.);
+        let (_, y) = weights(&d);
+        assert!((y * 600. / 2. - MIN_H).abs() < 1e-3);
+        // no room for both minimums: nothing moves
+        let before = d;
+        d.split(a, b, 150., 150., 200.);
+        assert_eq!(d, before);
     }
 
     /// T15 / spec 5.3 (4): the sidebar module sends nothing to a model, an event, a log, the conductor or the

@@ -173,6 +173,7 @@ pub struct TuiView {
     /// The project tree of the file explorer tab.
     tree: explorer_tree::Tree,
     pane_scroll: gpui::ScrollHandle,
+    log_scroll: gpui::ScrollHandle,
     sub_scroll: gpui::ScrollHandle,
     /// Width of the centre column, from the last render (the tab strip wraps when it is narrower).
     centre_w: f32,
@@ -230,11 +231,11 @@ impl gpui::EventEmitter<WantStored> for TuiView {}
 pub(crate) struct WantHosted(pub String);
 impl gpui::EventEmitter<WantHosted> for TuiView {}
 
-/// A `TuiView` embedded as ONE plain-session chat frame: it draws only the chat pane, and its Terminal or
-/// Browser pane (`side`) is drawn by the owner in its right sidebar through [`TuiView::embed_pane`].
+/// A `TuiView` embedded as ONE plain-session chat frame: it draws only the chat pane, and its Terminal, Browser,
+/// Files and Diff panes (`sides`) are drawn by the owner in its right column through [`TuiView::embed_pane`].
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Embed {
-    pub side: Option<ChatTab>,
+    pub sides: Vec<ChatTab>,
     /// The frame's folder (canonical): every start of this view, a recheck included, is a new session here.
     pub folder: Option<std::path::PathBuf>,
     /// The Super Agent's `ChatHost` draws the chat: this view only drives the engine and owns the Terminal and
@@ -300,6 +301,7 @@ impl TuiView {
             tabs_saved: Default::default(),
             tree: Default::default(),
             pane_scroll: gpui::ScrollHandle::new(),
+            log_scroll: gpui::ScrollHandle::new(),
             sub_scroll: gpui::ScrollHandle::new(),
             centre_w: 600.,
             drawer: None,
@@ -314,12 +316,21 @@ impl TuiView {
         }
     }
 
-    /// The tab whose pane is on screen and gets the keys: the tab of the view, or the sidebar pane of an embedded
-    /// one (its centre always shows the chat).
-    pub(crate) fn pane_tab(&self) -> ChatTab {
+    /// The pane of `tab` is on screen: the tab of the view, or one of the panes the owner of an embedded one shows
+    /// (its centre always shows the chat).
+    pub(crate) fn pane_on(&self, tab: ChatTab) -> bool {
         match &self.embed {
-            Some(e) => e.side.unwrap_or(ChatTab::Chat),
-            None => self.ts.tab,
+            Some(e) => e.sides.contains(&tab),
+            None => self.ts.tab == tab,
+        }
+    }
+
+    /// The scroll of the agent's command log: its own in an embedded view, where the Diff pane may be open too.
+    fn log_scroll(&self) -> &gpui::ScrollHandle {
+        if self.embed.is_some() {
+            &self.log_scroll
+        } else {
+            &self.pane_scroll
         }
     }
 
@@ -812,7 +823,7 @@ impl TuiView {
         );
         let embedded = self.embed.is_some();
         let body = if !embedded && self.ts.tab != ChatTab::Chat {
-            self.pane(cx)
+            self.pane(self.ts.tab, cx)
         } else if self.live.is_some() {
             self.chat_stage(cx)
         } else {

@@ -577,6 +577,42 @@ impl TuiView {
         self.ts.bv.test_page(title, h);
     }
 
+    /// The engine is up, so a browser can be asked for (tests).
+    #[cfg(test)]
+    pub(crate) fn test_browser_access(&self) -> bool {
+        let e = self.live.as_ref().and_then(|l| l.live.engine.as_ref());
+        e.is_some_and(|e| e.browser_access().is_some())
+    }
+
+    /// The last launch the pane asked for failed and nothing more is asked (tests).
+    #[cfg(test)]
+    pub(crate) fn test_browser_failed(&self) -> bool {
+        self.ts.bv.opening.is_none()
+            && matches!(
+                self.ts.bv.launch_state(),
+                super::browser_view::Launch::Failed(_)
+            )
+    }
+
+    /// As if the launch the pane asked for were under way (tests: the fake browser then arrives).
+    #[cfg(test)]
+    pub(crate) fn test_browser_launched(&mut self) {
+        self.ts.bv.opening = Some(true);
+    }
+
+    /// `(the address bar has the keys, its text)`, once the pane has a bar and the open request ended (tests).
+    #[cfg(test)]
+    pub(crate) fn test_browser_bar(
+        &self,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> Option<(bool, String)> {
+        use gpui::Focusable as _;
+        let b = self.ts.bv.bar.as_ref()?.read(cx);
+        (self.ts.bv.opening.is_none())
+            .then(|| (b.focus_handle(cx).is_focused(window), b.value().to_string()))
+    }
+
     /// `(a frame was decoded, the page title the pane holds)` (tests).
     #[cfg(test)]
     pub(crate) fn test_browser_seen(&self) -> (bool, Option<String>) {
@@ -696,27 +732,44 @@ impl TuiView {
         }
     }
 
-    /// Which pane the owner shows in its sidebar for this embedded view (`None`: none of the shells or the
-    /// browser): a pane left stops holding the keys, one shown gets them.
-    pub(crate) fn embed_side(&mut self, side: Option<ChatTab>, cx: &mut Context<Self>) {
+    /// Which panes the owner shows beside this embedded view (none: no shells, no browser): a pane left stops
+    /// holding the keys and casting.
+    pub(crate) fn embed_sides(&mut self, sides: &[ChatTab], cx: &mut Context<Self>) {
         let Some(e) = &mut self.embed else { return };
-        e.side = side.filter(|t| *t != ChatTab::Chat);
-        match e.side {
-            Some(ChatTab::Terminal) => {
-                let p = self.ensure_term(cx);
-                // the last shell was closed (that closed the sidebar): opening it again starts a new one
-                let empty = p.read(cx).tried && p.read(cx).tabs().is_empty();
-                p.update(cx, |p, _| p.shown = true);
-                if empty {
-                    self.term_new(cx);
-                }
+        let had = e.sides.contains(&ChatTab::Terminal);
+        e.sides = sides.to_vec();
+        e.sides.retain(|t| *t != ChatTab::Chat);
+        if sides.contains(&ChatTab::Terminal) {
+            let p = self.ensure_term(cx);
+            // the last shell was closed (that closed the pane): opening it again starts a new one
+            let empty = p.read(cx).tried && p.read(cx).tabs().is_empty();
+            p.update(cx, |p, _| p.shown = true);
+            if empty && !had {
+                self.term_new(cx);
             }
-            _ => {
-                if let Some(p) = &self.term {
-                    p.update(cx, |p, _| p.shown = false);
-                }
-            }
+        } else if let Some(p) = &self.term {
+            p.update(cx, |p, _| p.shown = false);
         }
+        if !sides.contains(&ChatTab::Browser) {
+            self.ts.bv.opening = None;
+            self.ts.bv.sync(false);
+        }
+        cx.notify();
+    }
+
+    /// Adds `tab` to the panes shown (those already open stay).
+    pub(crate) fn embed_add_side(&mut self, tab: ChatTab, cx: &mut Context<Self>) {
+        let Some(e) = &self.embed else { return };
+        if !e.sides.contains(&tab) {
+            let mut sides = e.sides.clone();
+            sides.push(tab);
+            self.embed_sides(&sides, cx);
+        }
+    }
+
+    /// The person opened the Browser pane: with no browser running, the next draw starts one.
+    pub(crate) fn embed_open_browser(&mut self, cx: &mut Context<Self>) {
+        self.ts.bv.opening = Some(false);
         cx.notify();
     }
 
@@ -738,23 +791,29 @@ impl TuiView {
             .is_some_and(|e| e.is_remote())
     }
 
-    /// A pane of this embedded view (Terminal, Browser, Files, Diff), for the owner's right sidebar.
-    pub(crate) fn embed_pane(&mut self, kind: ChatTab, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// A pane of this embedded view (Terminal, Browser, Files, Diff), for the owner's right column.
+    pub(crate) fn embed_pane(
+        &mut self,
+        kind: ChatTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         debug_assert!(kind != ChatTab::Chat);
         if kind == ChatTab::Chat {
             return gpui::IntoElement::into_any_element(gpui::Empty);
         }
-        if self.pane_tab() != kind {
-            self.embed_side(Some(kind), cx);
-        }
+        self.embed_add_side(kind, cx);
         if kind == ChatTab::Files && self.files_focus.is_none() {
             self.files_focus = Some(cx.focus_handle());
         }
-        if matches!(kind, ChatTab::Files | ChatTab::Diff) {
-            // the headless view is never drawn, so its one-time pane setup (tree scan, first diff) runs here
+        // the headless view is never drawn, so its per-frame pane work (the tree scan, the first diff, the first
+        // shell, the browser's live view) runs here
+        if kind == ChatTab::Browser {
+            self.browser_tick(window, cx);
+        } else {
             self.tabs_tick(cx);
         }
-        self.pane(cx)
+        self.pane(kind, cx)
     }
 
     /// Builds the engine on a worker thread (closing `prior` first), then installs it.
@@ -5063,8 +5122,8 @@ mod switch_tests {
         };
         let (tap, _) = access(&mut w).expect("a local engine has a browser tap");
         assert!(Arc::ptr_eq(&tap, &access(&mut w).unwrap().0));
-        w.0.update(w.1, |t, cx| t.embed_side(Some(ChatTab::Terminal), cx));
-        assert_eq!(w.0.read_with(w.1, |t, _| t.pane_tab()), ChatTab::Terminal);
+        w.0.update(w.1, |t, cx| t.embed_sides(&[ChatTab::Terminal], cx));
+        assert!(w.0.read_with(w.1, |t, _| t.pane_on(ChatTab::Terminal)));
         assert!(w.0.read_with(w.1, |t, _| t.term.is_some()));
         // Ctrl+C twice, Ctrl+D and /quit end the tab's session at most, never the app
         w.0.update(w.1, |t, cx| t.quit(cx));
@@ -5075,8 +5134,8 @@ mod switch_tests {
             assert!(t.term.is_none());
         });
         // Files and Diff are sidebar panes too; the centre stays on the chat
-        w.0.update(w.1, |t, cx| t.embed_side(Some(ChatTab::Diff), cx));
-        assert_eq!(w.0.read_with(w.1, |t, _| t.pane_tab()), ChatTab::Diff);
+        w.0.update(w.1, |t, cx| t.embed_sides(&[ChatTab::Diff], cx));
+        assert!(w.0.read_with(w.1, |t, _| t.pane_on(ChatTab::Diff)));
         assert_eq!(w.0.read_with(w.1, |t, _| t.ts.tab), ChatTab::Chat);
         forget_engine(&mut w);
     }

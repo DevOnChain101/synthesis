@@ -112,7 +112,7 @@ impl TuiView {
     /// Shows the Terminal (the tab here, the sidebar pane when embedded) and types `cmd` into the current shell.
     fn send_to_terminal(&mut self, cmd: String, cx: &mut Context<Self>) {
         if self.embed.is_some() {
-            self.embed_side(Some(ChatTab::Terminal), cx);
+            self.embed_add_side(ChatTab::Terminal, cx);
             cx.emit(WantTerminal);
         } else {
             self.select_tab(ChatTab::Terminal, cx);
