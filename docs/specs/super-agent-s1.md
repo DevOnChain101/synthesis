@@ -414,7 +414,7 @@ Our engine and security model stay as they are. The fork's terminal is **not** p
 ### 5.4 Files tab (D9, later phase)
 
 - **Layout from the fork:** row rendering, keys and the context menu.
-- **Data from ours:** the TUI explorer's `scan_lazy` listing (`tui_view/tabs.rs`), the trust gate and secret exclusion. Character-precise selection follows #136.
+- **Data from ours:** the TUI explorer's tree (`synthesis-view` `project::tree`, `tui_view/explorer_tree.rs`), the trust gate and secret exclusion. Character-precise selection follows #136.
 - **Read-only first.** Write actions (rename, delete, new file) come in a later PR with a security review.
 - **Workers:** the attempt's worktree files are read-only.
 - **Owner decision 2026-11-21:** the Files tab is phase E (after the old UI is deleted), not before.

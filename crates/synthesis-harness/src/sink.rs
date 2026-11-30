@@ -19,7 +19,13 @@ struct Inner {
     broken: AtomicBool,
     last_seq: AtomicU64,
     observer: Mutex<Option<Observer>>,
+    /// The session's redactor (the writer masks with a clone of it).
+    redactor: Redactor,
+    learn: Mutex<Option<Learn>>,
 }
+
+/// Registers secret values that appeared since the last call; run before anything is masked.
+pub type Learn = Arc<dyn Fn(&Redactor) + Send + Sync>;
 
 /// Called with every persisted (already redacted) envelope, outside the writer lock. Must not block.
 pub type Observer = Arc<dyn Fn(&Envelope) + Send + Sync>;
@@ -48,7 +54,9 @@ impl EventSink {
     ) -> Self {
         let out: Box<dyn Write + Send> = Box::new(out);
         Self(Arc::new(Inner {
-            writer: Mutex::new(EventWriter::new(out, session_id, redactor)),
+            writer: Mutex::new(EventWriter::new(out, session_id, redactor.clone())),
+            redactor,
+            learn: Mutex::new(None),
             broken: AtomicBool::new(false),
             last_seq: AtomicU64::new(0),
             observer: Mutex::new(None),
@@ -60,9 +68,28 @@ impl EventSink {
         *self.0.observer.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
     }
 
+    /// Sets the source of values learned during the session (keys saved while it runs). It is
+    /// called before every event and every redacted text: it must be cheap when nothing changed.
+    pub fn on_learn(&self, f: Learn) {
+        *self.0.learn.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    }
+
+    fn learn(&self) {
+        let f = self
+            .0
+            .learn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(f) = f {
+            f(&self.0.redactor);
+        }
+    }
+
     /// A failed write marks the sink broken (the harness then stops the task: an unauditable
     /// run must not continue) and returns `None`.
     pub fn emit(&self, scope: &Scope, event: Event) -> Option<Envelope> {
+        self.learn();
         let mut w = self.0.writer.lock().unwrap_or_else(|e| e.into_inner());
         w.task_id.clone_from(&scope.task_id);
         w.turn_id.clone_from(&scope.turn_id);
@@ -92,6 +119,7 @@ impl EventSink {
 
     /// Masks secrets the way event payloads are masked (for text that leaves the session).
     pub fn redact(&self, s: &str) -> String {
+        self.learn();
         let w = self.0.writer.lock().unwrap_or_else(|e| e.into_inner());
         w.redactor().redact_str(s)
     }

@@ -7,6 +7,7 @@
 
 use std::path::Path;
 use std::time::{Duration, Instant};
+use synthesis_config::secrets::{Binding, SecretText, Secrets, SetError};
 
 use serde_json::{Value, json};
 use synthesis_harness::sanitize_for_display as clean;
@@ -592,7 +593,7 @@ pub fn mcp_remove(
     Ok(json!({"removed": clean(name)}))
 }
 
-// ---- custom providers of the engine's own user file (ADR-011: references only, never a key)
+// ---- providers of the engine's own user file (references only) and the saved keys they refer to
 
 fn provider_ctx<'a>(ctx: &'a Ctx) -> Result<crate::provider_cfg::Ctx<'a>, String> {
     Ok(crate::provider_cfg::Ctx {
@@ -636,7 +637,8 @@ pub fn provider_list(ctx: &Ctx, hide: &[&Path]) -> Result<Value, String> {
     Ok(
         json!({"providers": rows.into_iter().take(MAX_ROWS).map(|e| json!({
         "id": clean(&e.id), "protocol": e.protocol, "base_url": clean(&e.base_url),
-        "key": clean(&e.key), "models": e.models.iter().take(MAX_ROWS).map(|m| clean(m)).collect::<Vec<_>>()
+        "key": clean(&e.key), "models": e.models.iter().take(MAX_ROWS).map(|m| clean(m)).collect::<Vec<_>>(),
+        "saved": e.saved.map(|s| json!({"last4": s.last4.map(|l| clean(&l)), "unencrypted": s.unencrypted, "bound": s.bound}))
     })).collect::<Vec<_>>()}),
     )
 }
@@ -669,10 +671,51 @@ pub fn provider_save(
     Ok(json!({"saved": clean(d.id.trim())}))
 }
 
-pub fn provider_remove(ctx: &Ctx, id: &str, hide: &[&Path]) -> Result<Value, String> {
+pub fn provider_remove(
+    ctx: &Ctx,
+    secrets: &Secrets,
+    id: &str,
+    hide: &[&Path],
+) -> Result<Value, String> {
     let _lock = edit_lock(ctx)?;
-    crate::provider_cfg::remove(ctx.home, id).map_err(|e| scrub(&e, hide))?;
+    crate::provider_cfg::remove_with_key(ctx.home, secrets, id).map_err(|e| scrub(&e, hide))?;
     Ok(json!({"removed": clean(id)}))
+}
+
+/// `secret.set`: `{"saved": backend}`, or `{"no_secure_store": reason}` when only a file could take
+/// the key and the person has not agreed to one. `form` is validated before anything is stored.
+#[allow(clippy::too_many_arguments)]
+pub fn secret_set(
+    ctx: &Ctx,
+    secrets: &Secrets,
+    form: crate::proto::ProviderForm,
+    editing: bool,
+    name: &str,
+    value: &SecretText,
+    bind: &Binding,
+    allow_file: bool,
+    hide: &[&Path],
+) -> Result<Value, String> {
+    let d = draft_of_form(form)?;
+    let _lock = edit_lock(ctx)?;
+    let ctx = provider_ctx(ctx)?;
+    match crate::provider_cfg::set_secret(&ctx, secrets, &d, editing, name, value, bind, allow_file)
+    {
+        Ok(backend) => Ok(json!({"saved": backend})),
+        Err(SetError::NoSecureStore(why)) => Ok(json!({"no_secure_store": scrub(&why, hide)})),
+        Err(SetError::Failed(why)) => Err(scrub(&why, hide)),
+    }
+}
+
+pub fn secret_delete(
+    ctx: &Ctx,
+    secrets: &Secrets,
+    name: &str,
+    hide: &[&Path],
+) -> Result<Value, String> {
+    let _lock = edit_lock(ctx)?;
+    crate::provider_cfg::delete_secret(ctx.home, secrets, name).map_err(|e| scrub(&e, hide))?;
+    Ok(json!({"deleted": clean(name)}))
 }
 
 #[cfg(test)]
@@ -979,8 +1022,174 @@ mod tests {
         assert!(c["confirm"]["token"].is_string());
         assert!(provider_confirm(&ctx, form("x", "SYNT_K"), &[]).unwrap()["confirm"].is_null());
         assert!(provider_save(&ctx, form("x", "MY_KEY"), false, &[]).is_err());
-        provider_remove(&ctx, "acme", &[]).unwrap();
-        assert!(provider_remove(&ctx, "acme", &[]).is_err());
+        let s = Secrets::with_store(&home, Err("none".into()));
+        provider_remove(&ctx, &s, "acme", &[]).unwrap();
+        assert!(provider_remove(&ctx, &s, "acme", &[]).is_err());
+    }
+
+    #[test]
+    fn a_saved_key_is_stored_shown_bound_and_deleted_over_the_owner_methods() {
+        const KEY: &str = "fake-owner-key-0123456789WXYZ";
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("h");
+        std::fs::create_dir_all(&home).unwrap();
+        let e = env();
+        let ctx = Ctx {
+            home: &home,
+            user_home: Some(&home),
+            env: &e,
+            enforcing: false,
+        };
+        let s = Secrets::with_store(&home, Err("no session bus".into()));
+        let name = "provider/acme/apiKey";
+        let bind = Binding::provider("acme", "https://llm.example.com/v1", "openai");
+        let key = SecretText::new(KEY);
+        // the form that goes with a binding, as the desktop sends it
+        let set = |name: &str, bind: &Binding, consent| {
+            let editing = home.join("synt.json").exists()
+                && std::fs::read_to_string(home.join("synt.json"))
+                    .unwrap()
+                    .contains(&format!("\"{}\"", bind.id));
+            let f = crate::proto::ProviderForm {
+                id: bind.id.clone(),
+                protocol: bind.protocol.clone(),
+                base_url: bind.base_url.clone(),
+                api_key: format!("{{secret:{name}}}"),
+                ..Default::default()
+            };
+            secret_set(&ctx, &s, f, editing, name, &key, bind, consent, &[&home])
+        };
+        let form = |url: &str| crate::proto::ProviderForm {
+            id: "acme".into(),
+            protocol: "openai".into(),
+            base_url: url.into(),
+            api_key: format!("{{secret:{name}}}"),
+            models: "m1".into(),
+            ..Default::default()
+        };
+        let file = || std::fs::read_to_string(home.join("synt.json")).unwrap_or_default();
+        // nothing is stored for a reference without a key, and no file without consent
+        assert_eq!(
+            provider_save(&ctx, form("https://llm.example.com/v1"), false, &[]).unwrap_err(),
+            crate::provider_cfg::ENTER_AGAIN
+        );
+        assert!(set(name, &bind, false).unwrap()["no_secure_store"].is_string());
+        assert!(s.entries().unwrap().is_empty());
+        // a name or a binding that is not that provider's own address is refused
+        for (n, b) in [
+            ("provider/other/apiKey", bind.clone()),
+            (
+                name,
+                Binding::provider("acme", "http://llm.example.com/v1", "openai"),
+            ),
+            (
+                name,
+                Binding::provider("anthropic", "https://evil.example/", "anthropic"),
+            ),
+            (
+                name,
+                Binding::provider("acme", "https://LLM.example.com/v1", "openai"),
+            ),
+        ] {
+            assert!(set(n, &b, true).is_err(), "{n} {b:?}");
+        }
+        assert_eq!(set(name, &bind, true).unwrap()["saved"], "file");
+        provider_save(&ctx, form("https://llm.example.com/v1"), false, &[]).unwrap();
+        assert!(!file().contains(KEY) && file().contains("{secret:provider/acme/apiKey}"));
+        // a form that cannot be saved stores nothing: the key saved before stays as it was
+        let before = s.entries().unwrap();
+        let new = SecretText::new("fake-refused-key-0000000000");
+        let at = |url: &str| Binding::provider("acme", url, "openai");
+        for (f, editing, b) in [
+            // already there: adding it again would take its key
+            (
+                form("https://llm.example.com/v1"),
+                false,
+                at("https://llm.example.com/v1"),
+            ),
+            // a model line the form refuses
+            (
+                crate::proto::ProviderForm {
+                    models: "bad id".into(),
+                    ..form("https://other.example/v1")
+                },
+                true,
+                at("https://other.example/v1"),
+            ),
+        ] {
+            assert!(secret_set(&ctx, &s, f, editing, name, &new, &b, true, &[]).is_err());
+        }
+        assert_eq!(s.entries().unwrap(), before);
+        assert_eq!(s.reveal(name).unwrap().expose(), KEY);
+        let row = provider_list(&ctx, &[]).unwrap()["providers"][0].clone();
+        assert_eq!(
+            row["saved"],
+            json!({"last4": "WXYZ", "unencrypted": true, "bound": true})
+        );
+        assert!(!row.to_string().contains(KEY));
+        let draft = provider_draft(&ctx, "acme", &[]).unwrap();
+        assert_eq!(draft["form"]["api_key"], "{secret:provider/acme/apiKey}");
+        // the saved key does not follow the provider to another address or protocol
+        for f in [
+            form("https://evil.example/v1"),
+            crate::proto::ProviderForm {
+                protocol: "anthropic".into(),
+                ..form("https://llm.example.com/v1")
+            },
+        ] {
+            assert_eq!(
+                provider_save(&ctx, f, true, &[]).unwrap_err(),
+                crate::provider_cfg::ENTER_AGAIN
+            );
+        }
+        // a hand edit is shown as unbound
+        std::fs::write(
+            home.join("synt.json"),
+            file().replace("llm.example", "evil.example"),
+        )
+        .unwrap();
+        assert_eq!(
+            provider_list(&ctx, &[]).unwrap()["providers"][0]["saved"]["bound"],
+            false
+        );
+        secret_delete(&ctx, &s, name, &[]).unwrap();
+        assert!(!file().contains("{secret:") && s.entries().unwrap().is_empty());
+
+        // a built-in provider: the key only, always at the vendor's address
+        let b = Binding::provider("anthropic", "https://api.anthropic.com/", "anthropic");
+        let n = "provider/anthropic/apiKey";
+        set(n, &b, true).unwrap();
+        let builtin = crate::proto::ProviderForm {
+            id: "anthropic".into(),
+            protocol: "anthropic".into(),
+            api_key: format!("{{secret:{n}}}"),
+            ..Default::default()
+        };
+        provider_save(&ctx, builtin.clone(), false, &[]).unwrap();
+        assert_eq!(
+            provider_list(&ctx, &[]).unwrap()["providers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        // removing a provider takes its key with it; deleting a built-in's key removes its entry
+        secret_delete(&ctx, &s, n, &[]).unwrap();
+        assert!(!file().contains("anthropic"), "{}", file());
+        std::fs::write(
+            home.join("synt.json"),
+            r#"{"providers":{"anthropic":{"baseURL":"https://gw.example/"}}}"#,
+        )
+        .unwrap();
+        // refused before anything is stored, and by the save itself
+        assert!(set(n, &b, true).unwrap_err().contains("official address"));
+        assert!(!s.entries().unwrap().contains_key(n));
+        assert!(provider_save(&ctx, builtin, true, &[]).is_err());
+        std::fs::remove_file(home.join("synt.json")).unwrap();
+        set(name, &bind, true).unwrap();
+        std::fs::write(home.join("synt.json"), r#"{"providers":{"acme":{}}}"#).unwrap();
+        provider_remove(&ctx, &s, "acme", &[]).unwrap();
+        assert!(!s.entries().unwrap().contains_key(name));
     }
 
     #[test]

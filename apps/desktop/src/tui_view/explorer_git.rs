@@ -13,7 +13,8 @@ use gpui::{
 };
 use synthesis_cli_ui_render::theme as t;
 use synthesis_view::project::gutter::{diff_signs, sign_marks};
-use synthesis_view::project::{self, FileDiff, row_paths};
+use synthesis_view::project::tree::Listing;
+use synthesis_view::project::{self, FileDiff};
 
 use super::TuiView;
 use super::panels::{dim, strong, with_alpha};
@@ -51,22 +52,15 @@ fn rank(c: char) -> u8 {
     }
 }
 
-/// The letter each folder shows for the changes inside it (ignored entries do not count): from the git status
-/// of the whole repository where there is one, and from the rows listed (the engine's tree in WSL mode).
-pub fn folder_marks(d: &project::ProjectData) -> HashMap<String, char> {
+/// The letter each folder shows for the changes inside it (ignored entries do not count), from the git status of
+/// the whole repository. Computed once per scan.
+pub fn folder_marks(l: &Listing) -> HashMap<String, char> {
     let mut out: HashMap<String, char> = HashMap::new();
-    let paths = row_paths(d);
-    let rows = d
-        .rows
-        .iter()
-        .zip(&paths)
-        .filter_map(|(r, p)| r.status.map(|c| (p.as_str(), c)));
-    let all = d.listing.status.iter().map(|(p, c)| (p.as_str(), *c));
-    for (p, c) in rows.chain(all).filter(|(_, c)| *c != '!') {
+    for (p, c) in l.status.iter().filter(|(_, c)| **c != '!') {
         for (i, _) in p.match_indices('/') {
-            let e = out.entry(p[..i].to_string()).or_insert(c);
-            if rank(c) > rank(*e) {
-                *e = c;
+            let e = out.entry(p[..i].to_string()).or_insert(*c);
+            if rank(*c) > rank(*e) {
+                *e = *c;
             }
         }
     }
@@ -76,15 +70,12 @@ pub fn folder_marks(d: &project::ProjectData) -> HashMap<String, char> {
 impl TuiView {
     /// The status letter of the file `path` of the tree.
     fn file_status(&self, path: &str) -> Option<char> {
-        let d = self.tree.data.as_ref()?;
-        let row = d.rows.iter().zip(row_paths(d)).find(|(_, p)| p == path);
-        match row {
-            Some((r, _)) if r.dir => None,
-            Some((r, _)) => r.status,
-            // a file of a folder not opened in the tree (a click in Source Control): the status of the repository
-            None => d.listing.status.get(path).copied(),
+        if self.tree.entry(path).is_some_and(|e| e.dir) {
+            return None;
         }
-        .filter(|c| *c != '!')
+        // also a file of a folder not opened in the tree (a click in Source Control)
+        let c = self.tree.git.as_ref()?.listing.status.get(path).copied();
+        c.filter(|c| *c != '!')
     }
 
     /// Reads the diff of `path` off the UI thread (a click on a file, Refresh). Same epoch guard as the preview.
@@ -108,19 +99,14 @@ impl TuiView {
         );
         let epoch = self.tree.epoch;
         let rel = path.clone();
-        let secrets = lu
-            .live
-            .engine
-            .as_ref()
-            .map(|e| e.secrets())
-            .unwrap_or_default();
+        let (secrets, workspace) = self.secrets();
         let job = cx.background_spawn(async move {
             if letter == '?' {
                 // not in git yet: all of it is added; read as the preview reads (no links out, no secrets)
-                let b = read_preview(&root, &rel, &secrets)?;
-                project::all_added(&root, &rel, &b.lines, &secrets)
+                let b = read_preview(&root, &workspace, &rel, &secrets)?;
+                project::all_added(&root, &workspace, &rel, &b.lines, &secrets)
             } else {
-                project::file_diff(&root, &env, trusted, &rel, &secrets)
+                project::file_diff(&root, &workspace, &env, trusted, &rel, &secrets)
             }
         });
         cx.spawn(async move |this, cx| {
@@ -233,17 +219,6 @@ impl TuiView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use synthesis_view::project::{ProjectData, TreeRow};
-
-    fn row(depth: u16, name: &str, dir: bool, status: Option<char>) -> TreeRow {
-        TreeRow {
-            depth,
-            name: name.into(),
-            dir,
-            status,
-            ..Default::default()
-        }
-    }
 
     #[test]
     fn badge_colours_follow_the_palette() {
@@ -261,34 +236,19 @@ mod tests {
 
     #[test]
     fn a_folder_shows_the_strongest_change_inside_it_ignored_files_do_not_count() {
-        let mut d = ProjectData::default();
-        d.listing.status.insert("a/b/new.txt".into(), '?');
-        d.listing.status.insert("a/b/mod.rs".into(), 'M');
-        d.listing.status.insert("a/c/x".into(), 'A');
-        d.listing.status.insert("z/skip".into(), '!');
-        d.listing.status.insert("top.txt".into(), 'M');
+        let mut d = Listing::default();
+        d.status.insert("a/b/new.txt".into(), '?');
+        d.status.insert("a/b/mod.rs".into(), 'M');
+        d.status.insert("a/c/x".into(), 'A');
+        d.status.insert("z/skip".into(), '!');
+        d.status.insert("top.txt".into(), 'M');
         let m = folder_marks(&d);
         assert_eq!(m.get("a/b"), Some(&'M'));
         assert_eq!(m.get("a"), Some(&'M'));
         assert_eq!(m.get("a/c"), Some(&'A'));
         assert_eq!(m.get("z"), None);
         assert_eq!(m.get("top.txt"), None);
-        d.listing.status.insert("a/b/gone".into(), 'U');
+        d.status.insert("a/b/gone".into(), 'U');
         assert_eq!(folder_marks(&d).get("a"), Some(&'U'));
-    }
-
-    #[test]
-    fn rows_alone_give_the_marks_too() {
-        let d = ProjectData {
-            rows: vec![
-                row(0, "src", true, None),
-                row(1, "a.rs", false, Some('D')),
-                row(0, "docs", true, None),
-            ],
-            ..Default::default()
-        };
-        let m = folder_marks(&d);
-        assert_eq!(m.get("src"), Some(&'D'));
-        assert_eq!(m.get("docs"), None);
     }
 }

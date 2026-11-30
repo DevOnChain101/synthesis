@@ -4,7 +4,8 @@
 use std::path::Path;
 use std::time::Duration;
 
-use synthesis_config::{Config, Env, Protocol, Provider, resolve_credential};
+use synthesis_config::secrets::Secrets;
+use synthesis_config::{Config, Env, Protocol, Provider, try_credential};
 use synthesis_providers::{
     ErrorKind, ModelProvider, NetSettings, ProviderError, ProviderSpec, RetryPolicy, modelinfo,
 };
@@ -32,7 +33,9 @@ pub fn refresh_provider(
     id: &str,
     p: &Provider,
 ) -> Result<(), String> {
-    let cred = resolve_credential(id, Some(p), synthesis_home, env);
+    // a saved key that cannot be used is the answer: never an unauthenticated request in its place
+    let cred = try_credential(id, Some(p), &Secrets::open(synthesis_home), env)
+        .map_err(|e| e.to_string())?;
     let prov = ProviderSpec::from_config(id, p, cred.as_ref())
         .and_then(|s| {
             s.connect_cached(
@@ -566,6 +569,77 @@ mod tests {
         assert_eq!(
             run(Fake(None), Duration::from_millis(50)),
             Err("no answer in time".into())
+        );
+    }
+}
+#[cfg(test)]
+mod saved_key_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use synthesis_config::secrets::{Binding, SecretText};
+
+    /// Answers each connection with `status` and records the request heads.
+    fn serve(status: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", l.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut b = [0; 4096];
+                let n = c.read(&mut b).unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&b[..n]).into_owned());
+                let body = r#"{"data":[{"id":"m1"}]}"#;
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (url, rx)
+    }
+
+    #[test]
+    fn test_connection_sends_the_saved_key_to_its_gateway_and_never_follows_a_redirect() {
+        const KEY: &str = "fake-gateway-key-0123456789WXYZ";
+        let d = tempfile::tempdir().unwrap();
+        let (elsewhere, other) = serve("200 OK");
+        // `Location` points at a second server that must hear nothing
+        let moved: &'static str =
+            Box::leak(format!("302 Found\r\nLocation: {elsewhere}/models").into_boxed_str());
+        // a proxy of the environment must not see a request to a loopback gateway
+        let (proxy, proxied) = serve("200 OK");
+        let env = Env::from_pairs([("HTTP_PROXY", proxy.clone()), ("ALL_PROXY", proxy.clone())]);
+        let secrets = Secrets::with_store(d.path(), Err("test".into()));
+        for (status, ok) in [("200 OK", true), (moved, false)] {
+            let (url, got) = serve(status);
+            let p = Provider {
+                protocol: Protocol::Anthropic,
+                base_url: Some(url.clone()),
+                api_key_source: Some("{secret:provider/gw/apiKey}".into()),
+                ..synthesis_config::Config::default().providers["anthropic"].clone()
+            };
+            secrets
+                .set(
+                    "provider/gw/apiKey",
+                    &SecretText::new(KEY),
+                    &Binding::provider("gw", &url, "anthropic"),
+                    true,
+                )
+                .unwrap();
+            let r = refresh_provider(&env, d.path(), "gw", &p);
+            assert_eq!(r.is_ok(), ok, "{r:?}");
+            assert!(!format!("{r:?}").contains(KEY));
+            let head = got.recv().unwrap();
+            assert!(
+                head.starts_with("GET /v1/models") && head.contains(KEY),
+                "the gateway did not get the key"
+            );
+        }
+        assert!(other.try_recv().is_err(), "the redirect was followed");
+        assert!(
+            proxied.try_recv().is_err(),
+            "a loopback request used the proxy"
         );
     }
 }

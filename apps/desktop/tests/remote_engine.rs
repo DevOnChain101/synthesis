@@ -119,8 +119,8 @@ fn fake_engine(mode: &str) {
                 json!({"msg":"result","id":id,"ok":{"events":[serde_json::from_str::<Value>(EVENT).unwrap(), {"junk":true}],"truncated":false}}),
             ),
             "fs.list" => {
-                // a hostile tree: escapes, a name with a slash, an empty name, a huge depth, a bad status, and
-                // pages without end
+                // a hostile tree: escapes, a name with a slash, an empty name, a wrong depth, a bad status, in
+                // 30 pages (all of them are asked for)
                 let off = req["params"]["offset"].as_u64().unwrap_or(0);
                 let mut rows = vec![];
                 if off == 0 {
@@ -128,10 +128,11 @@ fn fake_engine(mode: &str) {
                     rows.push(json!([0, "x/y", false, null]));
                     rows.push(json!([0, "", false, null]));
                     rows.push(json!([99999, "deep", true, "Z"]));
+                    rows.push(json!([0, "z", false, "Z"]));
                 }
                 rows.extend((0..196).map(|i| json!([0, format!("f{off}-{i}"), false, null])));
                 say(
-                    json!({"msg":"result","id":id,"ok":{"rows":rows,"total":99999,"next":off+200,"truncated":false,"note":"n\u{1b}[2J","trusted":false}}),
+                    json!({"msg":"result","id":id,"ok":{"rows":rows,"total":6000,"next":(off + 200 < 6000).then_some(off + 200),"truncated":false,"note":"n\u{1b}[2J","changes":[["a/b\u{1b}","M"],["c","Z"]],"trusted":false}}),
                 )
             }
             "fs.read" => {
@@ -387,25 +388,24 @@ fn files_images_rewind_clean_and_settings_are_parsed_bounded_and_made_printable(
     let (e, mut rx) = start("ok").expect("starts");
     let e = std::sync::Arc::new(e);
     let r = e.remote().expect("remote");
-    // the tree: bounded, printable, no row that could corrupt a path, depth and status clamped
-    let t = r.fs_list().unwrap();
+    // the tree: every page, printable, no entry that could corrupt a path, status checked
+    let (git, t) = r.fs_list().unwrap();
+    // the first page's three good rows beside 196 others, and 196 on each of the 30 pages
     assert!(
-        t.rows.len() <= 5000 && t.truncated || t.rows.len() == 5000,
+        t.complete && t.entries.len() == 30 * 196 + 2,
         "{}",
-        t.rows.len()
+        t.entries.len()
     );
     assert!(
-        t.rows
+        t.entries
             .iter()
             .all(|x| !x.name.is_empty() && !x.name.contains('/') && !x.name.contains('\u{1b}'))
     );
-    assert!(
-        t.rows
-            .iter()
-            .all(|x| x.depth <= 64 && x.status != Some('Z'))
-    );
-    assert_eq!(t.rows[0].status, Some('M'));
-    assert!(!t.note.as_deref().unwrap().contains('\u{1b}'));
+    assert!(t.entries.iter().all(|x| x.status != Some('Z') && !x.dir));
+    assert_eq!(t.entries[0].status, Some('M'));
+    assert_eq!(git.listing.status.len(), 1);
+    assert!(git.listing.status.keys().all(|p| !p.contains('\u{1b}')));
+    assert!(!git.refused.unwrap().contains('\u{1b}'));
     let (lines, size, cut) = r.fs_read("a.txt").unwrap();
     assert!(
         lines.len() <= 2000 && lines.iter().all(|l| !l.contains('\u{1b}')) && size == 123 && cut

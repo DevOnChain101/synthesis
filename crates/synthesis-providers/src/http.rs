@@ -80,7 +80,12 @@ pub fn build_client(env: &Env, s: &NetSettings) -> Result<reqwest::Client, Provi
         // Never follow redirects: a redirect must not carry the API key to another host.
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy();
-    let no_proxy = var(env, "NO_PROXY").and_then(reqwest::NoProxy::from_string);
+    // a local server never goes through a proxy: the key and the conversation would leave the machine
+    let mut direct = "localhost,127.0.0.0/8,::1".to_string();
+    if let Some(n) = var(env, "NO_PROXY") {
+        direct = format!("{n},{direct}");
+    }
+    let no_proxy = reqwest::NoProxy::from_string(&direct);
     // First matching proxy wins: scheme-specific before ALL_PROXY.
     for name in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"] {
         if let Some(url) = var(env, name) {

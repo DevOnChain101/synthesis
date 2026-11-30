@@ -42,8 +42,6 @@ use crate::widgets::panes;
 
 /// Largest side of a frame the pane decodes (spec 2.3); a bigger one is refused before the decode.
 pub const MAX_SIDE: u32 = 4096;
-/// The decoder may not allocate more than this for one frame (4096 x 4096 RGBA is 64 MiB).
-const MAX_ALLOC: u64 = 80 << 20;
 /// The cast size before the pane has reported its size (then the page keeps the browser's configured viewport).
 const VIEW_W: u32 = 1600;
 const VIEW_H: u32 = 1000;
@@ -215,8 +213,10 @@ pub fn page_key(ks: &Keystroke, mac: bool) -> PageKey {
     })
 }
 
-/// Input waiting for the browser: moves and wheel turns merge into the one behind them (latest wins), so a flood of
-/// pointer events is one call in flight and at most one waiting; the rest is bounded.
+/// Input waiting for the browser: a move or wheel turn merges into the one of its kind already waiting after the last
+/// click or key (latest position, summed deltas), so a flood of pointer events, moves and wheel turns interleaved
+/// included, is one call in flight and at most one of each waiting. Each call takes a page frame to answer, so a
+/// longer queue is visible lag. The rest is bounded.
 #[derive(Default)]
 struct InputQueue {
     q: VecDeque<PageInput>,
@@ -224,31 +224,51 @@ struct InputQueue {
 }
 
 const MAX_PENDING: usize = 64;
+/// A wheel turn joins a waiting one only this close to it (CSS pixels per axis): further away it may be over another
+/// scroll box.
+const WHEEL_SLOP: f64 = 4.0;
 
 impl InputQueue {
     /// Queues `ev`; true when the caller must start the sender (none runs).
     fn push(&mut self, ev: PageInput) -> bool {
-        match (self.q.back_mut(), &ev) {
-            (Some(last @ PageInput::Move { .. }), PageInput::Move { .. }) => *last = ev,
-            (
-                Some(PageInput::Wheel { dx, dy, mods, .. }),
-                PageInput::Wheel {
-                    dx: ax,
-                    dy: ay,
-                    mods: m2,
-                    ..
-                },
-            ) if mods == m2 => {
-                (*dx, *dy) = (*dx + ax, *dy + ay);
+        let pointer = |e: &PageInput| matches!(e, PageInput::Move { .. } | PageInput::Wheel { .. });
+        // only the nearest waiting event of the same kind may take it, so nothing jumps over a turn left unmerged
+        let waiting = pointer(&ev)
+            && self
+                .q
+                .iter_mut()
+                .rev()
+                .take_while(|e| pointer(e))
+                .find(|e| std::mem::discriminant(*e) == std::mem::discriminant(&ev))
+                .is_some_and(|old| match (old, &ev) {
+                    (last @ PageInput::Move { .. }, PageInput::Move { .. }) => {
+                        *last = ev.clone();
+                        true
+                    }
+                    (
+                        PageInput::Wheel { x, y, dx, dy, mods },
+                        PageInput::Wheel {
+                            x: bx,
+                            y: by,
+                            dx: ax,
+                            dy: ay,
+                            mods: m2,
+                        },
+                    ) if mods == m2
+                        && (*x - bx).abs() <= WHEEL_SLOP
+                        && (*y - by).abs() <= WHEEL_SLOP =>
+                    {
+                        (*dx, *dy) = (*dx + ax, *dy + ay);
+                        true
+                    }
+                    _ => false,
+                });
+        if !waiting {
+            if self.q.len() >= MAX_PENDING {
+                self.q.retain(|e| !pointer(e));
             }
-            _ => {
-                if self.q.len() >= MAX_PENDING {
-                    self.q
-                        .retain(|e| !matches!(e, PageInput::Move { .. } | PageInput::Wheel { .. }));
-                }
-                if self.q.len() < MAX_PENDING {
-                    self.q.push_back(ev);
-                }
+            if self.q.len() < MAX_PENDING {
+                self.q.push_back(ev);
             }
         }
         !std::mem::replace(&mut self.running, true)
@@ -345,40 +365,16 @@ impl std::fmt::Debug for Decoded {
     }
 }
 
-/// JPEG to RGBA, refusing a frame wider or taller than [`MAX_SIDE`] before any pixel is decoded.
-pub fn decode(jpeg: &[u8]) -> Result<image::RgbaImage, String> {
-    use image::{ImageFormat, ImageReader};
-    let reader = || ImageReader::with_format(std::io::Cursor::new(jpeg), ImageFormat::Jpeg);
-    let (w, h) = reader()
-        .into_dimensions()
-        .map_err(|e| format!("frame not readable: {e}"))?;
-    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
-        return Err(format!(
-            "frame of {w}x{h} refused (limit {MAX_SIDE} per side)"
-        ));
-    }
-    let mut r = reader();
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_SIDE);
-    limits.max_image_height = Some(MAX_SIDE);
-    limits.max_alloc = Some(MAX_ALLOC);
-    r.limits(limits);
-    r.decode()
-        .map(|i| i.to_rgba8())
-        .map_err(|e| format!("frame not readable: {e}"))
-}
-
-/// The decoded frame as gpui wants it (BGRA).
-pub fn to_decoded(mut rgba: image::RgbaImage) -> Decoded {
-    let (w, h) = rgba.dimensions();
-    for px in rgba.pixels_mut() {
-        px.0.swap(0, 2);
-    }
-    Decoded {
-        image: Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])),
+/// JPEG straight to what gpui paints (BGRA, one buffer), refusing a frame wider or taller than [`MAX_SIDE`]
+/// before any pixel is decoded.
+pub fn decode(jpeg: &[u8]) -> Result<Decoded, String> {
+    let (w, h, bgra) = synthesis_browser::decode_bgra(jpeg, MAX_SIDE)?;
+    let bgra = image::RgbaImage::from_raw(w, h, bgra).ok_or("frame not readable: short")?;
+    Ok(Decoded {
+        image: Arc::new(RenderImage::new(vec![image::Frame::new(bgra)])),
         w,
         h,
-    }
+    })
 }
 
 // ---- what the pane reads from the browser -----------------------------------------------------------------
@@ -602,8 +598,8 @@ pub struct BrowserPane {
     pub bar: Option<Entity<InputState>>,
     bar_url: String,
     pub refusal: Option<Refusal>,
-    /// The image last handed to the window, to free it from the atlas when the next one comes.
-    painted: Option<Arc<RenderImage>>,
+    /// The frame this render draws, kept to free it from the window's atlas when the next one comes.
+    painted: Option<Decoded>,
     /// The page viewport the pane wants (its size at the window's scale), reported by the drawing code.
     fit: Arc<watch::Sender<Option<ViewMetrics>>>,
     /// Where the page area is, reported by the drawing code (to map the pointer).
@@ -677,6 +673,18 @@ impl BrowserPane {
             want,
             retarget,
         });
+    }
+
+    /// Puts a new frame (or, `false`, none) in the slot as the pump does, from any thread (tests).
+    #[cfg(test)]
+    pub fn test_slot(&self) -> impl Fn(bool) -> Option<Arc<RenderImage>> + Send + use<> {
+        let shared = self.shared.clone();
+        move |on| {
+            let d = on.then(|| decode(&sample_jpeg(8, 8)).expect("sample"));
+            let image = d.as_ref().map(|d| d.image.clone());
+            lock(&shared).frame = d;
+            image
+        }
     }
 
     /// A fake browser showing a page titled `title`, with a frame (tests).
@@ -788,18 +796,15 @@ impl BrowserPane {
         )
     }
 
-    /// The frame on the screen changed: the old image leaves the window's atlas.
-    pub fn take_stale(&mut self, shown: Option<&Decoded>) -> Option<Arc<RenderImage>> {
-        let now = shown.map(|d| d.image.clone());
-        let same = match (&self.painted, &now) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        if same {
-            return None;
-        }
-        std::mem::replace(&mut self.painted, now)
+    /// Picks the frame this render draws (the newest) and returns the one it replaces, which leaves the window's
+    /// atlas. The drawing code must use `painted`: a newer frame that arrives during the render would otherwise be
+    /// uploaded without ever being freed.
+    pub fn take_stale(&mut self) -> Option<Arc<RenderImage>> {
+        let now = lock(&self.shared).frame.clone();
+        let old = std::mem::replace(&mut self.painted, now);
+        let kept = self.painted.as_ref().map(|d| &d.image);
+        old.map(|d| d.image)
+            .filter(|o| !kept.is_some_and(|k| Arc::ptr_eq(o, k)))
     }
 
     /// Enter in the URL bar: the address is checked against the browser's navigation policy and only then sent.
@@ -1010,7 +1015,7 @@ async fn worker(
             _ = retarget.notified(), if applied => {
                 let m = *fit.borrow_and_update();
                 if let Err(e) = src.view(true, m).await {
-                    lock(&shared).note = Some(e);
+                    view_lost(&shared, &mut wake, e);
                 }
             }
             r = fit.changed(), if applied => {
@@ -1029,7 +1034,7 @@ async fn worker(
                 }
                 let m = *fit.borrow_and_update();
                 if let Err(e) = src.view(true, m).await {
-                    lock(&shared).note = Some(e);
+                    view_lost(&shared, &mut wake, e);
                 }
             }
         }
@@ -1041,11 +1046,19 @@ async fn worker(
     }
 }
 
+/// A re-target or resize failed, which leaves the view off: the last frame goes and the warning is drawn now.
+fn view_lost(shared: &Mutex<Shared>, wake: &mut Sender<()>, why: String) {
+    let mut s = lock(shared);
+    (s.frame, s.note) = (None, Some(why));
+    drop(s);
+    let _ = wake.try_send(());
+}
+
 /// Decodes the newest frame, over and over; only the latest is kept.
 async fn pump(mut feed: Box<dyn Feed>, shared: Arc<Mutex<Shared>>, mut wake: Sender<()>) {
     while let Some(f) = feed.next().await {
         // off the async threads: a decode of a large frame must not stall the browser's own calls
-        let r = tokio::task::spawn_blocking(move || decode(&f.jpeg).map(to_decoded)).await;
+        let r = tokio::task::spawn_blocking(move || decode(&f.jpeg)).await;
         let mut s = lock(&shared);
         match r {
             Ok(Ok(d)) => (s.frame, s.frame_err) = (Some(d), None),
@@ -1079,13 +1092,16 @@ async fn poll(
             last = Some(sig);
             let mut s = lock(&shared);
             blank = if s.frame.is_some() { 0 } else { blank + 1 };
+            let changed = s.page.as_ref() != Some(&p);
             s.page = Some(p);
             drop(s);
             if blank >= REASSERT_POLLS {
                 blank = 0;
                 retarget.notify_one();
             }
-            let _ = wake.try_send(());
+            if changed {
+                let _ = wake.try_send(());
+            }
         }
         tokio::time::sleep(POLL).await;
     }
@@ -1107,10 +1123,14 @@ impl TuiView {
             self.ts.bv.ensure(&tap, &h);
         }
         let bp = &mut self.ts.bv;
+        bp.sync(want);
+        // also with no browser or a hidden tab: the last image leaves the atlas
+        if let Some(old) = bp.take_stale() {
+            let _ = window.drop_image(old);
+        }
         if !bp.is_attached() {
             return;
         }
-        bp.sync(want);
         if let Some(mut rx) = bp.wake_rx.take() {
             cx.spawn(async move |this, cx| {
                 while rx.next().await.is_some() {
@@ -1124,10 +1144,7 @@ impl TuiView {
         if !want {
             return;
         }
-        let (frame, _, page, _) = bp.snapshot();
-        if let Some(old) = bp.take_stale(frame.as_ref()) {
-            let _ = window.drop_image(old);
-        }
+        let page = bp.snapshot().2;
         if bp.bar.is_none() {
             let bar =
                 cx.new(|cx| InputState::new(window, cx).placeholder("Address (http or https)"));
@@ -1352,7 +1369,8 @@ impl TuiView {
         if !bp.is_attached() {
             return None;
         }
-        let (frame, frame_err, page, note) = bp.snapshot();
+        let (_, frame_err, page, note) = bp.snapshot();
+        let frame = bp.painted.clone();
         let motion = self.live.as_ref().is_none_or(|l| l.cfg.tui.motion);
         let now = crate::live::now_ms();
         let button = |id: &'static str, glyph: &'static str, act: Act| {
@@ -1721,6 +1739,10 @@ fn prepare_page(
 
 // ---- tests ------------------------------------------------------------------------------------------------
 
+#[cfg(test)]
+#[path = "browser_perf.rs"]
+mod perf;
+
 /// A browser that is not there: one fixed frame, and a record of what the pane asked of it.
 #[cfg(any(test, feature = "shot"))]
 pub struct FakeSource {
@@ -1943,6 +1965,39 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_retarget_or_resize_drops_the_frame_and_repaints() {
+        use futures::FutureExt as _;
+        let fake = FakeSource::new(sample_jpeg(16, 16), PageState::default());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        for resize in [true, false] {
+            let mut bp = BrowserPane::default();
+            let mut woken = bp.wake_rx.take().unwrap();
+            bp.attach(fake.clone(), rt.handle().clone());
+            bp.sync(true);
+            wait("a frame and the page", || {
+                let s = bp.snapshot();
+                s.0.is_some() && s.2.is_some()
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            while woken.next().now_or_never().is_some() {}
+            fake.view_fails
+                .store(1, std::sync::atomic::Ordering::SeqCst);
+            if resize {
+                bp.fit.send_replace(ViewMetrics::fit(800., 600., 2.));
+            } else {
+                bp.link.as_ref().unwrap().retarget.notify_one();
+            }
+            wait("the repaint", || woken.next().now_or_never().is_some());
+            let s = bp.snapshot();
+            assert!(s.0.is_none() && s.3.is_some(), "resize {resize}: {s:?}");
+        }
+    }
+
+    #[test]
     fn the_url_bar_refuses_what_the_browser_policy_refuses() {
         let p = UrlPolicy::default();
         for u in [
@@ -2021,8 +2076,44 @@ mod tests {
         };
         let s = format!("{f:?}");
         assert!(!s.contains("171") && !s.contains("0xAB"), "{s}");
-        let d = to_decoded(decode(&sample_jpeg(8, 8)).unwrap());
+        let d = decode(&sample_jpeg(8, 8)).unwrap();
         assert_eq!(format!("{d:?}"), "Decoded(8x8)");
+    }
+
+    #[test]
+    fn a_frame_is_decoded_in_the_order_gpui_paints() {
+        let img = image::RgbImage::from_pixel(32, 16, image::Rgb([220, 120, 30]));
+        let mut jpeg = vec![];
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
+            .encode_image(&img)
+            .unwrap();
+        let d = decode(&jpeg).unwrap();
+        let px = &d.image.as_bytes(0).unwrap()[..4];
+        for (got, want) in px.iter().zip([30u8, 120, 220, 255]) {
+            assert!(got.abs_diff(want) <= 3, "BGRA, got {px:?}");
+        }
+        assert_eq!(d.image.as_bytes(0).unwrap().len(), 32 * 16 * 4);
+    }
+
+    #[test]
+    fn the_render_keeps_its_frame_and_frees_only_the_one_it_replaced() {
+        let mut bp = BrowserPane::default();
+        let put = |bp: &BrowserPane| {
+            let d = decode(&sample_jpeg(8, 8)).unwrap();
+            lock(&bp.shared).frame = Some(d.clone());
+            d.image
+        };
+        let a = put(&bp);
+        assert!(bp.take_stale().is_none());
+        // a newer frame in the middle of the render: the render still draws `a`
+        let b = put(&bp);
+        assert!(Arc::ptr_eq(&bp.painted.as_ref().unwrap().image, &a));
+        assert!(Arc::ptr_eq(&bp.take_stale().unwrap(), &a));
+        assert!(bp.take_stale().is_none(), "unchanged");
+        // hidden: the last one goes too
+        lock(&bp.shared).frame = None;
+        assert!(Arc::ptr_eq(&bp.take_stale().unwrap(), &b));
+        assert!(bp.painted.is_none());
     }
 
     fn wait(what: &str, mut f: impl FnMut() -> bool) {
@@ -2262,6 +2353,34 @@ mod tests {
         q.push(w(4.));
         assert_eq!(q.q.len(), 2);
         assert_eq!(q.q[1], w(7.), "wheel turns add up");
+        // interleaved moves and wheel turns (a trackpad scroll with the pointer drifting) stay one of each
+        for i in 0..500 {
+            q.push(mv(f64::from(i)));
+            q.push(w(1.));
+        }
+        assert_eq!(q.q, [mv(499.), w(507.)]);
+        // nothing merges across a click or key
+        let key = PageInput::Key {
+            key: "a".into(),
+            mods: 0,
+        };
+        q.push(key.clone());
+        q.push(w(2.));
+        q.push(mv(1.));
+        assert_eq!(q.q, [mv(499.), w(507.), key, w(2.), mv(1.)]);
+        // wheel turns far apart (two scroll boxes) stay apart, also with a move between them
+        let at = |x, dy| PageInput::Wheel {
+            x,
+            y: 1.,
+            dx: 0.,
+            dy,
+            mods: 0,
+        };
+        let mut far = InputQueue::default();
+        for e in [at(10., 1.), mv(1.), at(300., 2.), at(302., 3.), at(10., 4.)] {
+            far.push(e);
+        }
+        assert_eq!(far.q, [at(10., 1.), mv(1.), at(300., 5.), at(10., 4.)]);
         // presses and keys keep their order and are bounded
         let k = |n: usize| PageInput::Key {
             key: n.to_string(),

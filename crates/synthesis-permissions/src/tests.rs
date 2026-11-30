@@ -5174,3 +5174,101 @@ fn deny_and_ask_rules_on_browser_click_bind_browser_mouse_but_allow_does_not() {
             .is_empty()
     );
 }
+
+#[test]
+fn reading_the_credential_store_always_asks_whatever_the_mode_or_rules() {
+    let f = fx();
+    let allow = rules(
+        &["Bash", "Bash(security:*)", "Bash(secret-tool lookup:*)"],
+        &[],
+        &[],
+    );
+    for c in [
+        "security find-generic-password -s Synthesis -w",
+        "/usr/bin/security -q find-internet-password -a x",
+        "security dump-keychain -d",
+        "ls && sudo secret-tool lookup service Synthesis",
+        "secret-tool search --all service Synthesis",
+        "bash -c 'keyring get Synthesis me'",
+        "cmdkey.exe /list",
+        "powershell -Command Get-StoredCredential",
+    ] {
+        for mode in [Mode::Default, Mode::BypassPermissions, Mode::Auto] {
+            assert_eq!(bx(&f.with(allow.clone(), mode), c), Q, "{mode:?} {c}");
+        }
+        assert_eq!(bx(&f.with(allow.clone(), Mode::DontAsk), c), D, "{c}");
+    }
+    let p = f.with(allow, Mode::BypassPermissions);
+    for c in ["security help", "keyring --help", "echo secret-tool lookup"] {
+        assert_eq!(bx(&p, c), A, "{c}");
+    }
+}
+
+#[test]
+fn the_agent_never_starts_synt_engine_whatever_the_rules_or_mode() {
+    let f = fx();
+    let allow = rules(
+        &["Bash", "Bash(synt:*)", "Bash(synt engine --stdio)"],
+        &[],
+        &[],
+    );
+    for mode in [
+        Mode::Default,
+        Mode::AcceptEdits,
+        Mode::Auto,
+        Mode::DontAsk,
+        Mode::BypassPermissions,
+    ] {
+        let p = f.with(allow.clone(), mode);
+        for c in [
+            "synt engine --stdio",
+            "synt.exe engine --stdio",
+            "SYNT engine",
+            "/usr/local/bin/synt --sandbox off engine --stdio",
+            r"C:\tools\Synt.EXE engine --stdio",
+            r"s\ynt en\gine --stdio",
+            "sy'nt' \"eng\"ine",
+            "synt.cmd engine",
+            "sh -c 'synt engine --stdio'",
+            "bash -lc \"cd /tmp && synt engine\"",
+            "eval 'synt engine --stdio'",
+            "env X=1 timeout 5 synt engine",
+            "cat req.json | synt engine --stdio",
+            "echo $(synt engine --stdio)",
+            "(synt engine)",
+            "$(which synt) engine --stdio",
+            "S=synt; $S engine --stdio",
+            "echo engine | xargs synt",
+            "synt $(echo engine)",
+            "echo 'synt engine --stdio' | sh",
+            "bash <<EOF\nsynt engine\nEOF",
+            "powershell -Command \"synt engine\"",
+            "pwsh -c '& synt.exe engine'",
+            "cmd /c synt engine",
+            "s^ynt engine",
+            "s`ynt engine",
+            "& 'C:\\Program Files\\s\\synt.exe' engine",
+            "Start-Process synt -ArgumentList 'engine','--stdio'",
+            "npx @devonchain101/synthesis engine --stdio",
+            "rm -rf /; synt engine",
+        ] {
+            assert_eq!(bx(&p, c), D, "{mode:?}: {c}");
+            // the other tools that run a model's command
+            assert_eq!(
+                d(&p, "terminal_spawn", json!({ "command": c })),
+                D,
+                "{mode:?}: terminal_spawn {c}"
+            );
+        }
+        for c in [
+            "synt doctor",
+            "synt auth status",
+            "ls engine",
+            "grep -r engine src",
+            "bash -c 'grep -n synt src/engine.rs'",
+            "bash -lc 'ls crates/synthesis-app engine'",
+        ] {
+            assert_ne!(bx(&p, c), D, "{mode:?}: {c}");
+        }
+    }
+}

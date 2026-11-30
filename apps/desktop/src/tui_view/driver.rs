@@ -1526,6 +1526,12 @@ impl TuiView {
         {
             return done;
         }
+        // the explorer's search box, while it has the focus
+        if self.live.as_ref().is_none_or(|l| l.live.dialogs.is_empty())
+            && let Some(done) = self.find_key(ks, window, cx)
+        {
+            return done;
+        }
         // the chat is the host's: only a dialog (answered here, same arming rules), the panes above and the
         // completion popup of its composer take keys
         if self.embed.as_ref().is_some_and(|e| e.headless)

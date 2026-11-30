@@ -66,7 +66,7 @@ pub use harness::{
 };
 pub use mcp_guard::{Check, GuardConfig, McpCatalog, McpGuard, McpToolInfo, ServerRules};
 pub use peer::PeerLink;
-pub use sink::{EventSink, Scope};
+pub use sink::{EventSink, Learn, Scope};
 pub use toolbox::{ToolBox, ToolSource, validate};
 pub use traits::*;
 pub use user_cmd::{ToolOutcome, user_command_note};

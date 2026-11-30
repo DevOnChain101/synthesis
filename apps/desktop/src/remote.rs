@@ -985,8 +985,17 @@ fn clean(s: &str) -> String {
 const SLOW_TIMEOUT: Duration = Duration::from_secs(30);
 /// A rewind or a deletion is not cut short: the engine finishes it (and says so).
 const APPLY_TIMEOUT: Duration = Duration::from_secs(300);
-const MAX_TREE_ROWS: usize = 5000;
-const MAX_TREE_PAGES: usize = 30;
+/// Entries of one folder accepted from the engine, which is not trusted: far above any real folder, so that it
+/// bounds only an engine that never stops.
+const MAX_DIR_ENTRIES: usize = 2_000_000;
+const MAX_CHANGES: usize = 5000;
+/// And for the engine's answers about files: rows of one page (it sends no more), bytes of one name, bytes of all
+/// names of a folder, the time all pages of a folder together may take, and the bytes of all changed paths.
+const MAX_PAGE_ROWS: usize = 5000;
+const MAX_NAME_BYTES: usize = 1024;
+const MAX_DIR_BYTES: usize = 64 << 20;
+const MAX_DIR_TIME: Duration = Duration::from_secs(120);
+const MAX_CHANGE_BYTES: usize = 1 << 20;
 const MAX_LINES: usize = 2000;
 const MAX_RECORDS: usize = 100;
 const MAX_ENTRIES: usize = 2000;
@@ -1007,106 +1016,163 @@ fn rows_of(v: &Value, key: &str, max: usize) -> Result<Vec<Value>, String> {
         .collect())
 }
 
-/// One row of the engine's tree, or `None` for one that could corrupt a path (a `/` in a name, an empty name).
-fn tree_row(r: &Value) -> Option<synthesis_view::project::TreeRow> {
-    let name = text(&r[1]);
-    if name.is_empty() || name.contains('/') {
+/// One entry of the engine's tree, or `None` for a row that is not an entry of the folder asked for or whose
+/// name could corrupt a path. (An older engine also sends deeper rows and "more" and notice rows.)
+fn tree_entry(r: &Value, depth: usize) -> Option<synthesis_view::project::tree::Entry> {
+    if r[1].as_str().is_some_and(|n| n.len() > MAX_NAME_BYTES) {
         return None;
     }
-    Some(synthesis_view::project::TreeRow {
-        depth: u16::try_from(r[0].as_u64().unwrap_or(0))
-            .unwrap_or(0)
-            .min(64),
-        name,
+    let name = text(&r[1]);
+    let row = r[0].as_u64() == Some(depth as u64)
+        && r[6].as_u64().unwrap_or(0) == 0
+        && !r[7].as_bool().unwrap_or(false);
+    if !row || matches!(name.as_str(), "" | "." | "..") || name.contains('/') || name == ".git" {
+        return None;
+    }
+    Some(synthesis_view::project::tree::Entry {
+        name: name.into(),
         dir: r[2].as_bool().unwrap_or(false),
-        status: r[3]
-            .as_str()
-            .and_then(|s| s.chars().next())
-            .filter(|c| "MADR?".contains(*c)),
         link: r[4].as_bool().unwrap_or(false),
-        generated: r[5].as_bool().unwrap_or(false),
-        more: usize::try_from(r[6].as_u64().unwrap_or(0)).unwrap_or(0),
-        notice: r[7].as_bool().unwrap_or(false),
+        ignored: r[8].as_bool().unwrap_or(false),
+        status: status_of(&r[3]),
     })
 }
 
+fn status_of(v: &Value) -> Option<char> {
+    v.as_str()
+        .and_then(|s| s.chars().next())
+        .filter(|c| "MADRU?".contains(*c))
+}
+
 impl Remote {
-    /// The project tree of the session folder, as the engine scanned it (git in a trusted folder, a plain walk
-    /// otherwise: the engine decides). A row that could corrupt a path (a `/` in a name) is dropped.
-    pub fn fs_list(&self) -> Result<synthesis_view::project::ProjectData, String> {
-        use synthesis_view::project::ProjectData;
-        let mut data = ProjectData {
-            loaded: true,
-            ..Default::default()
-        };
-        let mut offset = 0u64;
-        for _ in 0..MAX_TREE_PAGES {
-            let call = || {
-                self.call(
-                    Call::FsList {
-                        dir: String::new(),
-                        offset: offset as u32,
-                    },
-                    SLOW_TIMEOUT,
-                )
+    /// One page of `fs.list`. The engine answers a few requests a second: a refusal for that is waited out.
+    fn list_page(&self, dir: &str, offset: usize) -> Result<Value, String> {
+        let mut tries = 0;
+        loop {
+            let call = Call::FsList {
+                dir: dir.into(),
+                offset: offset as u32,
             };
-            let mut v = call();
-            // scans are a few a second: one short wait, once
-            if offset == 0 && v.as_ref().is_err_and(|e| e.contains("too many requests")) {
-                std::thread::sleep(Duration::from_millis(350));
-                v = call();
-            }
-            let v = v?;
-            for r in rows_of(&v, "rows", MAX_TREE_ROWS)? {
-                if data.rows.len() < MAX_TREE_ROWS
-                    && let Some(row) = tree_row(&r)
-                {
-                    data.rows.push(row);
+            match self.call(call, SLOW_TIMEOUT) {
+                Err(e) if e.contains("too many requests") && tries < 100 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(100));
                 }
-            }
-            data.note = v["note"].as_str().map(clean);
-            data.truncated |= v["truncated"].as_bool().unwrap_or(false);
-            match v["next"].as_u64() {
-                Some(n) if data.rows.len() < MAX_TREE_ROWS => offset = n,
-                _ => return Ok(data),
+                r => return r,
             }
         }
-        data.truncated = true;
-        Ok(data)
     }
 
-    /// The entries of the folder `dir` of the tree, read by the engine now, from entry `skip`: one page of
-    /// [`synthesis_view::project::DIR_ROWS`] and, when cut, the "... more" row. `None`: the engine refused it.
+    /// Every page of the folder `dir`, from `first` on. `progress` gets what has arrived of a large folder.
+    fn all_pages(
+        &self,
+        dir: &str,
+        first: Value,
+        stop: &AtomicBool,
+        progress: &mut dyn FnMut(synthesis_view::project::tree::DirList),
+    ) -> Result<synthesis_view::project::tree::DirList, String> {
+        let depth = dir.split('/').filter(|c| !c.is_empty()).count();
+        let mut list = synthesis_view::project::tree::DirList::default();
+        let (mut v, mut offset, mut report) = (first, 0u64, 0);
+        let (started, mut bytes) = (Instant::now(), 0);
+        loop {
+            let rows = v["rows"].as_array().ok_or("unreadable answer: no rows")?;
+            if rows.len() > MAX_PAGE_ROWS {
+                return Err("unreadable answer: a page of too many rows".into());
+            }
+            for e in rows.iter().filter_map(|r| tree_entry(r, depth)) {
+                bytes += e.name.len();
+                list.entries.push(e);
+            }
+            if list.entries.len() > MAX_DIR_ENTRIES || bytes > MAX_DIR_BYTES {
+                return Err("this folder is too large to list over this connection".into());
+            }
+            list.odd = usize::try_from(
+                v["odd"]
+                    .as_u64()
+                    .unwrap_or_else(|| u64::from(v["partial"].as_bool().unwrap_or(false))),
+            )
+            .unwrap_or(0);
+            // pages go forward only: an engine that repeats one ends the listing
+            let Some(next) = v["next"]
+                .as_u64()
+                .filter(|n| *n > offset && !rows.is_empty())
+            else {
+                break;
+            };
+            if next > MAX_DIR_ENTRIES as u64 {
+                return Err("this folder is too large to list over this connection".into());
+            }
+            if started.elapsed() > MAX_DIR_TIME {
+                return Err("listing this folder took too long".into());
+            }
+            offset = next;
+            // what has arrived, at every doubling
+            if list.entries.len() >= report {
+                report = list.entries.len() * 2;
+                let mut part = list.clone();
+                part.sort();
+                progress(part);
+            }
+            if stop.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+            v = self.list_page(dir, offset as usize)?;
+        }
+        list.sort();
+        list.complete = true;
+        Ok(list)
+    }
+
+    /// The scan of the session folder, as the engine made it (git in a trusted folder, none otherwise: the
+    /// engine decides), and the entries of the folder itself.
+    pub fn fs_list(
+        &self,
+    ) -> Result<
+        (
+            synthesis_view::project::tree::GitListing,
+            synthesis_view::project::tree::DirList,
+        ),
+        String,
+    > {
+        let v = self.list_page("", 0)?;
+        let mut git = synthesis_view::project::tree::GitListing {
+            refused: v["note"].as_str().map(clean),
+            ..Default::default()
+        };
+        if let Some(notes) = v["notes"].as_array() {
+            git.notes = notes.iter().take(8).map(text).collect();
+        } else if v["truncated"].as_bool().unwrap_or(false) {
+            git.notes = vec!["git status is too large: some badges are missing".into()];
+        }
+        let mut bytes = 0;
+        for c in v["changes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(MAX_CHANGES)
+        {
+            bytes += c[0].as_str().map_or(0, str::len);
+            if bytes > MAX_CHANGE_BYTES {
+                break;
+            }
+            if let Some(letter) = status_of(&c[1]) {
+                git.listing.status.insert(text(&c[0]), letter);
+            }
+        }
+        let list = self.all_pages("", v, &AtomicBool::new(false), &mut |_| {})?;
+        Ok((git, list))
+    }
+
+    /// All entries of the folder `dir` of the tree, read by the engine now.
     pub fn fs_list_dir(
         &self,
         dir: &str,
-        skip: usize,
-    ) -> Result<Vec<synthesis_view::project::TreeRow>, String> {
-        use synthesis_view::project::{DIR_ROWS, page_end};
-        let (mut rows, mut raw, mut partial) = (vec![], 0, false);
-        let (mut offset, mut total) = (skip, 0);
-        for _ in 0..10 {
-            let v = self.call(
-                Call::FsList {
-                    dir: dir.into(),
-                    offset: offset as u32,
-                },
-                SLOW_TIMEOUT,
-            )?;
-            total = usize::try_from(v["total"].as_u64().unwrap_or(0)).unwrap_or(0);
-            partial = v["partial"].as_bool().unwrap_or(false);
-            let page = rows_of(&v, "rows", DIR_ROWS)?;
-            // counted as the engine counts them, whatever is dropped here
-            raw += page.len();
-            rows.extend(page.iter().filter_map(tree_row));
-            match v["next"].as_u64() {
-                Some(n) if rows.len() < DIR_ROWS && !page.is_empty() => offset = n as usize,
-                _ => break,
-            }
-        }
-        let depth = dir.split('/').filter(|c| !c.is_empty()).count() as u16;
-        page_end(&mut rows, depth, total.saturating_sub(skip + raw), partial);
-        Ok(rows)
+        stop: &AtomicBool,
+        progress: &mut dyn FnMut(synthesis_view::project::tree::DirList),
+    ) -> Result<synthesis_view::project::tree::DirList, String> {
+        let first = self.list_page(dir, 0)?;
+        self.all_pages(dir, first, stop, progress)
     }
 
     /// A text preview of `rel` (a path of the tree): `(lines, size, cut)`. The engine refuses secrets, links,
@@ -1410,6 +1476,13 @@ impl Remote {
                     .take(100)
                     .map(text)
                     .collect(),
+                saved: e["saved"]
+                    .is_object()
+                    .then(|| synthesis_app::provider_cfg::SavedKey {
+                        last4: e["saved"]["last4"].as_str().map(clean),
+                        unencrypted: e["saved"]["unencrypted"] == true,
+                        bound: e["saved"]["bound"] == true,
+                    }),
             })
             .collect())
     }
@@ -1473,6 +1546,34 @@ impl Remote {
 
     pub fn provider_remove(&self, id: &str) -> Result<(), String> {
         self.store_call(Call::ProviderRemove { id: id.into() })
+            .map(|_| ())
+    }
+
+    /// Saves a key in the engine's store (the Settings view only).
+    pub fn secret_set(
+        &self,
+        k: &crate::settings_view::model::NewKey,
+        allow_file: bool,
+    ) -> Result<crate::settings_view::model::Stored, String> {
+        use crate::settings_view::model::Stored;
+        let v = self.store_call(Call::SecretSet {
+            name: k.name.clone(),
+            value: k.value.clone(),
+            bind: k.bind.clone(),
+            allow_file,
+            form: Box::new(Self::provider_form(&k.draft)),
+            editing: k.editing,
+        })?;
+        if let Some(why) = v["no_secure_store"].as_str() {
+            return Ok(Stored::NoSecureStore(clean(why)));
+        }
+        serde_json::from_value(v["saved"].clone())
+            .map(Stored::Saved)
+            .map_err(|_| "the engine did not say where the key went".into())
+    }
+
+    pub fn secret_delete(&self, name: &str) -> Result<(), String> {
+        self.store_call(Call::SecretDelete { name: name.into() })
             .map(|_| ())
     }
 

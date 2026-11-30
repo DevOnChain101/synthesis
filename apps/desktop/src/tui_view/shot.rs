@@ -26,6 +26,13 @@ pub struct Args {
     drawer: Option<super::Side>,
     /// `--open FILE`: the file selected in the file explorer.
     open: Option<String>,
+    /// `--files-dir DIR`: the file explorer shows this folder (trusted) instead of the demo project.
+    files_dir: Option<PathBuf>,
+    /// `--expand-dirs a,b/c`: those folders of the tree are opened; `--tree-row N`: scrolled to row N.
+    expand_dirs: Vec<String>,
+    tree_row: Option<usize>,
+    /// `--find TEXT`: the explorer's search by name, with TEXT typed.
+    find: Option<String>,
     /// `--select FILE:A-B`: opens FILE in the file explorer with lines A to B (1-based) selected (no pointer here).
     select: Option<Sel>,
     /// `--quote`: those lines are also quoted (see [`LiveShot`]).
@@ -337,6 +344,14 @@ pub fn parse(args: &[String]) -> Option<Args> {
         open: val("--open")
             .cloned()
             .or_else(|| val("--select").and_then(|v| sel_spec(v)).map(|s| s.0)),
+        files_dir: val("--files-dir").map(PathBuf::from),
+        expand_dirs: val("--expand-dirs")
+            .iter()
+            .flat_map(|s| s.split(','))
+            .map(String::from)
+            .collect(),
+        tree_row: val("--tree-row").and_then(|n| n.parse().ok()),
+        find: val("--find").cloned(),
         select: val("--select").and_then(|v| sel_spec(v)),
         quote: args.iter().any(|a| a == "--quote"),
         select_text: val("--select-text").and_then(|v| text_spec(v)),
@@ -493,7 +508,7 @@ fn run_live(l: &LiveShot) -> Result<(Live, LiveCfg, Arc<Engine>, PathBuf), Err> 
     if let Some(Submitted::Send(t)) = l.prompt.as_deref().map(|p| live.submit(p)) {
         let t = match (&l.select, l.quote) {
             (Some((f, a, b)), true) => {
-                let lines = super::tabs::read_preview(&ws, f, &Default::default())?.lines;
+                let lines = super::tabs::read_preview(&ws, &ws, f, &Default::default())?.lines;
                 let q = super::quote::from_range(f, &lines, a - 1, b - 1)?;
                 super::quote::compose(&t, &[q])
             }
@@ -699,6 +714,10 @@ pub fn render(a: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     a.live.as_ref().is_some_and(|l| l.untrusted),
                 )?;
             }
+            if let Some(d) = &a.files_dir {
+                l.cwd = d.to_string_lossy().into_owned();
+                l.trusted = true;
+            }
             if let Some(p) = &a.attach_image {
                 super::driver::attach_png(&mut l, std::fs::read(p)?)?;
             }
@@ -827,12 +846,46 @@ pub fn render(a: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         if a.tab == super::ChatTab::Files {
             // the project tree is read off the thread: wait for it, then open the asked file
-            for _ in 0..100 {
-                cx.run_until_parked();
-                if tui.read_with(&cx, |t, _| t.tree_loaded()) {
-                    break;
+            let wait = |cx: &mut HeadlessAppContext| {
+                for _ in 0..600 {
+                    cx.run_until_parked();
+                    if tui.read_with(cx, |t, _| t.tree_loaded()) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
                 }
-                std::thread::sleep(Duration::from_millis(50));
+            };
+            wait(&mut cx);
+            for d in &a.expand_dirs {
+                tui.update(&mut cx, |t, cx| {
+                    if !t.ts.tree_open.contains(d) {
+                        t.toggle_dir(d, cx);
+                    }
+                });
+                wait(&mut cx);
+            }
+            if let Some(n) = a.tree_row {
+                tui.update(&mut cx, |t, cx| {
+                    t.ts.tree_scroll
+                        .scroll_to_item(n, gpui::ScrollStrategy::Top);
+                    cx.notify();
+                });
+                cx.run_until_parked();
+            }
+            if let Some(q) = &a.find {
+                win.update(&mut cx, |_, window, cx| {
+                    tui.update(cx, |t, cx| {
+                        t.toggle_find(window, cx);
+                        t.type_find(q, window, cx);
+                    })
+                })?;
+                for _ in 0..600 {
+                    cx.run_until_parked();
+                    if tui.read_with(&cx, |t, _| t.find_done()) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
             if let Some(f) = &a.open {
                 tui.update(&mut cx, |t, cx| t.select_file(f, cx));

@@ -52,20 +52,23 @@ pub fn from_range(path: &str, lines: &[String], a: usize, b: usize) -> Result<Qu
         &lines[lo..=hi],
         &Default::default(),
         std::path::Path::new(""),
+        std::path::Path::new(""),
     )
 }
 
 /// `picked` (the exact selected text, one entry per line) starting at 0-based line `lo`, capped. Refuses a
-/// secret path again here, so a quote never carries what the explorer would not show.
+/// secret path again here (as named and where it leads; `root` is the session folder, `workspace` the folder the
+/// user's deny patterns are written for), so a quote never carries what the explorer would not show.
 fn from_picked(
     path: &str,
     lo: usize,
     picked: &[String],
     secrets: &synthesis_core::secret_policy::SecretPolicy,
     root: &std::path::Path,
+    workspace: &std::path::Path,
 ) -> Result<Quote, String> {
     if path.chars().any(char::is_control)
-        || secrets.is_secret_path(std::path::Path::new(path), root)
+        || secrets.is_secret_target_in(&root.join(path), workspace)
     {
         return Err("this file cannot be quoted".into());
     }
@@ -477,8 +480,27 @@ impl TuiView {
         cx.notify();
     }
 
+    /// Why the text of the file shown may not leave the preview: a file git ignores whose text holds what looks
+    /// like a secret (the check diffs are withheld by). The whole file is judged, so that a selection of the
+    /// value alone does not pass.
+    pub(super) fn withheld(&self) -> Option<String> {
+        let (path, _) = self.shown_file()?;
+        (self.ts.preview.as_ref()?.secretish && self.maybe_ignored(path))
+            .then(|| "not copied: this ignored file holds what looks like a secret".into())
+    }
+
+    /// Says `why` in the chat's notes.
+    fn refuse(&mut self, why: String) {
+        if let Some(lu) = &mut self.live {
+            lu.live.note(why, true);
+            lu.dirty = true;
+        }
+    }
+
     pub(super) fn copy_selection(&mut self, cx: &mut Context<Self>) {
-        if let Some(s) = self.copy_text() {
+        if let Some(why) = self.withheld() {
+            self.refuse(why);
+        } else if let Some(s) = self.copy_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(s));
         }
         self.ts.menu = None;
@@ -487,12 +509,11 @@ impl TuiView {
 
     pub(super) fn quote_selection(&mut self, cx: &mut Context<Self>) {
         self.ts.menu = None;
-        let secrets = self
-            .live
-            .as_ref()
-            .and_then(|l| l.live.engine.as_ref())
-            .map(|e| e.secrets())
-            .unwrap_or_default();
+        if let Some(why) = self.withheld() {
+            self.refuse(why);
+            return cx.notify();
+        }
+        let (secrets, workspace) = self.secrets();
         let root = std::path::PathBuf::from(self.live.as_ref().map_or("", |l| l.live.cwd.as_str()));
         let made = self.ts.sel.filter(|s| !s.is_empty()).and_then(|s| {
             self.shown_file().map(|(p, lines)| {
@@ -502,6 +523,7 @@ impl TuiView {
                     &filesel::pieces(lines, &s),
                     &secrets,
                     &root,
+                    &workspace,
                 )
             })
         });
@@ -601,6 +623,7 @@ mod tests {
             &picked,
             &Default::default(),
             std::path::Path::new(""),
+            std::path::Path::new(""),
         )
         .unwrap();
         assert_eq!((q.from, q.to), (2, 4));
@@ -611,6 +634,7 @@ mod tests {
                 0,
                 &["  ".into()],
                 &Default::default(),
+                std::path::Path::new(""),
                 std::path::Path::new("")
             )
             .is_err()
@@ -621,6 +645,7 @@ mod tests {
                 0,
                 &["x".into()],
                 &Default::default(),
+                std::path::Path::new(""),
                 std::path::Path::new("")
             )
             .is_err()

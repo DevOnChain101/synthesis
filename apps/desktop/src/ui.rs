@@ -146,9 +146,9 @@ impl Shell {
     /// over the view it was opened from (`back`).
     pub(crate) fn go(&mut self, v: View, window: &mut Window, cx: &mut Context<Self>) {
         if self.view == View::Settings && v != View::Settings {
-            // whichever way Settings is left, a slider drag never released does not stay on the window
-            self.settings
-                .update(cx, |p, cx| p.show_persisted(window, cx));
+            // whichever way Settings is left, no key stays typed or revealed and a slider drag never
+            // released does not stay on the window
+            self.settings.update(cx, |p, cx| p.leave(window, cx));
         }
         if v == View::Settings && self.view != View::Settings {
             self.back = self.view;

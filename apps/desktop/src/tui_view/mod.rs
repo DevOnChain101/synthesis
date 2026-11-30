@@ -16,6 +16,7 @@ pub mod dialog;
 pub mod driver;
 pub(crate) mod embed_chat;
 mod explorer_git;
+mod explorer_tree;
 mod filesel;
 pub mod layout;
 pub mod panels;
@@ -170,7 +171,7 @@ pub struct TuiView {
     tab_sid: String,
     tabs_saved: std::collections::HashMap<String, tabs::TabState>,
     /// The project tree of the file explorer tab.
-    tree: tabs::Tree,
+    tree: explorer_tree::Tree,
     pane_scroll: gpui::ScrollHandle,
     sub_scroll: gpui::ScrollHandle,
     /// Width of the centre column, from the last render (the tab strip wraps when it is narrower).
@@ -1467,9 +1468,20 @@ mod tests {
                 t.live.as_ref().unwrap().live.dialogs.is_empty(),
                 "no Trust dialog"
             );
-            let d = t.tree.data.as_ref().unwrap();
-            assert!(d.note.is_none() && d.rows.iter().any(|r| r.name == "a.txt"));
+            let g = t.tree.git.as_ref().unwrap();
+            assert!(g.refused.is_none() && t.tree.entry("a.txt").is_some());
         });
+    }
+
+    /// The names of the first level of the explorer's tree.
+    fn top_names(t: &TuiView) -> Vec<String> {
+        t.tree
+            .dirs
+            .get("")
+            .and_then(|s| s.list.as_ref())
+            .map_or(vec![], |l| {
+                l.entries.iter().map(|e| e.name.to_string()).collect()
+            })
     }
 
     /// Sessions A -> B -> A: the explorer follows the open session's folder, a scan of the folder left cannot
@@ -1496,14 +1508,7 @@ mod tests {
             vcx.run_until_parked();
         };
         let names = |view: &gpui::Entity<TuiView>, vcx: &mut gpui::VisualTestContext| {
-            view.read_with(vcx, |t, _| {
-                (
-                    t.tree.for_cwd.clone(),
-                    t.tree.data.as_ref().map_or(vec![], |d| {
-                        d.rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>()
-                    }),
-                )
-            })
+            view.read_with(vcx, |t, _| (t.tree.for_cwd.clone(), top_names(t)))
         };
         view.update(vcx, |t, _| t.set_live(live("a", &a)));
         draw(vcx);
@@ -1522,13 +1527,13 @@ mod tests {
         // switch to B with a scan of A still in flight
         view.update(vcx, |t, cx| {
             t.tree.for_cwd.clear();
-            t.tree.data = None;
+            t.tree.git = None;
             t.request_scan(cx);
             t.set_live(live("b", &b));
         });
         draw(vcx);
         view.update(vcx, |t, cx| {
-            assert!(t.tree.data.is_none(), "A's tree is gone");
+            assert!(t.tree.git.is_none(), "A's tree is gone");
             assert!(t.ts.tree_sel.is_none() && t.ts.preview.is_none());
             t.select_tab(ChatTab::Files, cx);
             t.tabs_tick(cx);
@@ -1556,7 +1561,7 @@ mod tests {
             t.tree.reset();
             t.tabs_tick(cx);
             assert!(
-                !t.tree.loading && t.tree.data.is_none(),
+                !t.tree.loading && t.tree.git.is_none(),
                 "no scan while previewing"
             );
         });
@@ -1594,19 +1599,9 @@ mod tests {
         });
         draw(vcx);
         let top = |view: &gpui::Entity<TuiView>, vcx: &mut gpui::VisualTestContext| {
-            view.read_with(vcx, |t, _| {
-                t.tree
-                    .data
-                    .as_ref()
-                    .unwrap()
-                    .rows
-                    .iter()
-                    .filter(|r| r.depth == 0)
-                    .map(|r| r.name.clone())
-                    .collect::<Vec<_>>()
-            })
+            view.read_with(vcx, |t, _| top_names(t))
         };
-        assert_eq!(top(&view, vcx), [".claude", "README.md", "src"]);
+        assert_eq!(top(&view, vcx), [".claude", "src", "README.md"]);
         // a file made after the scan shows up with Refresh, not before
         std::fs::write(w.join("new.txt"), "n").unwrap();
         assert!(!top(&view, vcx).contains(&"new.txt".to_string()));
@@ -1662,15 +1657,7 @@ mod tests {
             TuiView::live(window, cx, live_cfg(), Hidden::default(), 0.)
         });
         let top = |view: &gpui::Entity<TuiView>, vcx: &mut gpui::VisualTestContext| {
-            view.read_with(vcx, |t, _| {
-                t.tree.data.as_ref().map_or(vec![], |d| {
-                    d.rows
-                        .iter()
-                        .filter(|r| r.depth == 0)
-                        .map(|r| r.name.clone())
-                        .collect::<Vec<_>>()
-                })
-            })
+            view.read_with(vcx, |t, _| top_names(t))
         };
         let draw = |vcx: &mut gpui::VisualTestContext| {
             vcx.simulate_resize(size(px(1400.), px(900.)));
@@ -1692,6 +1679,236 @@ mod tests {
         });
         draw(vcx);
         assert_eq!(top(&view, vcx), [".cache", "main.rs"], "after /new");
+    }
+
+    /// A huge folder: every entry is a row, only the rows on screen are built, closing cancels the read,
+    /// Refresh keeps what is open and selected, and the search finds a name and opens the way to it.
+    #[gpui::test]
+    fn the_file_explorer_handles_a_huge_folder(cx: &mut TestAppContext) {
+        use crate::live::Live;
+        cx.update(gpui_component::init);
+        let a = tempfile::tempdir().unwrap();
+        let w = a.path();
+        std::fs::create_dir_all(w.join("big/deep")).unwrap();
+        for i in 0..5000 {
+            std::fs::write(w.join(format!("big/f{i}")), "x").unwrap();
+        }
+        std::fs::write(w.join("big/deep/needle.txt"), "n").unwrap();
+        let mut l = Live::new();
+        l.starting = false;
+        l.sid = "a".into();
+        l.cwd = w.to_string_lossy().into_owned();
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            TuiView::live(window, cx, live_cfg(), Hidden::default(), 0.)
+        });
+        view.update(vcx, |t, _| t.set_live(l));
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.simulate_resize(size(px(1400.), px(900.)));
+            vcx.run_until_parked();
+        };
+        draw(vcx);
+        view.update(vcx, |t, cx| {
+            t.select_tab(ChatTab::Files, cx);
+            t.tabs_tick(cx);
+        });
+        draw(vcx);
+        // closed before its read ran: the read is dropped, nothing of it is kept
+        view.update(vcx, |t, cx| {
+            t.toggle_dir("big", cx);
+            assert!(t.tree.reads.contains_key("big"));
+            let flag = t.tree.reads["big"].0.clone();
+            t.toggle_dir("big", cx);
+            assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
+            assert!(t.tree.reads.is_empty());
+        });
+        draw(vcx);
+        view.read_with(vcx, |t, _| assert!(!t.tree.dirs.contains_key("big")));
+        view.update(vcx, |t, cx| t.toggle_dir("big", cx));
+        draw(vcx);
+        let rows = |t: &TuiView| t.tree.visible(&t.ts.tree_open);
+        view.read_with(vcx, |t, _| {
+            let v = rows(t);
+            // big, its folder, its 5000 files
+            assert_eq!(v.len(), 5002);
+            assert_eq!(v.path(1).as_deref(), Some("big/deep"));
+            assert_eq!(v.path(5001).as_deref(), Some("big/f4999"));
+        });
+        assert!(
+            vcx.debug_bounds("tree-row-0").is_some() && vcx.debug_bounds("tree-row-4000").is_none(),
+            "only the rows on screen are built"
+        );
+        // the keys walk it and the list follows
+        view.update(vcx, |t, cx| {
+            t.ts.tree_sel = Some("big/f4998".into());
+            t.step_tree(true, cx);
+        });
+        draw(vcx);
+        assert!(vcx.debug_bounds("tree-row-5001").is_some());
+        // Refresh keeps what is open and selected
+        std::fs::write(w.join("big/f5000"), "x").unwrap();
+        view.update(vcx, |t, cx| t.refresh_tree(cx));
+        draw(vcx);
+        view.read_with(vcx, |t, _| {
+            assert_eq!(rows(t).len(), 5003);
+            assert_eq!(t.ts.tree_sel.as_deref(), Some("big/f4999"));
+            assert!(t.ts.tree_open.contains("big"));
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |t, cx| {
+                t.toggle_find(window, cx);
+                t.type_find("needle", window, cx);
+            })
+        });
+        draw(vcx);
+        view.read_with(vcx, |t, _| {
+            let f = t.tree.find.as_ref().unwrap();
+            assert!(t.find_done());
+            assert_eq!(f.hits.len(), 1);
+            assert_eq!(f.hits[0].path, "big/deep/needle.txt");
+        });
+        assert!(vcx.debug_bounds("fx-find").is_some());
+        // Enter in the box opens the result and the folders above it; Esc closes the search
+        let key = |vcx: &mut gpui::VisualTestContext, k: &'static str| {
+            let ks = gpui::Keystroke::parse(k).unwrap();
+            vcx.update(|window, cx| view.update(cx, |t, cx| t.on_key(&ks, window, cx)))
+        };
+        assert!(key(vcx, "enter"));
+        draw(vcx);
+        assert!(!key(vcx, "x"), "typing is the box's");
+        assert!(key(vcx, "escape"));
+        draw(vcx);
+        view.read_with(vcx, |t, _| {
+            assert!(t.tree.find.is_none() && t.ts.tree_open.contains("big/deep"));
+            assert_eq!(t.ts.tree_sel.as_deref(), Some("big/deep/needle.txt"));
+            assert!(rows(t).index_of("big/deep/needle.txt").is_some());
+        });
+    }
+
+    /// Text of an ignored file that looks like a secret is neither copied nor quoted, even a harmless part of
+    /// it; the same text in a file git does not ignore is.
+    #[gpui::test]
+    fn an_ignored_file_with_a_secret_shaped_line_is_not_copied_or_quoted(cx: &mut TestAppContext) {
+        use crate::live::Live;
+        cx.update(gpui_component::init);
+        let a = tempfile::tempdir().unwrap();
+        let w = a.path();
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(w)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        };
+        git(&["init", "-q"]);
+        std::fs::write(w.join(".gitignore"), "local.conf\n").unwrap();
+        let body = "name = demo\nAPI_KEY=abcdef123456\n";
+        std::fs::write(w.join("local.conf"), body).unwrap();
+        std::fs::write(w.join("shared.conf"), body).unwrap();
+        let mut l = Live::new();
+        l.starting = false;
+        l.sid = "a".into();
+        l.trusted = true;
+        l.cwd = w.to_string_lossy().into_owned();
+        let path = synthesis_config::Env::from_process()
+            .get("PATH")
+            .unwrap_or_default()
+            .to_string();
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let mut c = live_cfg();
+            c.env = synthesis_config::Env::from_pairs([("PATH", path)]);
+            TuiView::live(window, cx, c, Hidden::default(), 0.)
+        });
+        view.update(vcx, |t, _| t.set_live(l));
+        view.update(vcx, |t, cx| {
+            t.select_tab(ChatTab::Files, cx);
+            t.tabs_tick(cx);
+        });
+        vcx.run_until_parked();
+        for (file, withheld) in [("local.conf", true), ("shared.conf", false)] {
+            view.update(vcx, |t, cx| t.select_file(file, cx));
+            vcx.run_until_parked();
+            vcx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+            view.update(vcx, |t, cx| {
+                // the harmless first line alone
+                t.ts.sel = t.shown_lines().map(|l| filesel::Sel::lines(l, 0, 0));
+                t.ts.quotes.clear();
+                t.quote_selection(cx);
+                t.copy_selection(cx);
+            });
+            let copied = vcx.read_from_clipboard().and_then(|c| c.text());
+            assert_eq!(copied.as_deref() == Some("before"), withheld, "{file}");
+            view.read_with(vcx, |t, _| {
+                assert_eq!(t.ts.quotes.is_empty(), withheld, "{file}");
+            });
+        }
+    }
+
+    /// Frame and key timings of the explorer on the tree `synthesis-view`'s `explorer_bench` makes. Run with
+    /// `SYNT_BENCH_TREE=<dir> cargo test -p synthesis-desktop --features shot explorer_frames -- --ignored --nocapture`.
+    #[gpui::test]
+    #[ignore = "a benchmark; needs SYNT_BENCH_TREE"]
+    fn explorer_frames(cx: &mut TestAppContext) {
+        use crate::live::Live;
+        use std::time::Instant;
+        cx.update(gpui_component::init);
+        let env = synthesis_config::Env::from_process();
+        let Some(w) = env.get("SYNT_BENCH_TREE").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let mut l = Live::new();
+        l.starting = false;
+        l.sid = "a".into();
+        l.trusted = true;
+        l.cwd = w.to_string_lossy().into_owned();
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let mut c = live_cfg();
+            c.env = env.clone();
+            TuiView::live(window, cx, c, Hidden::default(), 0.)
+        });
+        view.update(vcx, |t, _| t.set_live(l));
+        vcx.simulate_resize(size(px(1400.), px(900.)));
+        vcx.run_until_parked();
+        let t0 = Instant::now();
+        view.update(vcx, |t, cx| {
+            t.select_tab(ChatTab::Files, cx);
+            t.tabs_tick(cx);
+        });
+        vcx.run_until_parked();
+        println!("open tab until drawn: {:?}", t0.elapsed());
+        let frames = |label: &str, vcx: &mut gpui::VisualTestContext| {
+            let t = Instant::now();
+            for _ in 0..20 {
+                vcx.update(|window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                });
+            }
+            println!("frame ({label}): {:?}", t.elapsed() / 20);
+        };
+        frames("changed folders open", vcx);
+        let t = Instant::now();
+        view.update(vcx, |t, cx| t.toggle_dir("big", cx));
+        vcx.run_until_parked();
+        println!("expand big until drawn: {:?}", t.elapsed());
+        frames("big open, all rows", vcx);
+        view.read_with(vcx, |t, _| {
+            println!("rows: {}", t.tree.visible(&t.ts.tree_open).len())
+        });
+        let t = Instant::now();
+        for _ in 0..20 {
+            view.update(vcx, |t, cx| t.step_tree(true, cx));
+        }
+        println!("key down: {:?}", t.elapsed() / 20);
+        for _ in 0..3 {
+            let t = Instant::now();
+            view.update(vcx, |t, cx| t.refresh_tree(cx));
+            vcx.run_until_parked();
+            println!("refresh until drawn: {:?}", t.elapsed());
+        }
     }
 
     #[gpui::test]
@@ -1898,6 +2115,69 @@ mod tests {
             "not a window-wide modal"
         );
         assert!(view.read_with(vcx, |t, _| t.attention()).is_some());
+    }
+
+    /// Frames that arrive while the window renders must not stay in the atlas (each is megabytes of GPU memory).
+    #[gpui::test]
+    fn frames_arriving_during_a_render_leave_nothing_in_the_atlas(cx: &mut TestAppContext) {
+        use crate::live::Live;
+        use browser_view::{FakeSource, PageState, sample_jpeg};
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        cx.update(gpui_component::init);
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            TuiView::live(window, cx, live_cfg(), Hidden::default(), 0.)
+        });
+        let mut l = Live::new();
+        l.starting = false;
+        view.update(vcx, |t, _| t.set_live(l));
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fake = FakeSource::new(sample_jpeg(8, 8), PageState::default());
+        let put = view.update(vcx, |t, cx| {
+            (t.shown, t.active, t.ts.tab) = (true, true, ChatTab::Browser);
+            t.ts.bv.attach(fake, rt.handle().clone());
+            cx.notify();
+            t.ts.bv.test_slot()
+        });
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let pump = std::thread::spawn({
+            let stop = stop.clone();
+            move || {
+                let mut sent = vec![];
+                while !stop.load(SeqCst) {
+                    sent.extend(put(true));
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                (sent, put)
+            }
+        });
+        for _ in 0..200 {
+            view.update(vcx, |_, cx| cx.notify());
+            vcx.run_until_parked();
+        }
+        stop.store(true, SeqCst);
+        let (sent, put) = pump.join().unwrap();
+        // images of the frames still uploaded: with the last one on screen, then after it left
+        let [shown, left] = [true, false].map(|on_screen| {
+            if !on_screen {
+                put(false);
+            }
+            view.update(vcx, |_, cx| cx.notify());
+            vcx.run_until_parked();
+            vcx.update(|window, _| {
+                sent.iter()
+                    .filter(|i| window.has_image_atlas_entry(i))
+                    .count()
+            })
+        });
+        eprintln!(
+            "atlas: {} frames arrived, {shown} held with the last on screen, {left} after it left",
+            sent.len()
+        );
+        assert_eq!((shown, left), (1, 0));
     }
 
     /// The page takes keys only while it holds the focus; Esc gives them back; a pending dialog and app chords keep

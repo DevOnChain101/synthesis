@@ -1,10 +1,11 @@
-//! Credential resolution (docs/specs/config.md §5, §8; ADR-011). Read-only: this
+//! Credential resolution (docs/specs/config.md §5, §8; ADR-011 and amendment 1). Read-only: this
 //! crate never writes credentials. Port of the read side of Node `auth.js`.
 
 use crate::env::Env;
-use crate::provider::{ApiKey, Provider};
+use crate::provider::{ApiKey, Protocol, Provider};
 use serde_json::Value;
 use std::path::Path;
+use synthesis_secrets::{Binding, ReadError, Secrets};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialKind {
@@ -18,12 +19,16 @@ pub enum CredentialKind {
 pub struct Credential {
     pub kind: CredentialKind,
     pub secret: String,
-    /// e.g. `env SYNT_AUTH_TOKEN`, `config {env:X}`, `config inline`, `auth.json`.
+    /// e.g. `env SYNT_AUTH_TOKEN`, `config {env:X}`, `config inline`, `saved key (..)`, `auth.json`.
     pub source: String,
 }
 
 impl Credential {
     pub fn masked(&self) -> String {
+        // not a character of a saved key: only the last four are ever shown, from the index
+        if self.source.starts_with("saved key") {
+            return "\u{2026}".into();
+        }
         mask(&self.secret)
     }
 }
@@ -123,37 +128,110 @@ pub fn file_credential(id: &str, synthesis_home: &Path) -> Option<Credential> {
     text("key").map(|k| mk(CredentialKind::Api, k))
 }
 
+/// The address a provider uses when it configures no `baseURL`.
+pub fn vendor_base_url(protocol: Protocol) -> &'static str {
+    match protocol {
+        Protocol::Anthropic => "https://api.anthropic.com",
+        Protocol::OpenAi => "https://api.openai.com/v1",
+    }
+}
+
+/// What a saved key must have been saved for to be sent by the provider `id` as it is configured
+/// now (after every layer and `SYNT_BASE_URL`).
+pub fn provider_binding(id: &str, p: &Provider) -> Binding {
+    let url = p
+        .base_url
+        .as_deref()
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| vendor_base_url(p.protocol));
+    // the spelling the settings form stores
+    let url = url::Url::parse(url).map_or_else(|_| url.to_string(), |u| u.to_string());
+    Binding::provider(id, &url, p.protocol.as_str())
+}
+
+/// The name in a `{secret:NAME}` source.
+pub fn secret_name(source: &str) -> Option<&str> {
+    source.strip_prefix("{secret:")?.strip_suffix('}')
+}
+
+/// The saved key a provider refers to: the field has a `{secret:}` source and no value.
+pub fn saved_ref(p: &Provider) -> Option<(CredentialKind, &str)> {
+    fn name(s: &Option<String>) -> Option<&str> {
+        s.as_deref().and_then(secret_name)
+    }
+    if p.auth_token.is_none()
+        && let Some(n) = name(&p.auth_token_source)
+    {
+        return Some((CredentialKind::Token, n));
+    }
+    if p.api_key.is_none()
+        && let Some(n) = name(&p.api_key_source)
+    {
+        return Some((CredentialKind::Api, n));
+    }
+    None
+}
+
 /// env (gated to `SYNT_PROVIDER`) > provider config `authToken`/`apiKey` (already
-/// substituted) > legacy `auth.json`.
-pub fn resolve_credential(
+/// substituted, or the saved key it refers to) > legacy `auth.json`. A saved key that cannot be
+/// used is an error: nothing else is sent in its place.
+pub fn try_credential(
     id: &str,
     provider: Option<&Provider>,
-    synthesis_home: &Path,
+    secrets: &Secrets,
     env: &Env,
-) -> Option<Credential> {
+) -> Result<Option<Credential>, ReadError> {
     if let Some(c) = env_credential(id, env).filter(|_| env_may_target(provider, env)) {
-        return Some(c);
+        return Ok(Some(c));
     }
     if let Some(p) = provider {
         let src = |s: &Option<String>| format!("config {}", s.as_deref().unwrap_or("inline"));
         if let Some(t) = p.auth_token.as_deref().filter(|t| !t.is_empty()) {
-            return Some(Credential {
+            return Ok(Some(Credential {
                 kind: CredentialKind::Token,
                 secret: t.into(),
                 source: src(&p.auth_token_source),
-            });
+            }));
+        }
+        let saved = saved_ref(p);
+        let read = |kind, name: &str| {
+            let (v, backend) = secrets.read(name, &provider_binding(id, p))?;
+            Ok(Some(Credential {
+                kind,
+                secret: v.expose().to_string(),
+                source: format!("saved key ({})", backend.label()),
+            }))
+        };
+        if let Some((CredentialKind::Token, n)) = saved {
+            return read(CredentialKind::Token, n);
         }
         if let Some(ApiKey::Value(k)) = p
             .api_key
             .as_ref()
             .filter(|k| !matches!(k, ApiKey::Value(v) if v.is_empty()))
         {
-            return Some(Credential {
+            return Ok(Some(Credential {
                 kind: CredentialKind::Api,
                 secret: k.clone(),
                 source: src(&p.api_key_source),
-            });
+            }));
+        }
+        if let Some((kind, n)) = saved {
+            return read(kind, n);
         }
     }
-    file_credential(id, synthesis_home)
+    Ok(file_credential(id, secrets.home()))
+}
+
+/// [`try_credential`] with this computer's store; `None` when there is no usable credential.
+/// Blocking (the OS store may show a prompt).
+pub fn resolve_credential(
+    id: &str,
+    provider: Option<&Provider>,
+    synthesis_home: &Path,
+    env: &Env,
+) -> Option<Credential> {
+    try_credential(id, provider, &Secrets::open(synthesis_home), env)
+        .ok()
+        .flatten()
 }

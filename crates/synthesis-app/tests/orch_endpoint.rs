@@ -677,3 +677,26 @@ fn the_endpoint_and_key_are_under_the_sandbox_deny_list() {
         );
     }
 }
+
+/// The saved-key methods belong to the engine's stdio owner channel only: the endpoint other
+/// surfaces attach to serves outcome methods and nothing else. (The peer endpoint speaks its own
+/// protocol, which has no `Call`.)
+#[test]
+fn the_saved_key_methods_are_not_outcome_methods() {
+    for line in [
+        r#"{"id":1,"method":"secret.set","params":{"name":"provider/a/apiKey","value":"v","bind":{"kind":"provider","id":"a","base_url":"https://a.example/","protocol":"openai"},"allow_file":true,"form":{"id":"a","protocol":"openai","base_url":"https://a.example/","api_key":"{secret:provider/a/apiKey}","headers":"","models":"","confirmed":""},"editing":false}}"#,
+        r#"{"id":1,"method":"secret.delete","params":{"name":"provider/a/apiKey"}}"#,
+    ] {
+        let r: synthesis_app::proto::Request = serde_json::from_str(line).unwrap();
+        // `dispatch` refuses every call that is not one of these before anything else
+        assert!(!r.call.is_outcome(), "{line}");
+        assert!(!format!("{r:?}").contains(r#""v""#));
+    }
+    // no method returns a saved value
+    assert!(
+        serde_json::from_str::<synthesis_app::proto::Request>(
+            r#"{"id":1,"method":"secret.reveal","params":{"name":"provider/a/apiKey"}}"#
+        )
+        .is_err()
+    );
+}
