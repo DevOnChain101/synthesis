@@ -601,7 +601,7 @@ impl Shared {
                 .as_deref()
                 .ok_or("not started: no private folder for a server with saved keys")?;
             cwd = ws.private_dir(base, &cfg.name)?;
-            ws.program(&command, &cfg.args, &mut env, &cwd)?
+            ws.program(&command, &cfg.args, &mut env, &cfg.saved_env, &cwd)?
                 .into_os_string()
         } else if cfg!(windows) {
             let path = env

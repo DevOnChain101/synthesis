@@ -1,18 +1,27 @@
 //! Where a stdio server that is given a saved key may run: never where a project could decide
 //! what code receives it. It starts in an empty private folder (relative arguments, `python -m`
 //! and `npx` then see nothing of the project, its `node_modules` or its `.npmrc`), with a PATH of
-//! absolute folders outside the workspace, and neither the program nor a path argument may lie
-//! inside the workspace. There is no opt-out.
+//! absolute folders outside the workspace, and neither the program, a path argument nor a plain
+//! environment value may lie inside the workspace. There is no opt-out.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use sha1::{Digest, Sha1};
 
-/// The workspace folders, as they resolve.
+/// The workspace folders, each as spelled and as it resolves.
 pub(crate) struct Workspace(Vec<PathBuf>);
 
-/// Links resolved as far as the path exists; case-folded where the file system usually is.
+/// Case-folded where the file system usually is.
+fn folded(p: &Path) -> PathBuf {
+    if cfg!(any(windows, target_os = "macos")) {
+        p.to_string_lossy().to_lowercase().into()
+    } else {
+        p.to_path_buf()
+    }
+}
+
+/// Links resolved as far as the path exists, then [`folded`].
 fn resolved(p: &Path) -> PathBuf {
     let mut tail = vec![];
     let mut cur = p;
@@ -29,10 +38,7 @@ fn resolved(p: &Path) -> PathBuf {
         }
     };
     full.extend(tail.iter().rev());
-    if cfg!(any(windows, target_os = "macos")) {
-        full = full.to_string_lossy().to_lowercase().into();
-    }
-    full
+    folded(&full)
 }
 
 impl Workspace {
@@ -40,19 +46,17 @@ impl Workspace {
         Workspace(
             roots
                 .into_iter()
-                .map(|r| resolved(&std::path::absolute(r).unwrap_or_else(|_| r.clone())))
+                .flat_map(|r| {
+                    let spelled = std::path::absolute(r).unwrap_or_else(|_| r.clone());
+                    [folded(&spelled), resolved(&spelled)]
+                })
                 .collect(),
         )
     }
 
     /// As spelled or as it resolves: a link out of the workspace is project-controlled too.
     pub(crate) fn holds(&self, p: &Path) -> bool {
-        let spelled: PathBuf = if cfg!(any(windows, target_os = "macos")) {
-            p.to_string_lossy().to_lowercase().into()
-        } else {
-            p.to_path_buf()
-        };
-        let real = resolved(p);
+        let (spelled, real) = (folded(p), resolved(p));
         self.0
             .iter()
             .any(|r| spelled.starts_with(r) || real.starts_with(r))
@@ -86,13 +90,22 @@ impl Workspace {
         Ok(dir)
     }
 
+    /// Whether `v` (a path, a path list or `--flag=` one of them) names something inside.
+    fn named_in(&self, v: &str) -> bool {
+        let quote = ['"', '\''];
+        let v = v.trim_matches(quote);
+        let v = v.split_once('=').map_or(v, |(_, v)| v.trim_matches(quote));
+        std::env::split_paths(v).any(|p| p.is_absolute() && self.holds(&p))
+    }
+
     /// Cleans PATH, resolves `command` on it and refuses code of the workspace. Returns the
-    /// program to spawn.
+    /// program to spawn. `saved`: the env values from the key store, which are not paths.
     pub(crate) fn program(
         &self,
         command: &str,
         args: &[String],
         env: &mut BTreeMap<String, String>,
+        saved: &BTreeMap<String, String>,
         cwd: &Path,
     ) -> Result<PathBuf, String> {
         env.remove("PWD");
@@ -122,14 +135,26 @@ impl Workspace {
                 "\"{command}\" is inside the workspace: a server with a saved key does not run project files"
             ));
         }
-        let inside = |v: &str| {
-            let v = v.split_once('=').map_or(v, |(_, v)| v);
-            std::env::split_paths(v).any(|p| p.is_absolute() && self.holds(&p))
-        };
-        if args.iter().any(|a| inside(a)) {
+        if args.iter().any(|a| self.named_in(a)) {
             return Err(
                 "an argument points into the workspace: a server with a saved key does not use project files".into(),
             );
+        }
+        // `NODE_OPTIONS`, `PYTHONPATH`, ...: they make a program load code too
+        for (k, v) in env.iter() {
+            let from_store = saved
+                .keys()
+                .any(|s| s == k || (cfg!(windows) && s.eq_ignore_ascii_case(k)));
+            let inside = if k.to_ascii_uppercase().ends_with("_OPTIONS") {
+                v.split_whitespace().any(|word| self.named_in(word))
+            } else {
+                self.named_in(v)
+            };
+            if !from_store && inside {
+                return Err(format!(
+                    "the environment variable {k} points into the workspace: a server with a saved key does not use project files"
+                ));
+            }
         }
         Ok(program)
     }

@@ -2378,6 +2378,7 @@ pub fn prepare(
     );
     mplan.private_dir = Some(artifact_root.join("mcp-cwd"));
     mplan.workspace.extend([ws.root.clone(), ws.cwd.clone()]);
+    mplan.workspace.extend(ws.additional_dirs.iter().cloned());
     mplan.env_passthrough = crate::mcp::read_passthrough(&h.synthesis.join("settings.json"));
     mplan.guard = crate::mcp::read_guard(
         &h.synthesis.join("settings.json"),

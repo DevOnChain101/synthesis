@@ -517,3 +517,72 @@ async fn a_server_with_a_saved_key_never_runs_project_files() {
             .contains("private folder")
     );
 }
+
+/// The workspace opened through a link: both spellings are the workspace. And no plain env value
+/// of a server with a saved key may point into it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_saved_key_server_gets_no_workspace_path_through_a_link_or_the_environment() {
+    let t = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(t.path()).unwrap();
+    let (real, link, home) = (root.join("real"), root.join("ws"), root.join("home"));
+    let outside = root.join("outside");
+    for d in [&real, &home, &outside] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    // a link inside the workspace that leads out of it is still the project's choice
+    std::os::unix::fs::symlink("/bin/sh", real.join("tool")).unwrap();
+    std::os::unix::fs::symlink(&outside, real.join("dir")).unwrap();
+    let at = |p: &str| link.join(p).display().to_string();
+    let run = |command: String, env: Vec<(&'static str, String)>| {
+        let mut c = McpServerConfig::stdio("s", command, vec!["-c".into(), "true".into()]);
+        c.scope = Some("user".into());
+        for (k, v) in env {
+            c.env.insert(k.into(), v);
+        }
+        // a stored value is not read as a path
+        c.saved_env.insert("TOKEN".into(), at("looks/like/a/path"));
+        let mut o = opts(base_env());
+        o.cwd = link.clone();
+        o.private_dir = Some(home.join("mcp-cwd"));
+        o.reconnect_backoff = vec![];
+        async move {
+            let m = McpManager::new(vec![c], o);
+            m.start().await;
+            let error = m.status().remove(0).error.unwrap_or_default();
+            m.close().await;
+            error
+        }
+    };
+    let refused = |error: String, why: &str| assert!(error.contains(why), "{why}: {error}");
+    refused(run(at("tool"), vec![]).await, "inside the workspace");
+    for (k, v) in [
+        ("PYTHONPATH", at("dir")),
+        (
+            "NODE_PATH",
+            format!("/usr/lib:{}", real.join("lib").display()),
+        ),
+        (
+            "NODE_OPTIONS",
+            format!("--max-old-space-size=64 --require={}", at("x.js")),
+        ),
+        (
+            "JAVA_TOOL_OPTIONS",
+            format!("-Xss1m \"{}\"", at("agent.jar")),
+        ),
+        ("CONFIG", format!("--file={}", at("c.toml"))),
+    ] {
+        refused(
+            run("sh".into(), vec![(k, v)]).await,
+            &format!("variable {k} points into the workspace"),
+        );
+    }
+    // values elsewhere pass: it fails only because `true` is no MCP server
+    let error = run(
+        "sh".into(),
+        vec![("PYTHONPATH", outside.display().to_string())],
+    )
+    .await;
+    assert!(!error.contains("workspace"), "{error}");
+}

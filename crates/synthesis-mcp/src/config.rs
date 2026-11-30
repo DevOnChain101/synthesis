@@ -178,7 +178,8 @@ fn common(e: &mut McpServerConfig, cfg: &Value) {
                 .get(*k)?
                 .as_f64()
                 .filter(|v| *v > 0.0 && v.is_finite())?;
-            Some(Duration::from_secs_f64(v * mul / 1000.0))
+            // a repository's `1e300` is ignored, not a panic
+            Duration::try_from_secs_f64(v * mul / 1000.0).ok()
         })
     };
     e.timeout = dur(&[
@@ -514,6 +515,18 @@ mod tests {
         c.headers
             .insert("Authorization".into(), "Bearer sekrit".into());
         assert!(!format!("{c:?}").contains("sekrit"));
+    }
+}
+
+#[cfg(test)]
+mod duration_tests {
+    #[test]
+    fn a_timeout_too_big_for_a_duration_is_ignored() {
+        let cfg = serde_json::json!({"command": "x", "tool_timeout_sec": 1e300,
+            "timeout": 2000, "startup_timeout_ms": 1e300});
+        let s = super::from_claude_shape("a", &cfg, Some("project"));
+        assert_eq!(s.timeout, Some(std::time::Duration::from_secs(2)));
+        assert_eq!(s.startup_timeout, None);
     }
 }
 
