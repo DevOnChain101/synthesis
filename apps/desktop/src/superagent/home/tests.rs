@@ -837,3 +837,100 @@ fn snooze_on_the_card_is_kept_on_disk_never_past_expiry_and_pruned(cx: &mut Test
     );
     assert_eq!(sent(v, &o), 0);
 }
+
+/// The sample queue with `n` offered rows, all shown, in a window too low for them.
+fn long_tap_home(
+    cx: &mut TestAppContext,
+    n: usize,
+) -> (
+    Entity<HomeView>,
+    Entity<OutcomesView>,
+    &mut VisualTestContext,
+) {
+    let (h, o, v) = tap_home(cx);
+    o.update(v, |o, cx| {
+        let rows = &mut o.state.queue.as_mut().unwrap().queue.rows;
+        let offered = rows[2].clone();
+        rows.retain(|r| r.source == synthesis_view::outcomes::Source::Lapsed);
+        for i in 0..n {
+            let mut r = offered.clone();
+            r.decision_id = Some(format!("d{i:02}"));
+            rows.push(r);
+        }
+        cx.notify();
+    });
+    h.update(v, |h, _| h.show_all = true);
+    v.simulate_resize(size(px(900.), px(360.)));
+    redraw(v, &h);
+    (h, o, v)
+}
+
+#[gpui::test]
+fn the_cursor_row_scrolls_into_view_and_a_answers_only_a_row_that_is_seen(cx: &mut TestAppContext) {
+    let (h, o, v) = long_tap_home(cx, 12);
+    for i in 0..11 {
+        press(v, &h, "j", Modifiers::default());
+        redraw(v, &h);
+        assert!(h.read_with(v, |h, _| h.in_view(i)), "row {i}");
+    }
+    let down = h.read_with(v, |h, _| h.scroll.offset());
+    assert!(down.y < px(0.), "it scrolled");
+    // scrolled away by hand: the cursor stays, the row is not seen
+    let top = gpui::point(px(0.), px(0.));
+    h.update(v, |h, _| h.scroll.set_offset(top));
+    redraw(v, &h);
+    wait(v, &h, &o, ARM_MS);
+    assert!(!h.read_with(v, |h, _| h.in_view(10)));
+    assert!(!press(v, &h, "a", Modifiers::default()), "off screen");
+    assert_eq!(sent(v, &o), 0);
+    h.update(v, |h, _| h.scroll.set_offset(down));
+    redraw(v, &h);
+    assert!(press(v, &h, "a", Modifiers::default()));
+    assert_eq!(sent(v, &o), 1);
+    // back up with K: followed too
+    for _ in 0..10 {
+        press(v, &h, "k", Modifiers::default());
+        redraw(v, &h);
+    }
+    assert!(h.read_with(v, |h, _| h.in_view(0)));
+}
+
+#[gpui::test]
+fn alt_a_scrolls_to_what_it_opens(cx: &mut TestAppContext) {
+    let (h, _o, v) = long_tap_home(cx, 12);
+    h.update(v, |h, _| {
+        h.scroll.set_offset(gpui::point(px(0.), px(-400.)))
+    });
+    redraw(v, &h);
+    assert!(!h.read_with(v, |h, _| h.in_view(0)));
+    press(v, &h, "a", alt());
+    redraw(v, &h);
+    let (row, view) = h.read_with(v, |h, _| (h.placed.borrow()[&0], h.scroll.bounds()));
+    assert!(
+        row.top() >= view.top() && row.top() < view.bottom(),
+        "{row:?} in {view:?}"
+    );
+}
+
+#[gpui::test]
+fn a_change_of_window_activation_starts_the_delay_again(cx: &mut TestAppContext) {
+    let (h, o, v) = tap_home(cx);
+    for _ in 0..3 {
+        press(v, &h, "j", Modifiers::default());
+    }
+    redraw(v, &h);
+    v.update(|window, _| window.activate_window());
+    v.run_until_parked();
+    wait(v, &h, &o, 10_000);
+    v.deactivate_window();
+    v.run_until_parked();
+    wait(v, &h, &o, 20_000);
+    v.update(|window, _| window.activate_window());
+    v.run_until_parked();
+    assert!(!press(v, &h, "a", Modifiers::default()), "just came back");
+    click(v, "home-one-tap");
+    assert_eq!(sent(v, &o), 0, "the click waits too");
+    wait(v, &h, &o, 20_000 + ARM_MS);
+    assert!(press(v, &h, "a", Modifiers::default()));
+    assert_eq!(sent(v, &o), 1);
+}

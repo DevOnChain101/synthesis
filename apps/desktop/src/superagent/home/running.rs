@@ -21,7 +21,7 @@ impl HomeView {
                         .child(kit::progress_bar("home-run-bar", f))
                         .into_any_element()
                 });
-                row(
+                let row = row(
                     ("home-run", i),
                     RowSpec {
                         status: r.status,
@@ -35,7 +35,8 @@ impl HomeView {
                         cx.listener(move |v, _, _, cx| v.activate(Target::Run(i), cx)),
                     )),
                 )
-                .into_any_element()
+                .into_any_element();
+                self.place(base + i, row, cx)
             })
             .collect();
         section("home-running", "Running", m.running.len(), rows).into_any_element()

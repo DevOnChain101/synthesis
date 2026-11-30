@@ -39,9 +39,12 @@ impl HomeView {
             .iter()
             .enumerate()
             .filter(|(i, r)| *i < limit || r.tier == Some(Tier::T3))
-            .map(|(i, r)| match open.filter(|_| opened == Some(i)) {
-                Some(o) if o.popup.is_some() => self.card(o, r, cx),
-                o => self.need_row(i, r, o.is_some(), cx),
+            .map(|(i, r)| {
+                let row = match open.filter(|_| opened == Some(i)) {
+                    Some(o) if o.popup.is_some() => self.card(o, r, cx),
+                    o => self.need_row(i, r, o.is_some(), cx),
+                };
+                self.place(i, row, cx)
             })
             .collect();
         let hidden = m.needs.len() - rows.len();

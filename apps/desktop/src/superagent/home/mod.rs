@@ -18,13 +18,15 @@ pub mod shot;
 mod tests;
 pub mod welcome;
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, AnyView, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
-    ScrollHandle, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, prelude::*,
-    px,
+    AnyElement, AnyView, App, Bounds, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels,
+    Render, ScrollHandle, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Window, canvas, div, prelude::*, px,
 };
 
 use super::kit::{self, ButtonKind, Status};
@@ -80,6 +82,12 @@ pub struct HomeView {
     armed: HashMap<String, (usize, i64)>,
     /// The one-tap row under the keyboard cursor and since when (the A key's own delay).
     cursor_on: Option<(String, i64)>,
+    /// Where each row (by its place in `Model::flat`) was painted in this frame.
+    placed: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    /// The row to scroll into view when it is next painted.
+    reveal: Rc<Cell<Option<usize>>>,
+    /// Set on the first draw (it needs the window).
+    activation: Option<Subscription>,
     /// A one-tap was sent from here: its reply is shown under the rows.
     tapped: bool,
     /// Decision id -> snoozed until (ms); `None` until read from `desktop-state.json`.
@@ -130,6 +138,9 @@ impl HomeView {
             gates: Gates::SHIPPED,
             armed: HashMap::new(),
             cursor_on: None,
+            placed: Rc::default(),
+            reveal: Rc::default(),
+            activation: None,
             tapped: false,
             snoozed: None,
             conversation: None,
@@ -194,6 +205,51 @@ impl HomeView {
         self.show_all || i < FIRST
     }
 
+    /// The whole row is inside the scrolled column: what the keyboard answers can be seen.
+    fn in_view(&self, i: usize) -> bool {
+        let view = self.scroll.bounds();
+        self.placed
+            .borrow()
+            .get(&i)
+            .is_some_and(|b| b.top() >= view.top() && b.bottom() <= view.bottom())
+    }
+
+    /// Row `i` with its painted place recorded; the row to reveal is scrolled into view.
+    pub(super) fn place(&self, i: usize, row: AnyElement, cx: &Context<Self>) -> AnyElement {
+        let (placed, reveal) = (self.placed.clone(), self.reveal.clone());
+        let (scroll, home) = (self.scroll.clone(), cx.entity_id());
+        let probe = canvas(
+            move |b, _, cx: &mut App| {
+                placed.borrow_mut().insert(i, b);
+                if reveal.get() != Some(i) {
+                    return;
+                }
+                reveal.set(None);
+                let view = scroll.bounds();
+                // too high, or too tall to fit: its top comes to the top; too low: its end to the end
+                let by = if b.top() < view.top() || b.size.height > view.size.height {
+                    view.top() - b.top()
+                } else if b.bottom() > view.bottom() {
+                    view.bottom() - b.bottom()
+                } else {
+                    return;
+                };
+                let mut at = scroll.offset();
+                at.y += by;
+                scroll.set_offset(at);
+                // this frame is laid out already: draw the next one
+                cx.defer(move |cx| cx.notify(home));
+            },
+            |_, _, _, _| {},
+        );
+        div()
+            .flex()
+            .flex_col()
+            .child(row)
+            .child(probe.absolute().inset_0())
+            .into_any_element()
+    }
+
     /// Per frame: when each one-tap row got where it is, and when the cursor got onto one. `keys`: the home
     /// holds the keyboard.
     fn arm(&mut self, keys: bool, cx: &mut Context<Self>) {
@@ -251,7 +307,7 @@ impl HomeView {
         } else {
             self.armed.get(id).filter(|a| a.0 == i).map(|a| a.1)
         };
-        if since.is_none_or(|s| now < s + ARM_MS) {
+        if since.is_none_or(|s| now < s + ARM_MS) || (key && !self.in_view(i)) {
             return false;
         }
         self.armed.clear();
@@ -323,7 +379,9 @@ impl HomeView {
         };
         self.alt_a = Some(keys[i].clone());
         self.cursor = Some(i);
+        self.reveal.set(Some(i));
         self.activate(Target::Need(i), cx);
+        cx.notify();
     }
 
     fn activate(&mut self, at: Target, cx: &mut Context<Self>) {
@@ -380,6 +438,7 @@ impl HomeView {
             (Some(c), true) => (c + 1).min(n - 1),
             (Some(c), false) => c.saturating_sub(1),
         });
+        self.reveal.set(self.cursor);
         cx.notify();
     }
 
@@ -713,6 +772,15 @@ pub fn render(
     window: &mut Window,
     cx: &mut Context<HomeView>,
 ) -> AnyElement {
+    if home.activation.is_none() {
+        // the window came or went: what was on screen before does not count, one-tap waits again
+        home.activation = Some(cx.observe_window_activation(window, |v, _, cx| {
+            v.armed.clear();
+            v.cursor_on = None;
+            cx.notify();
+        }));
+    }
+    home.placed.borrow_mut().clear();
     home.sync(cx);
     if home.snoozed.is_none() {
         let dir = home.welcome.home.as_deref();

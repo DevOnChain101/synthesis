@@ -300,8 +300,17 @@ impl Default for ApprovalSettings {
 }
 
 impl ApprovalSettings {
-    /// A wrong value keeps the previous one; in the managed file it switches the mechanism off.
+    /// A wrong value keeps the previous one; in the managed file it, or a key this build does not
+    /// know, switches the mechanism off.
     fn apply(&mut self, o: &Value, what: &str, diags: &mut Vec<String>) {
+        let unknown = |o: &serde_json::Map<String, Value>| o.keys().any(|k| k != "one_tap");
+        if what == "managed settings" && o.as_object().is_some_and(unknown) {
+            diags.push(format!(
+                "{what}: synt.approvals has an unknown key: one-tap is switched off"
+            ));
+            self.one_tap = false;
+            return;
+        }
         let one_tap = match o.as_object().map(|o| o.get("one_tap")) {
             Some(None) => return,
             Some(Some(v)) => v.as_bool(),

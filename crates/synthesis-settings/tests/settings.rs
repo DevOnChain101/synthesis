@@ -1697,12 +1697,23 @@ fn approvals_come_from_the_user_and_managed_files_only_and_a_bad_managed_value_i
         "kept"
     );
     f.user(json!({"synt":{"approvals":{"one_tap":true}}}));
-    for bad in [json!({"one_tap":"yes"}), json!(false)] {
+    for bad in [
+        json!({"one_tap":"yes"}),
+        json!(false),
+        json!({"onetap":false}),
+        json!({"one_tap":true,"batch":1}),
+    ] {
         write(
             f.home.path(),
             "managed.json",
             json!({"synt":{"approvals":bad}}),
         );
-        assert!(!f.load(ProjectTrust::Trusted).synthesis.approvals.one_tap);
+        let s = f.load(ProjectTrust::Trusted);
+        assert!(!s.synthesis.approvals.one_tap);
+        assert!(
+            s.diagnostics
+                .iter()
+                .any(|d| d.starts_with("managed settings: synt.approvals"))
+        );
     }
 }

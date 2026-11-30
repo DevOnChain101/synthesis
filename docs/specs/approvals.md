@@ -585,12 +585,12 @@ Nothing runs on `auto_eligible` today (`Confirm::Auto` only marks it). Before an
 
 | Draft | Code |
 |---|---|
-| P2 reads `one_tap` and `batch_max` (9, 12) | only `synt.approvals.one_tap`; `batch_max` comes with P4, which gives it an effect. A wrong value (or a non-object `synt.approvals`) in the managed file switches one-tap off; other unknown keys inside it are ignored without a diagnostic. Read by `synthesis-settings`, not `outcome_policy.rs` |
+| P2 reads `one_tap` and `batch_max` (9, 12) | only `synt.approvals.one_tap`; `batch_max` comes with P4, which gives it an effect. A wrong value, an unknown key or a non-object `synt.approvals` in the managed file switches one-tap off (with a diagnostic); unknown keys in the user file are ignored without one. Read by `synthesis-settings`, not `outcome_policy.rs` |
 | 3.3 row 1: `blocked` T1 | stricter than P1: every rule in the stored action's `needed` must also be a plain read (`Read`, `Grep`, `Glob`, `ExitPlanMode`) |
 | 3.3 retry budget from the contract | the smaller of the contract's budget, the owner's current `max_attempts_per_work_item` and the writer's own ceiling (the P1 shortcut is gone) |
 | `policy.one_tap` = the setting (6.1) | also false on the read-only stdio engine, which could not take the answer; row `one_tap` follows it |
 | 4.2 label: the brief's cleaned label, else the id | the surface writes "Run again" for `retry` (the only recommendation today); the brief's words are never on the button |
-| 4.2 a click is a real mouse click | also: the row must have stood at the same place for `ARM_MS`; the A key needs the cursor on the same decision, revision and hash for `ARM_MS` while the home holds the keyboard. No button is drawn or taken while a card, the kind picker, the enable dialog, the workspace menu, an orchestrator chat ask or an answer in flight exists |
+| 4.2 a click is a real mouse click | also: the row must have stood at the same place for `ARM_MS`; the A key needs the cursor on the same decision, revision and hash for `ARM_MS` while the home holds the keyboard, and the row wholly inside the scrolled column (J/K and Alt+A scroll it there). A change of window activation starts both delays again. No button is drawn or taken while a card, the kind picker, the enable dialog, the workspace menu, an orchestrator chat ask or an answer in flight exists |
 | Keyboard activation of a focused button (4.2, 7.3) | the button is not a tab stop; A is the keyboard path |
 | One answer, then the row | the reply ("Sending the answer...", then the result and the server's reason) is a line under the rows (`home-tap-note`) |
 | 4.6 snooze | "Snooze 1 h" on the card for every tier (no 4 h choice), never past `expires_at`; offered only for queue rows. The row says "snoozed until HH:MM" (local time) |

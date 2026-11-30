@@ -13,7 +13,7 @@ impl HomeView {
             .iter()
             .enumerate()
             .map(|(i, r)| {
-                row(
+                let row = row(
                     ("home-fin", i),
                     RowSpec {
                         status: r.status,
@@ -27,7 +27,8 @@ impl HomeView {
                         cx.listener(move |v, _, _, cx| v.activate(Target::Fin(i), cx)),
                     )),
                 )
-                .into_any_element()
+                .into_any_element();
+                self.place(base + i, row, cx)
             })
             .collect();
         section("home-finished", "Finished", m.finished.len(), rows).into_any_element()
