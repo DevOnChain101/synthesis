@@ -119,6 +119,11 @@ impl OutcomesView {
         }
     }
 
+    /// A permission question of the orchestrator chat is open (its modal or card).
+    pub(crate) fn chat_ask_waiting(&self) -> bool {
+        !self.pop.chat_asks.is_empty()
+    }
+
     /// What waits for the person: sessions waiting for a tool permission and outcome decisions, the longest waiting
     /// first. Empty unless the link is up (while outcomes are off or unsupported nothing is counted).
     pub fn approval_rows(&self) -> Vec<Row> {

@@ -406,6 +406,8 @@ pub struct Review {
     /// Always read for a version above 1; `None` only for the first version, which has nothing to compare
     /// with. An error (or none, above 1) blocks the approval.
     pub diff: Option<Result<DiffView, String>>,
+    /// The folder of the stored outcome (`outcome.get.repo_root`); unknown blocks the approval.
+    pub folder: Option<String>,
     /// Sent with the approval and kept for a retry after a lost reply.
     pub key: String,
 }
@@ -414,6 +416,7 @@ impl Review {
     pub fn approvable(&self) -> bool {
         // a later version is compared with the approved one, and only a diff that was read allows approving it
         self.contract.is_ok()
+            && self.folder.is_some()
             && match self.version {
                 1 => true,
                 _ => matches!(self.diff, Some(Ok(_))),

@@ -57,7 +57,7 @@ pub fn apply_queued_with(
             continue;
         }
         let run = match c.kind.as_str() {
-            "decision.resolve" => resolve(w, &c),
+            "decision.resolve" => resolve(w, &c, driver),
             "outcome.contract.approve" => approve(w, &c),
             "outcome.contract.revise" => revise(w, &c),
             "attempt.message" => message(w, &c),
@@ -144,7 +144,11 @@ fn deny(
     )
 }
 
-fn resolve(w: &mut OutcomeWriter, c: &CommandRecord) -> Result<CommandRecord, StoreError> {
+fn resolve(
+    w: &mut OutcomeWriter,
+    c: &CommandRecord,
+    driver: &DecisionDriver,
+) -> Result<CommandRecord, StoreError> {
     let mut r = match Resolution::from_command(c) {
         Ok(r) => r,
         Err(e) => return deny(w, c, e),
@@ -181,9 +185,31 @@ fn resolve(w: &mut OutcomeWriter, c: &CommandRecord) -> Result<CommandRecord, St
         current
     };
     // the record of the answer: what the owner itself rates the decision at the time it applies it
-    let rated = crate::tier::assess(w, &w.get_outcome(w.id())?, &d);
+    let ceiling = driver.max_attempts.min(w.max_attempts_ceiling());
+    let rated = crate::tier::assess(w, &w.get_outcome(w.id())?, &d, ceiling);
+    let one_tap = match c.params.get("mechanism").map(Value::as_str) {
+        None | Some(Some("card")) => false,
+        Some(Some("one_tap")) => true,
+        Some(_) => return deny(w, c, "no such way to answer"),
+    };
+    // the surface says what it showed; the owner decides again from what is stored now (only a T1
+    // decision has a recommendation at all)
+    let offered = rated.recommended.as_ref().map(|(id, _)| id.as_str());
+    if one_tap && !(driver.one_tap && offered == Some(r.choice.as_str())) {
+        return finish(
+            w,
+            c,
+            CommandState::Denied,
+            json!({"code": "not_one_tap",
+                   "reason": "this is not a one-tap answer now: open Review and answer the card"}),
+        );
+    }
     r.audit = json!({
-        "mechanism": if c.from_surface == Surface::Cli { "cli" } else { "card" },
+        "mechanism": match (one_tap, c.from_surface) {
+            (true, _) => "one_tap",
+            (false, Surface::Cli) => "cli",
+            (false, _) => "card",
+        },
         "tier": rated.tier.as_str(),
         "classifier_version": crate::tier::CLASSIFIER_VERSION,
         "recommended": rated.recommended.map(|(id, _)| id),

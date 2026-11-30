@@ -60,6 +60,7 @@ fn read_only_review() -> Review {
             &json!({"version": 1, "hash": HASH, "approved": false, "contract": c}),
         ),
         diff: None,
+        folder: Some("/Users/you/payments-api".into()),
         key: "approve-sample".into(),
     }
 }

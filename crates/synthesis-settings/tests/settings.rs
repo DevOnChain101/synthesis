@@ -1675,3 +1675,45 @@ fn orchestrator_turn_and_token_limits_have_defaults_bounds_and_managed_wins() {
         Some(20)
     );
 }
+
+#[test]
+fn approvals_come_from_the_user_and_managed_files_only_and_a_bad_managed_value_is_off() {
+    let f = fx();
+    assert!(
+        f.load(ProjectTrust::Trusted).synthesis.approvals.one_tap,
+        "on by default"
+    );
+    f.user(json!({"synt":{"approvals":{"one_tap":false}}}));
+    f.project(json!({"synt":{"approvals":{"one_tap":true}}}));
+    let s = f.load(ProjectTrust::Trusted);
+    assert!(
+        !s.synthesis.approvals.one_tap,
+        "a repository cannot turn it on"
+    );
+    assert!(s.diagnostics.iter().any(|d| d.contains("synt.approvals")));
+    f.user(json!({"synt":{"approvals":{"one_tap":"no"}}}));
+    assert!(
+        f.load(ProjectTrust::Trusted).synthesis.approvals.one_tap,
+        "kept"
+    );
+    f.user(json!({"synt":{"approvals":{"one_tap":true}}}));
+    for bad in [
+        json!({"one_tap":"yes"}),
+        json!(false),
+        json!({"onetap":false}),
+        json!({"one_tap":true,"batch":1}),
+    ] {
+        write(
+            f.home.path(),
+            "managed.json",
+            json!({"synt":{"approvals":bad}}),
+        );
+        let s = f.load(ProjectTrust::Trusted);
+        assert!(!s.synthesis.approvals.one_tap);
+        assert!(
+            s.diagnostics
+                .iter()
+                .any(|d| d.starts_with("managed settings: synt.approvals"))
+        );
+    }
+}

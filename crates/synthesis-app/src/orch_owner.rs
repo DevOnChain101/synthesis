@@ -225,6 +225,8 @@ pub struct Owner<'a> {
     pub planner: Option<PlannerCtx>,
     /// `synt.orchestrator.planner.max_items` of this cycle: a model plan is installed within it.
     pub max_items: usize,
+    /// `synt.approvals.one_tap` of this cycle.
+    pub one_tap: bool,
     /// Masks session secrets in a worker's report shown for review; shared with the runner and verifier.
     pub redactor: synthesis_events::Redactor,
     /// The enable gate (build-time); a field so tests can close it in a debug build.
@@ -315,6 +317,7 @@ impl<'a> Owner<'a> {
             replan_failed: BTreeMap::new(),
             planner: None,
             max_items: synthesis_core::outcome::MAX_PLAN_ITEMS,
+            one_tap: false,
             redactor: synthesis_events::Redactor::new([]),
             enable_gate_open: synthesis_orchestrator::enable_gate_open(),
             plan_failed: BTreeSet::new(),
@@ -588,6 +591,8 @@ impl<'a> Owner<'a> {
         let now = OffsetDateTime::now_utc();
         let id = ow.w.id().to_string();
         ow.driver.set_max_items(self.max_items);
+        ow.driver
+            .set_approvals(self.one_tap, pol.max_attempts_per_work_item);
         if let Err(e) = apply_queued_with(&mut ow.w, now, &mut ow.driver) {
             log(&format!("outcome {id}: commands: {e}"));
         }
@@ -1365,6 +1370,7 @@ fn run_loop(
         }
         // the planner settings of this cycle (user or managed only); `None` keeps the stub plan
         owner.max_items = orch.planner.max_items as usize;
+        owner.one_tap = st.synthesis.approvals.one_tap;
         owner.planner = (orch.planner.mode == PlannerMode::Model).then(|| PlannerCtx {
             settings: orch.planner.clone(),
             env: env.clone(),

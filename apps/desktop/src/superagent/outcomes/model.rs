@@ -117,6 +117,17 @@ pub struct QueueData {
     pub answered: Vec<(String, Record)>,
 }
 
+/// The one-tap answer of one queue row: what the row showed, so the owner can refuse it when that moved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tap {
+    pub outcome: String,
+    pub decision: String,
+    pub revision: i64,
+    pub brief_sha256: String,
+    /// The server's recommendation, never one made here.
+    pub choice: String,
+}
+
 /// What the centre tabs show for the selected outcome. A part the server refused is its error text.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Detail {
@@ -142,6 +153,8 @@ pub struct State {
     pub attempt_message: bool,
     /// `None`: the engine has no `approvals_queue` (or the read failed): one row per outcome, as before.
     pub queue: Option<QueueData>,
+    /// The engine takes `mechanism` (`approvals_one_tap`).
+    pub one_tap: bool,
     pub items: Vec<Item>,
     pub selected: Option<String>,
     pub detail: Option<Detail>,
@@ -191,6 +204,8 @@ pub enum Effect {
         card: Box<DecisionCard>,
         choice: String,
     },
+    /// The answer a queue row recommends, sent from the row itself (docs/specs/approvals.md 4.2).
+    OneTap(Tap),
     /// Scroll the focused pane by this many lines (negative: up).
     Scroll(i32),
     /// A new session: the view makes its folder (a scratch one, or the person's choice) and the shell opens it.
@@ -209,6 +224,7 @@ impl State {
             read_only_goal: false,
             attempt_message: false,
             queue: None,
+            one_tap: false,
             items: vec![],
             selected: None,
             detail: None,

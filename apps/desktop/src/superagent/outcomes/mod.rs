@@ -205,10 +205,12 @@ impl OutcomesView {
                     self.state.read_only_goal = false;
                     self.state.attempt_message = false;
                     self.state.queue = None;
+                    self.state.one_tap = false;
                     self.state.set_screen(s);
                 }
                 Msg::ReadOnlyGoal(on) => self.state.read_only_goal = on,
                 Msg::AttemptMessage(on) => self.state.attempt_message = on,
+                Msg::OneTapFeature(on) => self.state.one_tap = on,
                 Msg::Sent { key, result } => cx.emit(MessageSent { key, result }),
                 Msg::Queue(q) => self.state.queue = q.map(|q| *q),
                 Msg::Snapshot {
@@ -240,6 +242,7 @@ impl OutcomesView {
                 continue;
             }
             match (e, &self.link) {
+                (Effect::OneTap(t), Some(l)) => l.send(Req::OneTap(t)),
                 (Effect::Scroll(n), _) => scroll(
                     &self.scroll[match self.state.pane {
                         Pane::List => 0,
@@ -248,7 +251,7 @@ impl OutcomesView {
                     }],
                     n,
                 ),
-                (Effect::Resolve { .. }, None) => {
+                (Effect::Resolve { .. } | Effect::OneTap(_), None) => {
                     self.state.answered("Sample data: nothing was sent.".into());
                 }
                 (Effect::Select(id), None) => {

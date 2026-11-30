@@ -230,10 +230,9 @@ pub async fn dispatch(ctx: &Ctx, attached: Surface, call: Call) -> Result<Value,
     let (env, home) = (ctx.env.clone(), ctx.home.clone());
     tokio::task::spawn_blocking(move || {
         let h = crate::homes(&env)?;
-        let on =
-            crate::outcome_policy::outcome_policy(&settings_of(&env, &h).synthesis.orchestrator)
-                .enabled;
-        Service::new(&home, on).handle(call)
+        let st = settings_of(&env, &h);
+        let on = crate::outcome_policy::outcome_policy(&st.synthesis.orchestrator).enabled;
+        Service::new(&home, on).with_settings(&st).handle(call)
     })
     .await
     .map_err(|e| e.to_string())?

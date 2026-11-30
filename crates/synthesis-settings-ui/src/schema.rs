@@ -465,6 +465,11 @@ impl SettingsSchema {
                 .edit(Edit::Confirm("outcomes are opt-in: read the integrity notice before turning them on")),
         );
         f.push(
+            b("synt.approvals.one_tap", Execution, "Super Agent: one-tap on low-risk answers", true)
+                .scope(Scope::UserManaged)
+                .help("A Needs you row rated low risk (T1) gets a button, and the A key, that sends the answer the orchestrator recommends. Higher tiers always need their card. A managed settings file wins."),
+        );
+        f.push(
             Field::new("synt.orchestrator.max_turns", Execution, "Super Agent: turns per attempt", Int { min: 1, max: 200 })
                 .def(json!(50))
                 .scope(Scope::UserManaged)
@@ -855,7 +860,11 @@ pub fn group_of(key: &str, section: Section) -> &'static str {
         Execution if key.starts_with("synt.verification.") => "Verification",
         Execution if key.starts_with("synt.notify.") => "Notifications",
         Execution if key.starts_with("synt.conductor.") => "Conductor",
-        Execution if key.starts_with("synt.orchestrator.") => "Super Agent",
+        Execution
+            if key.starts_with("synt.orchestrator.") || key.starts_with("synt.approvals.") =>
+        {
+            "Super Agent"
+        }
         Execution if key.starts_with("synt.worktree.") => "Worktree",
         Execution
             if key.starts_with("synt.context.")

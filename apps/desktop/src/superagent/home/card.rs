@@ -199,6 +199,16 @@ impl HomeView {
                     false,
                     Some(Box::new(cx.listener(|v, _, _, cx| v.send(cx)))),
                 ))
+                // only a row of the queue can be put off: it is the only kind with its own decision id
+                .children(o.decision.is_some().then(|| {
+                    kit::button(
+                        "home-snooze",
+                        "Snooze 1 h",
+                        ButtonKind::Ghost,
+                        false,
+                        Some(Box::new(cx.listener(|v, _, _, cx| v.snooze(cx)))),
+                    )
+                }))
                 .child(
                     kit::text(
                         t::T2,

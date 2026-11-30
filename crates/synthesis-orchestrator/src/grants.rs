@@ -228,6 +228,10 @@ pub struct DecisionDriver {
     refused: std::collections::BTreeSet<String>,
     /// `synt.orchestrator.planner.max_items` as of now: a model plan is installed only within it.
     max_items: usize,
+    /// `synt.approvals.one_tap` as of now; off until the owner says so.
+    pub(crate) one_tap: bool,
+    /// `synt.orchestrator.max_attempts_per_work_item` as of now: no retry is recommended above it.
+    pub(crate) max_attempts: u32,
 }
 
 impl Default for DecisionDriver {
@@ -237,6 +241,12 @@ impl Default for DecisionDriver {
 }
 
 impl DecisionDriver {
+    /// The settings a one-tap answer is checked against (settings can change while the owner runs).
+    pub fn set_approvals(&mut self, one_tap: bool, max_attempts: u32) {
+        self.one_tap = one_tap;
+        self.max_attempts = max_attempts;
+    }
+
     /// The user's `planner.max_items` of this cycle (settings can change while the owner runs).
     pub fn set_max_items(&mut self, max_items: usize) {
         self.max_items = max_items;
@@ -246,6 +256,8 @@ impl DecisionDriver {
         Self {
             refused: Default::default(),
             max_items,
+            one_tap: false,
+            max_attempts: u32::MAX,
         }
     }
 }

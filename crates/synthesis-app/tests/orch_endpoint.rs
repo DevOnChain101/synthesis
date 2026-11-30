@@ -214,6 +214,7 @@ fn the_stdio_engine_cannot_queue_anything() {
             choice: "x".into(),
             brief_sha256: "0".repeat(64),
             note: None,
+            mechanism: None,
             cmd: cmd.clone(),
         },
         Call::OutcomeContractApprove {
@@ -340,6 +341,7 @@ fn ro_goal_is_created_in_a_folder_that_is_not_a_git_repository_and_the_kinds_nev
         features.push("attempt_message");
     }
     features.push("approvals_queue");
+    features.push("approvals_one_tap");
     assert_eq!(c.status().unwrap()["features"], serde_json::json!(features));
     let ro = Contract::read_only(
         "review it".into(),

@@ -15,8 +15,8 @@ use synthesis_session::outcome::Surface;
 use synthesis_view::outcomes::{CommandReply, DecisionCard, OutcomeRow, Picker};
 
 use crate::proto::{
-    Call, CommandArgs, DecisionHint, Incoming, Out, OutcomeCommand, Request, check_hello,
-    parse_incoming, read_line,
+    Call, CommandArgs, DecisionHint, Incoming, Mechanism, Out, OutcomeCommand, Request,
+    check_hello, parse_incoming, read_line,
 };
 
 /// Unreadable lines tolerated before the engine is considered broken (as the desktop's link).
@@ -391,6 +391,31 @@ impl<T: Transport> OutcomeClient<T> {
             choice: choice.into(),
             brief_sha256: card.brief_sha256.clone(),
             note: note.map(str::to_string),
+            mechanism: None,
+            cmd: self.args(key),
+        })?;
+        self.reply(v, key, "decision.resolve")
+    }
+
+    /// One-tap: the answer a queue row recommends, bound to the revision and brief hash of that row.
+    /// Only for a server that lists `approvals_one_tap`; the owner decides again whether it may.
+    pub fn one_tap(
+        &mut self,
+        outcome: &str,
+        decision: &str,
+        revision: i64,
+        brief_sha256: &str,
+        choice: &str,
+        key: &str,
+    ) -> Result<CommandReply, ClientError> {
+        let v = self.t.call(Call::DecisionResolve {
+            outcome: outcome.into(),
+            id: decision.into(),
+            expected_revision: revision,
+            choice: choice.into(),
+            brief_sha256: brief_sha256.into(),
+            note: None,
+            mechanism: Some(Mechanism::OneTap),
             cmd: self.args(key),
         })?;
         self.reply(v, key, "decision.resolve")

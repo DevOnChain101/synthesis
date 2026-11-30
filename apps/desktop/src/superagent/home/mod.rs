@@ -3,9 +3,9 @@
 //! the Super-Agent conversation (phase B3 builds it, the lead wires it). Loading is skeleton rows, an error is a
 //! banner with Retry (R), nothing at all is the three kinds of "What should we work on?".
 //!
-//! The data is `OutcomesView`'s (read through `data`), an answer goes through `OutcomesView::send_effect`. The
-//! recommended one-tap, batch apply and Undo are gated off (`data::Gates::SHIPPED`): the row has the slot, nothing
-//! fakes them until approvals-concept A1/A4 exist.
+//! The data is `OutcomesView`'s (read through `data`), an answer goes through `OutcomesView::send_effect`. A T1 row
+//! the server offers one-tap on has a button and the A key (`one_tap` below holds the rules); batch apply and Undo are
+//! gated off (`data::Gates::SHIPPED`).
 
 pub mod card;
 pub mod data;
@@ -18,22 +18,29 @@ pub mod shot;
 mod tests;
 pub mod welcome;
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use gpui::{
-    AnyElement, AnyView, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
-    ScrollHandle, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, prelude::*,
-    px,
+    AnyElement, AnyView, App, Bounds, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels,
+    Render, ScrollHandle, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Window, canvas, div, prelude::*, px,
 };
 
 use super::kit::{self, ButtonKind, Status};
 use super::tokens::{self as t, hsla};
 use crate::approvals::Popup;
-use crate::live::ARM_MS;
+use crate::live::{ARM_MS, local_offset_min};
 use crate::superagent::outcomes::OutcomesView;
 use crate::superagent::outcomes::kind_picker::{ROWS, refusal};
-use crate::superagent::outcomes::model::Screen;
+use crate::superagent::outcomes::model::{Effect, Screen, Tap};
 use crate::widgets::chrome::OnClick;
 use data::{Gates, Model, Target};
+
+/// How long "Snooze" puts a row off (never past its expiry).
+const SNOOZE_MS: i64 = 3_600_000;
 
 /// A row was opened: the shell shows the frame.
 pub enum HomeEvent {
@@ -70,6 +77,21 @@ pub struct HomeView {
     /// The row Alt+A went to last.
     alt_a: Option<String>,
     gates: Gates,
+    /// One-tap rows on screen, by `tap_id`: where each is and since when. A click counts only on a row that
+    /// has stood there for `ARM_MS`.
+    armed: HashMap<String, (usize, i64)>,
+    /// The one-tap row under the keyboard cursor and since when (the A key's own delay).
+    cursor_on: Option<(String, i64)>,
+    /// Where each row (by its place in `Model::flat`) was painted in this frame.
+    placed: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    /// The row to scroll into view when it is next painted.
+    reveal: Rc<Cell<Option<usize>>>,
+    /// Set on the first draw (it needs the window).
+    activation: Option<Subscription>,
+    /// A one-tap was sent from here: its reply is shown under the rows.
+    tapped: bool,
+    /// Decision id -> snoozed until (ms); `None` until read from `desktop-state.json`.
+    snoozed: Option<HashMap<String, i64>>,
     /// The Super-Agent conversation (phase B3); the lead sets it.
     conversation: Option<AnyView>,
     /// Rows of that conversation: with none and nothing else, the home is the welcome page.
@@ -85,6 +107,7 @@ pub enum Act {
     Open,
     Retry,
     Kind(usize),
+    OneTap,
 }
 
 pub fn act(key: &str, error: bool, empty: bool) -> Option<Act> {
@@ -92,6 +115,7 @@ pub fn act(key: &str, error: bool, empty: bool) -> Option<Act> {
         "j" | "down" => Some(Act::Down),
         "k" | "up" => Some(Act::Up),
         "enter" => Some(Act::Open),
+        "a" => Some(Act::OneTap),
         "r" if error => Some(Act::Retry),
         "1" | "2" | "3" if empty => Some(Act::Kind(key.parse::<usize>().unwrap_or(1) - 1)),
         _ => None,
@@ -112,6 +136,13 @@ impl HomeView {
             show_answered: false,
             alt_a: None,
             gates: Gates::SHIPPED,
+            armed: HashMap::new(),
+            cursor_on: None,
+            placed: Rc::default(),
+            reveal: Rc::default(),
+            activation: None,
+            tapped: false,
+            snoozed: None,
             conversation: None,
             chat_rows: 0,
             welcome: welcome::Welcome::new(cx),
@@ -135,6 +166,9 @@ impl HomeView {
 
     /// The home was shown: the keys come here.
     pub fn shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // what was on screen before does not count: one-tap waits again
+        self.armed.clear();
+        self.cursor_on = None;
         window.focus(&self.focus, cx);
     }
 
@@ -143,7 +177,171 @@ impl HomeView {
     }
 
     pub(crate) fn model(&self, cx: &App) -> Model {
-        data::model(self.outcomes.read(cx))
+        let o = self.outcomes.read(cx);
+        let mut m = data::model(o);
+        if let Some(s) = &self.snoozed {
+            data::snooze(&mut m, s, data::now(o), local_offset_min());
+        }
+        m
+    }
+
+    // ------------------------------------------------------------------------------------------ one-tap
+
+    /// Something else is pending (a card, a dialog or popover, a chat's question, an answer in flight): no
+    /// one-tap is drawn or taken.
+    fn tap_blocked(&self, cx: &App) -> bool {
+        let o = self.outcomes.read(cx);
+        self.open.is_some()
+            || self.welcome.menu
+            || o.state.screen != Screen::Ready
+            || o.state.picker.is_some()
+            || o.state.guide.is_some()
+            || o.state.ask.sending
+            || o.chat_ask_waiting()
+    }
+
+    /// The row is drawn: not folded behind "Show N more".
+    fn unfolded(&self, i: usize) -> bool {
+        self.show_all || i < FIRST
+    }
+
+    /// The whole row is inside the scrolled column: what the keyboard answers can be seen.
+    fn in_view(&self, i: usize) -> bool {
+        let view = self.scroll.bounds();
+        self.placed
+            .borrow()
+            .get(&i)
+            .is_some_and(|b| b.top() >= view.top() && b.bottom() <= view.bottom())
+    }
+
+    /// Row `i` with its painted place recorded; the row to reveal is scrolled into view.
+    pub(super) fn place(&self, i: usize, row: AnyElement, cx: &Context<Self>) -> AnyElement {
+        let (placed, reveal) = (self.placed.clone(), self.reveal.clone());
+        let (scroll, home) = (self.scroll.clone(), cx.entity_id());
+        let probe = canvas(
+            move |b, _, cx: &mut App| {
+                placed.borrow_mut().insert(i, b);
+                if reveal.get() != Some(i) {
+                    return;
+                }
+                reveal.set(None);
+                let view = scroll.bounds();
+                // too high, or too tall to fit: its top comes to the top; too low: its end to the end
+                let by = if b.top() < view.top() || b.size.height > view.size.height {
+                    view.top() - b.top()
+                } else if b.bottom() > view.bottom() {
+                    view.bottom() - b.bottom()
+                } else {
+                    return;
+                };
+                let mut at = scroll.offset();
+                at.y += by;
+                scroll.set_offset(at);
+                // this frame is laid out already: draw the next one
+                cx.defer(move |cx| cx.notify(home));
+            },
+            |_, _, _, _| {},
+        );
+        div()
+            .flex()
+            .flex_col()
+            .child(row)
+            .child(probe.absolute().inset_0())
+            .into_any_element()
+    }
+
+    /// Per frame: when each one-tap row got where it is, and when the cursor got onto one. `keys`: the home
+    /// holds the keyboard.
+    fn arm(&mut self, keys: bool, cx: &mut Context<Self>) {
+        if self.tap_blocked(cx) {
+            self.armed.clear();
+            self.cursor_on = None;
+            return;
+        }
+        let now = self.now(cx);
+        let mut seen = HashMap::new();
+        let mut cursor = None;
+        for (i, r) in self.model(cx).needs.iter().enumerate() {
+            let Some(t) = r.one_tap(self.gates).filter(|_| self.unfolded(i)) else {
+                continue;
+            };
+            let id = tap_id(t);
+            if self.cursor == Some(i) && keys {
+                cursor = Some(match self.cursor_on.take() {
+                    Some((was, since)) if was == id => (was, since),
+                    _ => (id.clone(), now),
+                });
+            }
+            let since = self
+                .armed
+                .get(&id)
+                .filter(|a| a.0 == i)
+                .map_or(now, |a| a.1);
+            seen.insert(id, (i, since));
+        }
+        self.armed = seen;
+        self.cursor_on = cursor;
+    }
+
+    /// Sends the one-tap answer of row `id` (a real click, or A: `key`). Everything is checked against the
+    /// rows as they are now; the row must have been in place (the cursor on it, for A) for `ARM_MS`, so an
+    /// answer never lands on a row that has just moved under the pointer or the cursor. `false`: not taken.
+    pub(crate) fn one_tap(&mut self, id: &str, key: bool, cx: &mut Context<Self>) -> bool {
+        if self.tap_blocked(cx) {
+            return false;
+        }
+        let now = self.now(cx);
+        let m = self.model(cx);
+        let found = m.needs.iter().enumerate().find_map(|(i, r)| {
+            let t = r.one_tap(self.gates)?;
+            (tap_id(t) == id).then(|| (i, t.clone()))
+        });
+        let Some((i, tap)) = found.filter(|(i, _)| self.unfolded(*i)) else {
+            return false;
+        };
+        let since = if key {
+            self.cursor_on
+                .as_ref()
+                .filter(|c| c.0 == id && self.cursor == Some(i))
+                .map(|c| c.1)
+        } else {
+            self.armed.get(id).filter(|a| a.0 == i).map(|a| a.1)
+        };
+        if since.is_none_or(|s| now < s + ARM_MS) || (key && !self.in_view(i)) {
+            return false;
+        }
+        self.armed.clear();
+        self.cursor_on = None;
+        self.tapped = true;
+        self.outcomes
+            .update(cx, |o, cx| data::answer(o, Effect::OneTap(tap), cx));
+        cx.notify();
+        true
+    }
+
+    /// "Snooze 1 h" of the open card: the row goes to the end of its tier group, still counted, until then or
+    /// its expiry.
+    pub(crate) fn snooze(&mut self, cx: &mut Context<Self>) {
+        let now = self.now(cx);
+        let Some(id) = self.open.as_ref().and_then(|o| o.decision.clone()) else {
+            return;
+        };
+        let m = self.model(cx);
+        let expires = m
+            .needs
+            .iter()
+            .find(|r| r.decision.as_ref() == Some(&id))
+            .and_then(|r| r.expires_ms);
+        let until = expires.map_or(now + SNOOZE_MS, |x| x.min(now + SNOOZE_MS));
+        let all = self.snoozed.get_or_insert_default();
+        all.insert(id, until);
+        all.retain(|d, t| *t > now && m.needs.iter().any(|r| r.decision.as_ref() == Some(d)));
+        if let Some(home) = &self.welcome.home {
+            // a lost write only shows the row again
+            let _ = crate::last_session::save_snoozed(home, all);
+        }
+        self.open = None;
+        cx.notify();
     }
 
     // ------------------------------------------------------------------------------------------ actions
@@ -155,6 +353,7 @@ impl HomeView {
 
     fn review_decision(&mut self, key: &str, decision: Option<String>, cx: &mut Context<Self>) {
         let now = self.now(cx);
+        self.tapped = false;
         self.open = Some(Open {
             outcome: key.into(),
             decision,
@@ -180,7 +379,9 @@ impl HomeView {
         };
         self.alt_a = Some(keys[i].clone());
         self.cursor = Some(i);
+        self.reveal.set(Some(i));
         self.activate(Target::Need(i), cx);
+        cx.notify();
     }
 
     fn activate(&mut self, at: Target, cx: &mut Context<Self>) {
@@ -237,6 +438,7 @@ impl HomeView {
             (Some(c), true) => (c + 1).min(n - 1),
             (Some(c), false) => c.saturating_sub(1),
         });
+        self.reveal.set(self.cursor);
         cx.notify();
     }
 
@@ -333,6 +535,10 @@ impl HomeView {
                 }
             }
             Some(Act::Retry) => self.retry(cx),
+            Some(Act::OneTap) => {
+                let id = self.cursor_on.as_ref().map(|c| c.0.clone());
+                return !ev.is_held && id.is_some_and(|id| self.one_tap(&id, true, cx));
+            }
             Some(Act::Kind(i)) => self.kind(i, cx),
             Some(Act::Open) | None => return false,
         }
@@ -454,6 +660,11 @@ impl Focusable for HomeView {
     }
 }
 
+/// A one-tap row as the person saw it: another revision or brief is another row.
+pub(super) fn tap_id(t: &Tap) -> String {
+    format!("{}@{}:{}", t.decision, t.revision, t.brief_sha256)
+}
+
 /// A section: the header (title, count) over its rows.
 pub(in crate::superagent) fn section(
     id: &'static str,
@@ -561,7 +772,21 @@ pub fn render(
     window: &mut Window,
     cx: &mut Context<HomeView>,
 ) -> AnyElement {
+    if home.activation.is_none() {
+        // the window came or went: what was on screen before does not count, one-tap waits again
+        home.activation = Some(cx.observe_window_activation(window, |v, _, cx| {
+            v.armed.clear();
+            v.cursor_on = None;
+            cx.notify();
+        }));
+    }
+    home.placed.borrow_mut().clear();
     home.sync(cx);
+    if home.snoozed.is_none() {
+        let dir = home.welcome.home.as_deref();
+        home.snoozed = dir.map(crate::last_session::load_snoozed);
+    }
+    home.arm(home.focus.is_focused(window), cx);
     let m = home.model(cx);
     let welcome = m.is_empty() && home.chat_rows == 0;
     let (conversation_below, conversation) = if welcome {
