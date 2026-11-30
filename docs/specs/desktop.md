@@ -587,7 +587,8 @@ and a click on the backdrop close it. It is a centred panel over the TUI view (n
 Memory, Execution, Browser, Super Agent, Sessions & peers, Interface, Appearance, Instructions & skills, Advanced; `nav.rs`;
 the list is one focus stop, Up/Down or Cmd/Ctrl+`[` `]` step through it); Notifications appears with its settings. A search shows
 the matching rows and editors of every section. Advanced has "Open settings.json" / "Open synt.json" (a missing file is started
-empty) and "Reveal folder" (optional; the files are read again when the window is focused), the doctor checks with "Run again",
+empty) and "Reveal folder" (optional; the files are read again when the window is focused; "Open" is only for plain,
+non-executable `.md` / `.json` files that are not links, else the file is revealed), the doctor checks with "Run again",
 and the WSL rows. Each row shows the value, where it comes from
 (default / user / project / local / flag / managed), its default, a reset link (removes the key from the USER file), the validation
 error of a refused edit, and when it applies: `applies now` (panels, thinking, verbose rows, motion, opacity, blur), `applies to the next

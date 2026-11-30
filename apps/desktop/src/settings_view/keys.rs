@@ -733,12 +733,15 @@ impl SettingsView {
                         },
                         false,
                     )
+                    .debug_selector(|| "key-mode".to_string())
                     .on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
                         let (use_ref, saved) = (this.keys.use_ref, this.keys.saved.take());
+                        let headers = std::mem::take(&mut this.keys.saved_headers);
                         this.keys.reset_custom(w, cx);
                         this.keys.use_ref = !use_ref;
-                        // back from the reference field, the saved key is still there
+                        // back from the reference field, the saved key and headers are still there
                         this.keys.saved = saved;
+                        this.keys.saved_headers = headers;
                         this.prov_in[2].update(cx, |s, cx| s.set_value("", w, cx));
                         cx.notify();
                     })),

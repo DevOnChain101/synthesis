@@ -63,20 +63,8 @@ pub fn import_key(
     (p.edit)(&mut root).map_err(|e| failed(e.to_string()))?;
     let value = match p.source {
         Source::AuthJson(v, _) => v,
-        Source::Ref(r) => {
-            let got = substitute_string(
-                &r.render(),
-                &SubstCtx {
-                    env: ctx.env,
-                    base_dir: ctx.home,
-                    user_home: ctx.user_home,
-                    allow_file: true,
-                },
-            );
-            SecretText::new(got.value.ok_or_else(|| {
-                failed(got.warning.unwrap_or_else(|| "the source is empty".into()))
-            })?)
-        }
+        Source::Ref(Ref::File(_, real)) => read_planned(&real, ctx).map_err(failed)?,
+        Source::Ref(r) => substituted(&r.render(), ctx).map_err(failed)?,
     };
     let name = api_key_name(id);
     let backend = secrets.set(&name, &value, &p.bind, allow_file)?;
@@ -115,6 +103,38 @@ fn plan(ctx: &Ctx<'_>, id: &str) -> Option<Result<Planned, String>> {
     Some(source.and_then(|source| finish(ctx, id, e, builtin, source)))
 }
 
+const OTHER_PRODUCTS: [&str; 4] = ["ANTHROPIC_", "OPENAI_", "CLAUDE_", "CODEX_"];
+
+/// The content of the file the plan named (`real`, resolved), under the loader's checks. A path
+/// that now resolves elsewhere, before or after the read, is refused.
+fn read_planned(real: &str, ctx: &Ctx<'_>) -> Result<SecretText, String> {
+    let same = || std::fs::canonicalize(real).is_ok_and(|now| now.to_string_lossy() == real);
+    let changed = || "the file changed since it was shown; nothing was saved".to_string();
+    if !same() {
+        return Err(changed());
+    }
+    let got = substituted(&format!("{{file:{real}}}"), ctx)?;
+    if !same() {
+        return Err(changed());
+    }
+    Ok(got)
+}
+
+fn substituted(reference: &str, ctx: &Ctx<'_>) -> Result<SecretText, String> {
+    let got = substitute_string(
+        reference,
+        &SubstCtx {
+            env: ctx.env,
+            base_dir: ctx.home,
+            user_home: ctx.user_home,
+            allow_file: true,
+        },
+    );
+    got.value
+        .map(SecretText::new)
+        .ok_or_else(|| got.warning.unwrap_or_else(|| "the source is empty".into()))
+}
+
 /// The reference of the entry, held to the rules of the form. The vendor's own variables may feed
 /// the vendor's own provider.
 fn source_ref(s: &str, builtin: bool, ctx: &Ctx<'_>) -> Result<Ref, String> {
@@ -124,6 +144,10 @@ fn source_ref(s: &str, builtin: bool, ctx: &Ctx<'_>) -> Result<Ref, String> {
         _ => parse_ref(s, ctx)?,
     };
     match &r {
+        // another product's variable is never taken over (ADR-011: only SYNT_* and one's own)
+        Ref::Env(n) if OTHER_PRODUCTS.iter().any(|p| n.starts_with(p)) => Err(format!(
+            "{{env:{n}}} belongs to another product and is not imported; paste a key made for Synthesis instead"
+        )),
         Ref::Env(n) if ctx.env.get_nonempty(n).is_none() => Err(format!(
             "{{env:{n}}} is not set in the app's environment; paste the key instead"
         )),
@@ -387,5 +411,57 @@ mod tests {
         ));
         assert_eq!(file(&h)["providers"]["gw"]["apiKey"], "{env:SYNT_GW}");
         assert_eq!(import_key(&c, &s, "gw", &hash, true), Ok(Backend::File));
+    }
+
+    #[test]
+    fn another_products_variable_is_not_imported() {
+        let names = [
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "CLAUDE_CODE_KEY",
+            "CODEX_API_KEY",
+        ];
+        let (_t, h, u, env) = setup(&names.map(|n| (n, KEY)));
+        let c = Ctx {
+            home: &h,
+            user_home: &u,
+            env: &env,
+        };
+        let s = mem(&h);
+        for n in names {
+            write(
+                &h,
+                "synt.json",
+                json!({"$schema": SCHEMA_V1, "providers": {"acme": {"type": "openai",
+                    "baseURL": "https://x.example/v1", "apiKey": format!("{{env:{n}}}")}}}),
+            );
+            let e = import_plan(&c, "acme").unwrap().unwrap_err();
+            assert!(
+                e.contains("another product") && !e.contains(KEY),
+                "{n}: {e}"
+            );
+            assert!(import_key(&c, &s, "acme", "x", true).is_err());
+        }
+        assert!(s.entries().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_read_refuses_a_planned_file_that_became_a_link() {
+        let (_t, h, u, env) = setup(&[]);
+        std::fs::create_dir_all(h.join("keys")).unwrap();
+        let (planned, other) = (h.join("keys/acme"), h.join("keys/other"));
+        std::fs::write(&planned, KEY).unwrap();
+        std::fs::write(&other, "fake-other-content-000000").unwrap();
+        let c = Ctx {
+            home: &h,
+            user_home: &u,
+            env: &env,
+        };
+        let real = planned.to_string_lossy().into_owned();
+        assert_eq!(read_planned(&real, &c).unwrap().expose(), KEY);
+        std::fs::remove_file(&planned).unwrap();
+        std::os::unix::fs::symlink(&other, &planned).unwrap();
+        assert!(read_planned(&real, &c).unwrap_err().contains("changed"));
     }
 }

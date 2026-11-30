@@ -147,7 +147,8 @@ pub fn set_secret(
     if !BUILTIN_IDS.contains(&id) {
         for other in saved_names(&parse_form(d, ctx).map_err(SetError::Failed)?) {
             if other != name {
-                check_saved(ctx.home, &other, bind).map_err(SetError::Failed)?;
+                check_saved(ctx.home, &other, bind)
+                    .map_err(|_| SetError::Failed(remove_first(&other)))?;
             }
         }
     }
@@ -262,6 +263,21 @@ fn builtin_editor(id: String, d: &Draft) -> Result<Editor, String> {
         entry.insert("apiKey".into(), json!(reference(&name)));
         validate_versioned_config(root, "synt.json").map_err(|e| no(&e.to_string()))
     }))
+}
+
+/// Why nothing is saved while another saved value of the provider belongs to another address (or is
+/// missing): that one has to be removed first.
+fn remove_first(name: &str) -> String {
+    let (what, button) = match name.split_once("/header/") {
+        Some((_, h)) => (
+            format!("the saved value of header {}", san(h)),
+            "Delete value",
+        ),
+        None => ("the saved API key".into(), "Delete key"),
+    };
+    format!(
+        "A saved value is only sent to the address it was saved for: remove {what} first ({button}), save, then enter it again."
+    )
 }
 
 /// The saved key `name` exists and was saved for `bind` (the index only: no value is read).
@@ -1088,7 +1104,12 @@ pub fn save(ctx: &Ctx<'_>, d: &Draft, editing: bool) -> Result<(), String> {
     if !saved.is_empty() {
         let bind = binding_of(id, d.protocol, &d.base_url)?;
         for name in saved {
-            check_saved(ctx.home, &name, &bind)?;
+            check_saved(ctx.home, &name, &bind).map_err(|e| {
+                // a header value saved for the old address can only be removed and entered again
+                let stale =
+                    name != api_key_name(id) && Secrets::open(ctx.home).entry(&name).is_some();
+                if stale { remove_first(&name) } else { e }
+            })?;
         }
     }
     synthesis_settings::edit_json_atomic(&path_of(ctx.home), "synt.json", edit)
@@ -2172,5 +2193,55 @@ mod tests {
         save(&c, &f, true).unwrap();
         remove_with_key(&h, &s, "acme").unwrap();
         assert!(s.entries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn after_an_address_change_the_error_says_to_remove_the_other_value_first() {
+        let t = tempfile::tempdir().unwrap();
+        let (h, u) = dirs(&t);
+        let env = Env::default();
+        let c = Ctx {
+            home: &h,
+            user_home: &u,
+            env: &env,
+        };
+        let s = Secrets::with_store(&h, Err("none".into()));
+        let (key, header) = (api_key_name("acme"), header_name("acme", "X-Gate"));
+        let at = |url: &str| binding_of("acme", Protocol::OpenAi, url).unwrap();
+        let old = at("https://llm.example.com/v1");
+        let value = SecretText::new("fake-value-0000000000");
+        let mut f = d("acme");
+        f.api_key = reference(&key);
+        set_secret(&c, &s, &f, false, &key, &value, &old, true).unwrap();
+        save(&c, &f, false).unwrap();
+        f.headers = format!("X-Gate: {}", reference(&header));
+        set_secret(&c, &s, &f, true, &header, &value, &old, true).unwrap();
+        save(&c, &f, true).unwrap();
+        f.base_url = "https://else.example.com/v1".into();
+        let new = at(&f.base_url);
+        for (name, other, button) in [
+            (&key, "header X-Gate", "Delete value"),
+            (&header, "the saved API key", "Delete key"),
+        ] {
+            let Err(SetError::Failed(why)) = set_secret(&c, &s, &f, true, name, &value, &new, true)
+            else {
+                panic!("{name}: saved");
+            };
+            assert!(why.contains(other) && why.contains(button), "{why}");
+        }
+        // nothing was replaced
+        assert!(s.read(&key, &old).is_ok() && s.read(&header, &old).is_ok());
+        // a value too short to be masked is not saved
+        let short = SecretText::new("abc1234");
+        f.base_url = "https://llm.example.com/v1".into();
+        let Err(SetError::Failed(why)) = set_secret(&c, &s, &f, true, &key, &short, &old, true)
+        else {
+            panic!("a short value was saved");
+        };
+        assert!(
+            why.contains("shorter than 8") && !why.contains("abc1234"),
+            "{why}"
+        );
+        assert_eq!(s.read(&key, &old).unwrap().0.expose(), value.expose());
     }
 }

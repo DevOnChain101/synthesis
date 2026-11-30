@@ -20,7 +20,9 @@ use synthesis_config::{
     saved_ref,
 };
 use synthesis_settings::load_settings_with_managed;
-use synthesis_settings_ui::{Edit, Field, Kind, Origin, Section, SetError, SettingsStore};
+use synthesis_settings_ui::{
+    Edit, Field, Kind, Origin, Section, SetError, SettingsStore, merge_price,
+};
 
 /// The Super Agent switch (`synthesis-settings-ui` schema). Written only by the person, after the disclosure.
 pub const ORCHESTRATOR: &str = "synt.orchestrator.enabled";
@@ -530,6 +532,23 @@ pub fn show_value(v: &Value) -> String {
         Value::Array(a) => format!("{} entries", a.len()),
         v => v.to_string(),
     }
+}
+
+/// Whether `path` may be handed to the system's "open": a regular file itself (never a link, which
+/// a repository can point anywhere), a Markdown or JSON name, and not executable (macOS `open` runs
+/// an executable in Terminal). Anything else is only shown in the file manager.
+pub fn openable(path: &std::path::Path) -> bool {
+    let Ok(m) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    if std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0 {
+        return false;
+    }
+    let text = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("json"));
+    m.file_type().is_file() && text
 }
 
 pub fn origin_label(o: Origin) -> &'static str {
@@ -1100,7 +1119,11 @@ impl Model {
             );
             return Outcome::Rejected;
         }
-        let r = self.store.set_confirmed(&p.key, p.value);
+        let r = if p.key == PRICING {
+            self.store.set_price_confirmed(&p.value)
+        } else {
+            self.store.set_confirmed(&p.key, p.value)
+        };
         self.done(&p.key, r)
     }
 
@@ -1354,39 +1377,34 @@ impl Model {
     /// Adds or changes the row of `model` (`None`: removes it); the write asks first. `prices`
     /// as typed, in the order of [`PRICE_KEYS`].
     pub fn set_price(&mut self, model: &str, prices: Option<[String; 4]>) -> Outcome {
-        let mut table = self.prices();
-        let model = model.trim();
-        match prices {
-            None => {
-                table.shift_remove(model);
-            }
-            Some(typed) => {
-                // the long-context fields of a row written by hand stay
-                let mut row = table
-                    .get(model)
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
-                for (key, text) in PRICE_KEYS.iter().zip(typed) {
+        let fields = prices.map(|typed| {
+            PRICE_KEYS
+                .iter()
+                .zip(typed)
+                .map(|(key, text)| {
                     let text = text.trim();
-                    if text.is_empty() {
-                        row.shift_remove(*key);
+                    // not a number: the schema's own message names the field
+                    let v = text.parse::<f64>().ok().filter(|n| n.is_finite());
+                    let v = if text.is_empty() {
+                        Value::Null
                     } else {
-                        // not a number: the schema's own message names the field
-                        let v = text.parse::<f64>().ok().filter(|n| n.is_finite());
-                        row.insert((*key).into(), v.map_or(json!(text), |n| json!(n)));
-                    }
-                }
-                table.insert(model.into(), Value::Object(row));
-            }
-        }
-        let table = Value::Object(table);
+                        v.map_or(json!(text), |n| json!(n))
+                    };
+                    ((*key).to_string(), v)
+                })
+                .collect::<serde_json::Map<_, _>>()
+        });
+        // one row's change: it is applied to the file as it is when the person confirms
+        let change = json!({"model": model.trim(), "row": fields});
         // checked before the question: a confirmation is not asked for a row that cannot be saved
-        if let Err(why) = synthesis_settings_ui::validate_kind(Kind::Prices, &table) {
+        let mut table = self.prices();
+        merge_price(&mut table, &change);
+        if let Err(why) = synthesis_settings_ui::validate_kind(Kind::Prices, &Value::Object(table))
+        {
             self.errors.insert(PRICING.into(), why);
             return Outcome::Rejected;
         }
-        self.change(PRICING, Change::Json(table))
+        self.change(PRICING, Change::Json(change))
     }
 
     /// Reads every file again: they may have been edited outside the app.

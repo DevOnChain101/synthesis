@@ -636,6 +636,30 @@ pub fn validate_kind(kind: Kind, v: &Value) -> Result<(), String> {
     }
 }
 
+/// Applies a change of one price row, `{"model": name, "row": null | {field: value | null}}`, to
+/// `table`: a `null` row removes it, a `null` field removes that field, and the fields not named
+/// (the long-context ones written by hand) stay.
+pub fn merge_price(table: &mut serde_json::Map<String, Value>, change: &Value) {
+    let model = change["model"].as_str().unwrap_or_default();
+    let Some(fields) = change["row"].as_object() else {
+        table.shift_remove(model);
+        return;
+    };
+    let mut row = table
+        .get(model)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for (k, v) in fields {
+        if v.is_null() {
+            row.shift_remove(k);
+        } else {
+            row.insert(k.clone(), v.clone());
+        }
+    }
+    table.insert(model.into(), Value::Object(row));
+}
+
 /// The rows the engine can use: it ignores a row with a wrong number, so none is written.
 fn validate_prices(v: &Value) -> Result<(), String> {
     let rows = v.as_object().ok_or("must be a table of prices by model")?;

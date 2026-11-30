@@ -1610,13 +1610,22 @@ impl SettingsView {
                 ));
             if *there {
                 let (open, show) = (p.clone(), p.clone());
-                row = row
-                    .child(btn(format!("agents-open-{i}"), "Open", false).on_click(
-                        cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_with_system(&open)),
-                    ))
-                    .child(btn(format!("agents-reveal-{i}"), "Reveal", false).on_click(
-                        cx.listener(move |_, _: &ClickEvent, _, cx| cx.reveal_path(&show)),
-                    ));
+                if model::openable(p) {
+                    row = row.child(
+                        btn(format!("agents-open-{i}"), "Open", false)
+                            .debug_selector(move || format!("agents-open-{i}"))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.open_file(&open, cx)
+                            })),
+                    );
+                }
+                row = row.child(
+                    btn(format!("agents-reveal-{i}"), "Reveal", false)
+                        .debug_selector(move || format!("agents-reveal-{i}"))
+                        .on_click(
+                            cx.listener(move |_, _: &ClickEvent, _, cx| cx.reveal_path(&show)),
+                        ),
+                );
             }
             out.push(row.into_any_element());
         }
@@ -1666,6 +1675,20 @@ impl SettingsView {
         out
     }
 
+    /// Opens a file in the person's editor, checked again at the click (it may have been replaced
+    /// since the row was drawn); anything else is only revealed.
+    fn open_file(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        if model::openable(path) {
+            cx.open_with_system(path);
+        } else {
+            cx.reveal_path(path);
+            self.notice = Some(
+                "Not opened: it is a link, executable or not a plain file. It is shown in the file manager instead.".into(),
+            );
+        }
+        cx.notify();
+    }
+
     /// The optional way out to the files themselves; nothing needs it.
     fn files_block(&self, m: &Model, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let open = |name: &'static str| {
@@ -1676,7 +1699,7 @@ impl SettingsView {
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let Some(m) = &this.model else { return };
                     match m.ensure_file(name) {
-                        Ok(p) => cx.open_with_system(&p),
+                        Ok(p) => this.open_file(&p, cx),
                         Err(e) => this.notice = Some(format!("{name} cannot be opened: {e}")),
                     }
                     cx.notify();
@@ -4021,5 +4044,100 @@ mod tests {
         v.run_until_parked();
         assert!(secrets.entries().unwrap().is_empty() && !file().contains("X-Gate"));
         ent.read_with(v, |s, _| assert!(s.keys.saved_headers.is_empty()));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_linked_or_executable_instruction_file_is_only_revealed(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::apply(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let c = cfg(dir.path());
+        let ws = c.cwd.clone();
+        let tool = ws.join("run.command");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // the project's file is a link to a program; the .synt one is plain
+        std::os::unix::fs::symlink(&tool, ws.join("AGENTS.md")).unwrap();
+        std::fs::create_dir_all(ws.join(".synt")).unwrap();
+        let plain = ws.join(".synt/AGENTS.md");
+        std::fs::write(&plain, "rules").unwrap();
+        assert!(model::openable(&plain));
+        assert!(!model::openable(&ws.join("AGENTS.md")) && !model::openable(&tool));
+        let (ent, v) = cx.add_window_view(|window, cx| SettingsView::new(window, cx, Ok(c), 0.));
+        v.simulate_resize(size(px(1000.), px(900.)));
+        click(v, "nav-Instructions");
+        v.run_until_parked();
+        // rows: the home file (missing), the project's, the .synt one
+        assert!(v.debug_bounds("agents-reveal-1").is_some());
+        assert!(v.debug_bounds("agents-open-1").is_none(), "a link");
+        assert!(v.debug_bounds("agents-open-2").is_some());
+        // swapped after the row was drawn: the click checks again and opens nothing
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!model::openable(&plain));
+        std::fs::remove_file(&plain).unwrap();
+        std::os::unix::fs::symlink(&tool, &plain).unwrap();
+        assert!(!model::openable(&plain));
+        let _ = ent;
+    }
+
+    #[gpui::test]
+    fn switching_the_key_field_twice_keeps_the_saved_header(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::apply(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let c = cfg(dir.path());
+        let home = c.home.clone();
+        let (ent, v) = cx.add_window_view(|window, cx| SettingsView::new(window, cx, Ok(c), 0.));
+        v.simulate_resize(size(px(1000.), px(900.)));
+        let secrets = synthesis_config::secrets::Secrets::with_store(&home, Err("test".into()));
+        v.update(|w, cx| {
+            ent.update(cx, |s, cx| {
+                s.model.as_mut().unwrap().use_secrets(secrets.clone());
+                s.prov_in[0].update(cx, |st, cx| st.set_value("gate", w, cx));
+                s.prov_in[1].update(cx, |st, cx| {
+                    st.set_value("https://gw.example.com/v1", w, cx)
+                });
+                s.prov_header_name
+                    .update(cx, |st, cx| st.set_value("X-Gate", w, cx));
+                s.keys
+                    .input(super::keys::Slot::Header)
+                    .update(cx, |st, cx| st.set_value("fake-gate-value-000000", w, cx));
+                s.prov_save(w, cx);
+            })
+        });
+        v.run_until_parked();
+        click(v, "key-consent-yes");
+        v.run_until_parked();
+        v.update(|w, cx| ent.update(cx, |s, cx| s.prov_edit("gate", w, cx)));
+        v.run_until_parked();
+        for _ in 0..2 {
+            let (at, area) = (b(v, "key-mode"), b(v, "settings-scroll"));
+            let off = area.center().y - at.center().y;
+            v.update(|_, cx| {
+                ent.update(cx, |s, cx| {
+                    let now = s.scroll.offset();
+                    s.scroll.set_offset(gpui::point(now.x, now.y + off));
+                    cx.notify();
+                })
+            });
+            v.run_until_parked();
+            click(v, "key-mode");
+            v.run_until_parked();
+        }
+        ent.read_with(v, |s, _| assert_eq!(s.keys.saved_headers, ["X-Gate"]));
+        v.update(|w, cx| ent.update(cx, |s, cx| s.prov_save(w, cx)));
+        v.run_until_parked();
+        assert_eq!(ent.read_with(v, |s, _| s.prov_error.clone()), None);
+        let file = std::fs::read_to_string(home.join("synt.json")).unwrap();
+        assert!(
+            file.contains("{secret:provider/gate/header/X-Gate}"),
+            "{file}"
+        );
     }
 }
