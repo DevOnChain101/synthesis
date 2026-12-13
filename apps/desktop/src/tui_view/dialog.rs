@@ -43,7 +43,10 @@ fn skin(border: gpui::Hsla) -> Skin {
         sel_border: hsla(t::ACCENT),
         row_radius: 6.,
         line: super::layout::LINE,
-        plan: |plan| TextView::markdown("plan", plan).into_any_element(),
+        plan: |plan| {
+            crate::widgets::mdsafe::guarded_component(TextView::markdown("plan", plan))
+                .into_any_element()
+        },
     }
 }
 

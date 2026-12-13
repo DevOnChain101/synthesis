@@ -511,7 +511,7 @@ fn the_model_chip_of_a_session_opens_the_picker_and_a_running_task_locks_the_mod
 
 // ------------------------------------------------------------------------------------------ popovers and asks
 
-fn always_dialog() -> Dialog {
+pub(crate) fn always_dialog() -> Dialog {
     Dialog {
         kind: DialogKind::Approval(crate::engine::AskApproval {
             id: "a1".into(),

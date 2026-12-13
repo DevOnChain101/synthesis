@@ -43,8 +43,10 @@ fn git_dir(dot_git: &Path) -> Option<PathBuf> {
     }
     let text = read_small(dot_git)?;
     let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
-    // a network share named by a file in a folder is never contacted
-    if target.starts_with("\\\\") || target.starts_with("//") {
+    // a network share named by a file in a folder is never contacted (Windows reads `\/host` as one too)
+    let sep = |c: Option<char>| matches!(c, Some('\\' | '/'));
+    let mut head = target.chars();
+    if sep(head.next()) && sep(head.next()) {
         return None;
     }
     let dir = dot_git.parent()?.join(target);
@@ -108,7 +110,12 @@ mod tests {
 
     #[test]
     fn a_network_gitdir_is_refused() {
-        for target in ["//host/share/repo", "\\\\host\\share\\repo"] {
+        for target in [
+            "//host/share/repo",
+            "\\\\host\\share\\repo",
+            "\\/host/share/repo",
+            "/\\host\\share\\repo",
+        ] {
             let t = tempfile::tempdir().unwrap();
             std::fs::write(t.path().join(".git"), format!("gitdir: {target}\n")).unwrap();
             assert_eq!(branch_of(t.path()), None, "{target}");

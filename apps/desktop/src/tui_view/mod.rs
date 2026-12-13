@@ -30,7 +30,7 @@ pub mod select;
 pub mod shot;
 pub mod snapshot;
 pub mod tabs;
-mod term_pane;
+pub(crate) mod term_pane;
 pub mod topo;
 
 use gpui::{

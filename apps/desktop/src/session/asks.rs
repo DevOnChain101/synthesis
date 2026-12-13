@@ -128,6 +128,9 @@ impl Asks {
         // person's engagement
         let safe_confirm = front.safe_default();
         match key {
+            // while the delay runs a dialog that just appeared takes no arrow meant for what was there
+            // before it (an arrow would engage it, and a later Enter answer the row it moved to)
+            "up" | "down" | "tab" if now < front.armed_until => {}
             "up" => live.move_sel(false),
             "down" => live.move_sel(true),
             "tab" => live.move_sel(!shift),
@@ -220,6 +223,21 @@ mod tests {
         assert!(a.ready(&l.dialogs[0]));
         press(&a, &mut l, "2");
         assert_eq!(l.dialogs.len(), 1);
+    }
+
+    #[test]
+    fn a_dialog_that_just_arrived_takes_no_arrow_while_its_delay_runs() {
+        let mut l = asking();
+        l.dialogs[0].armed_until = 400;
+        let a = Asks::default();
+        for k in ["down", "up", "tab"] {
+            press(&a, &mut l, k);
+        }
+        press(&a, &mut l, "enter");
+        let d = &l.dialogs[0];
+        assert_eq!((d.sel, d.engaged), (0, false));
+        a.key(&mut l, &Keystroke::parse("down").unwrap(), || None, 400);
+        assert_eq!((l.dialogs[0].sel, l.dialogs[0].engaged), (1, true));
     }
 
     #[test]

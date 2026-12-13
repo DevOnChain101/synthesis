@@ -1004,9 +1004,11 @@ impl TuiView {
                         .child(head(info).child(toggle).child(refresh))
                         .child(
                             div().p(px(14.)).text_color(text()).child(
-                                TextView::markdown(("fx-md", id), b.lines.join("\n"))
-                                    // selected text is copied by the view itself: none for a withheld file
-                                    .selectable(self.withheld().is_none()),
+                                crate::widgets::mdsafe::guarded_component(
+                                    TextView::markdown(("fx-md", id), b.lines.join("\n"))
+                                        // selected text is copied by the view itself: none for a withheld file
+                                        .selectable(self.withheld().is_none()),
+                                ),
                             ),
                         );
                 }

@@ -1260,3 +1260,129 @@ fn the_super_agent_imports_no_rendering_module_of_the_tui_view() {
     assert!(seen > 30, "{seen} files read");
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+/// An overlay of the view lies over a session frame that has an approval waiting: the keys are the overlay's.
+pub(super) mod covered {
+    use super::*;
+    use crate::superagent::outcomes::model::{Guide, Step};
+    use crate::tui_view::TuiView;
+
+    /// One hosted session in front, its window active.
+    pub(crate) fn hosted(
+        sa: &Entity<SuperAgentView>,
+        v: &mut VisualTestContext,
+        folder: &std::path::Path,
+    ) -> Entity<TuiView> {
+        sa.update_in(v, |s, w, cx| {
+            let id = "s1".to_string();
+            s.register_session(&id, folder);
+            s.host
+                .update(cx, |h, cx| h.open(&id, folder, w, cx))
+                .unwrap();
+            s.open(Frame::Session(id), cx);
+        });
+        v.update(|w, _| w.activate_window());
+        v.run_until_parked();
+        let view = sa.read_with(v, |s, cx| s.host.read(cx).views().remove(0));
+        assert_eq!(
+            view.read_with(v, |t, _| (t.shown, t.active)),
+            (true, true),
+            "the frame takes the keys"
+        );
+        view
+    }
+
+    /// An approval arrives, as the engine's pump delivers it; its delay is long over.
+    pub(crate) fn ask(view: &Entity<TuiView>, v: &mut VisualTestContext) {
+        view.update(v, |t, cx| {
+            let l = t.embed_live_mut().unwrap();
+            l.push_dialog(crate::superagent::chathost::tests::always_dialog(), 0);
+            cx.notify();
+        });
+        v.run_until_parked();
+    }
+
+    /// `(dialogs, selected, engaged)`.
+    pub(crate) fn asked(view: &Entity<TuiView>, v: &mut VisualTestContext) -> (usize, usize, bool) {
+        view.read_with(v, |t, _| {
+            let l = t.embed_live().unwrap();
+            let d = l.dialogs.first();
+            (
+                l.dialogs.len(),
+                d.map_or(0, |d| d.sel),
+                d.is_some_and(|d| d.engaged),
+            )
+        })
+    }
+
+    #[gpui::test]
+    fn the_kind_picker_over_an_approval_takes_the_keys_and_grants_nothing(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (f, cfg) = super::super::session::host::tests::fx(1);
+        let (sa, v) = open_live(cx, cfg);
+        let view = hosted(&sa, v, &f.base.join("f0"));
+        let c = if cfg!(target_os = "macos") {
+            "cmd-t"
+        } else {
+            "ctrl-t"
+        };
+        v.simulate_keystrokes(c);
+        v.run_until_parked();
+        assert!(v.debug_bounds("sa-kind-picker").is_some());
+        ask(&view, v);
+        v.simulate_keystrokes("down enter");
+        v.run_until_parked();
+        assert_eq!(asked(&view, v), (1, 0, false), "nothing reached the dialog");
+        assert_eq!(
+            view.read_with(v, |t, _| (t.shown, t.active)),
+            (false, false)
+        );
+        // closed: the frame is back and the dialog starts over, its delay running again
+        sa.update(v, |s, cx| {
+            s.outcomes.update(cx, |o, _| o.state.picker = None);
+            cx.notify();
+        });
+        v.run_until_parked();
+        assert_eq!(view.read_with(v, |t, _| (t.shown, t.active)), (true, true));
+        v.simulate_keystrokes("down enter");
+        v.run_until_parked();
+        assert_eq!(asked(&view, v), (1, 0, false), "keys in flight are ignored");
+        drop(view);
+        sa.update(v, |s, cx| s.close_tab(1, cx));
+        v.run_until_parked();
+        super::super::session::host::tests::wait_free(&f.home);
+    }
+
+    #[gpui::test]
+    fn the_enable_dialog_over_an_approval_takes_the_keys(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (f, cfg) = super::super::session::host::tests::fx(1);
+        let (sa, v) = open_live(cx, cfg);
+        let view = hosted(&sa, v, &f.base.join("f0"));
+        ask(&view, v);
+        sa.update(v, |s, cx| {
+            s.outcomes.update(cx, |o, cx| {
+                o.state.guide = Some(Guide {
+                    step: Step::Setting,
+                    focus: None,
+                    busy: false,
+                    error: None,
+                    seq: 0,
+                });
+                cx.notify();
+            });
+        });
+        v.run_until_parked();
+        v.simulate_keystrokes("down enter 2");
+        v.run_until_parked();
+        assert_eq!(asked(&view, v), (1, 0, false));
+        v.simulate_keystrokes("escape");
+        v.run_until_parked();
+        assert_eq!(asked(&view, v).0, 1, "Esc closed the overlay only");
+        assert_eq!(view.read_with(v, |t, _| (t.shown, t.active)), (true, true));
+        drop(view);
+        sa.update(v, |s, cx| s.close_tab(1, cx));
+        v.run_until_parked();
+        super::super::session::host::tests::wait_free(&f.home);
+    }
+}

@@ -161,7 +161,7 @@ fn run_bytes(cmd: &str, mode: alacritty_terminal::term::TermMode) -> Vec<u8> {
 /// is plain ASCII, one line, at most 200 characters, with no userinfo (`good.com@evil.com`) and a host of
 /// letters, digits, dots and hyphens only (no look-alike letters; an internationalised name must be
 /// written as punycode, which shows as `xn--`).
-fn link_ok(uri: &str) -> Option<(String, String)> {
+pub(crate) fn link_ok(uri: &str) -> Option<(String, String)> {
     let u = uri.trim();
     let rest = u
         .strip_prefix("https://")

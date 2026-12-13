@@ -1161,3 +1161,48 @@ fn an_ask_closes_the_picker_and_nothing_opens_over_it(cx: &mut TestAppContext) {
     v.run_until_parked();
     assert_eq!(r.chat.read_with(v, |c, _| c.asks.all().len()), 1);
 }
+
+#[gpui::test]
+fn the_ask_modal_over_a_session_approval_takes_the_keys(cx: &mut TestAppContext) {
+    use crate::superagent::session::host::{SessionHost, tests as host};
+    use crate::superagent::tests::covered;
+    cx.executor().allow_parking();
+    cx.update(gpui_component::init);
+    let (f, cfg) = host::fx(1);
+    let env = cfg.env.clone();
+    let ws = f.base.clone();
+    let (sa, v) = cx.add_window_view(|window, cx| {
+        let o = cx.new(crate::superagent::outcomes::OutcomesView::sample);
+        let host = cx.new(|cx| SessionHost::new(Some(cfg), window, cx));
+        let mut sa =
+            crate::superagent::SuperAgentView::new(o, host, Some((env, ws)), false, window, cx);
+        sa.shown(window, cx);
+        sa
+    });
+    v.simulate_resize(size(px(1400.), px(900.)));
+    v.run_until_parked();
+    let view = covered::hosted(&sa, v, &f.base.join("f0"));
+    let chat = sa.read_with(v, |s, _| s.chat.clone().unwrap());
+    chat.update(v, |c, cx| c.on_msg(UiMsg::Approval(Box::new(ask("a"))), cx));
+    v.run_until_parked();
+    assert!(v.debug_bounds("sa-ask-modal").is_some());
+    covered::ask(&view, v);
+    v.simulate_keystrokes("down enter 2 n");
+    v.run_until_parked();
+    assert_eq!(covered::asked(&view, v), (1, 0, false));
+    assert_eq!(chat.read_with(v, |c, _| c.waiting_asks().len()), 1);
+    assert!(
+        sa.read_with(v, |s, cx| !s.picker_open(cx)),
+        "keys are the modal's"
+    );
+    v.simulate_keystrokes("escape");
+    v.run_until_parked();
+    assert!(v.debug_bounds("sa-ask-modal").is_none());
+    assert_eq!(covered::asked(&view, v).0, 1);
+    assert_eq!(view.read_with(v, |t, _| (t.shown, t.active)), (true, true));
+    drop(view);
+    sa.update(v, |s, cx| s.close_tab(1, cx));
+    v.run_until_parked();
+    // an ask still queued is denied by the chat's Drop
+    host::wait_free(&f.home);
+}
