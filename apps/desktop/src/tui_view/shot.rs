@@ -786,9 +786,9 @@ pub fn render(a: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 t.term_script(&crate::term::unescape(&text), cx);
             }
             if untrusted && let Some(lu) = &mut t.live {
-                lu.live.ask_trust(
+                lu.ctl.live.ask_trust(
                     crate::live::now_ms(),
-                    lu.cfg.home.as_deref().map(std::path::Path::new),
+                    lu.ctl.cfg.home.as_deref().map(std::path::Path::new),
                 );
                 lu.dirty = true;
             }

@@ -240,9 +240,7 @@ impl TuiView {
 /// Ends a session nobody can take (a hand-over that found no host): closed through the usual off-thread path,
 /// never dropped with its engine open.
 pub(crate) fn close_live(mut lu: LiveUi) {
-    if let Some(e) = lu.live.engine.take() {
-        drop(super::close_off_thread(e));
-    }
+    lu.close();
 }
 
 /// Exchanges the sessions of two views (either may be empty: then it is a move). Neither session is dropped.
