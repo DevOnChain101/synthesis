@@ -1024,6 +1024,7 @@ impl TuiView {
                         div()
                             .py(px(6.))
                             .relative()
+                            .font_family(crate::brand::CODE_FONT)
                             .text_size(px(super::filesel::FONT_PX))
                             .child(
                                 gpui::canvas(

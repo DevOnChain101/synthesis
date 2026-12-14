@@ -13,9 +13,6 @@
   - Header cells: `TextViewStyle::with_centered_table_head()` / `centers_table_head()` (default off); in
     `render_table_rows` the header row (row 0) uses `ColumnumnAlign::Center` instead of the column alignment. Body cells,
     selection and copy (`to_markdown`) keep the markdown alignment.
-  - `CODE_FONT_RANGES` (`style.rs`, read in `CodeBlock::render`): a process-wide hook naming the ranges of a code
-    block's text set in another family. The app sets it to keep indentation and drawings in Fira Code (the app font,
-    Inter, is proportional; owner decision 2026-11-29).
 - Used by: `assistant_style` in `apps/desktop/src/tui_view/chat.rs` (`.with_strong(TEXT_STRONG).with_strong_weight(MEDIUM)`), so the TUI chat,
   run blocks and Super Agent markdown get it.
 - Wired in the root `Cargo.toml` by `[patch.crates-io] gpui-base = { path = "crates/gpui-base" }`; `exclude =

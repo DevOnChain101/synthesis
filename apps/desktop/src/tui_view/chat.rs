@@ -70,8 +70,8 @@ fn notices_only(rows: &[super::driver::Row], items: &[Item]) -> Option<Option<(b
 /// Left edge of what sits under a speaker's text: the row's 10px padding, the 34px avatar column, the 10px gap.
 pub(super) const INDENT: f32 = 54.;
 
-/// The terminal cells (7.5 px each) a tool card is shaped to in `avail` px. Cells are the card's unit
-/// (`synthesis_view::toolview`, shared with the CLI); proportional text takes less, a drawing exactly this.
+/// Characters of the code face (7.5 px each at 12.5 px) that fit in `avail` px: the unit a tool card is shaped
+/// to (`synthesis_view::toolview`, shared with the CLI).
 pub(super) fn cols_for(avail: f32) -> usize {
     ((avail / 7.5) as usize).max(20)
 }
@@ -80,17 +80,16 @@ pub(super) fn cols_for(avail: f32) -> usize {
 const MIN_ROW_W: f32 = 150.;
 
 /// `text` as the rows it takes on screen: split at line ends, each line cut where its text would pass
-/// `avail` px, so one very long line counts as the rows it fills.
-fn wrap_rows(text: &str, avail: f32) -> Vec<String> {
+/// `avail` px in the code face (`mono`) or in the UI face, so one very long line counts as the rows it fills.
+fn wrap_rows(text: &str, avail: f32, mono: bool) -> Vec<String> {
     let avail = avail.max(MIN_ROW_W);
     let mut out = vec![];
     for l in text.replace("\r\n", "\n").replace('\r', "\n").lines() {
-        let mono = crate::brand::mono_ranges(l).first().map_or(0, |r| r.end);
         let (mut from, mut w) = (0, 0.);
         for (i, c) in l.char_indices() {
             let cw = 12.5
-                * if i < mono {
-                    crate::brand::FALLBACK_EM
+                * if mono && c < '\u{2e80}' {
+                    crate::brand::CODE_EM
                 } else {
                     crate::brand::char_em(c)
                 };
@@ -103,6 +102,13 @@ fn wrap_rows(text: &str, avail: f32) -> Vec<String> {
         out.push(l[from..].to_string());
     }
     out
+}
+
+/// Whether a notice was laid out for a monospace (an indented line or a drawing): it is then set as code, so its
+/// columns line up.
+fn preformatted(text: &str) -> bool {
+    text.lines()
+        .any(|l| l.starts_with("  ") || l.chars().any(|c| ('\u{2500}'..='\u{259f}').contains(&c)))
 }
 
 /// The toggle under a clipped tool output.
@@ -192,15 +198,16 @@ pub(crate) fn tone_bg(tone: Tone) -> Option<gpui::Hsla> {
     }
 }
 
-fn line_box(id: gpui::ElementId, s: &str, c: gpui::Hsla) -> Div {
+fn line_box(id: gpui::ElementId, s: &str, c: gpui::Hsla, mono: bool) -> Div {
+    let s = if s.is_empty() { " " } else { s }.to_string();
     div()
         .min_w(px(0.))
         .whitespace_normal()
         .text_color(c)
-        .child(SelText::new(
-            id,
-            if s.is_empty() { " " } else { s }.to_string(),
-        ))
+        .child(match mono {
+            true => SelText::code(id, s, vec![]),
+            false => SelText::new(id, s),
+        })
 }
 
 impl TuiView {
@@ -334,10 +341,12 @@ impl TuiView {
                                                 e.text.clone()
                                             },
                                             w - 60.,
+                                            tool,
                                         )
                                         .into_iter()
                                         .map(|l| (l, c, None))
                                         .collect(),
+                                        tool,
                                         cx,
                                     ),
                                 )
@@ -702,10 +711,11 @@ impl TuiView {
                     .child(
                         self.clamped(
                             format!("row-{idx}"),
-                            wrap_rows(summary, self.centre_w - INDENT - 40.)
+                            wrap_rows(summary, self.centre_w - INDENT - 40., preformatted(summary))
                                 .into_iter()
                                 .map(|l| (l, dim(), None))
                                 .collect(),
+                            preformatted(summary),
                             cx,
                         ),
                     )
@@ -732,16 +742,18 @@ impl TuiView {
                             .flex_1()
                             .min_w(px(0.))
                             .text_color(dim())
-                            .child(SelText::new(("approval", idx), prompt.clone())),
+                            .child(SelText::code(("approval", idx), prompt.clone(), vec![])),
                     )
                     .into_any_element()
             }
             Item::Notice { warning, text: s } => {
                 let c = if *warning { hsla(t::WARN) } else { dim() };
-                let rows = wrap_rows(s, self.centre_w - INDENT - 40.);
+                let mono = preformatted(s);
+                let rows = wrap_rows(s, self.centre_w - INDENT - 40., mono);
                 self.clamped(
                     format!("row-{idx}"),
                     rows.into_iter().map(|l| (l, c, None)).collect(),
+                    mono,
                     cx,
                 )
                 .text_color(c)
@@ -765,10 +777,11 @@ impl TuiView {
             Item::Internal(s) => self
                 .clamped(
                     format!("row-{idx}"),
-                    wrap_rows(s, self.centre_w - INDENT - 40.)
+                    wrap_rows(s, self.centre_w - INDENT - 40., preformatted(s))
                         .into_iter()
                         .map(|l| (l, dim(), None))
                         .collect(),
+                    preformatted(s),
                     cx,
                 )
                 .into_any_element(),
@@ -792,10 +805,11 @@ impl TuiView {
                     .child(
                         self.clamped(
                             format!("row-{idx}"),
-                            wrap_rows(checks, self.centre_w - INDENT - 40.)
+                            wrap_rows(checks, self.centre_w - INDENT - 40., preformatted(checks))
                                 .into_iter()
                                 .map(|l| (l, dim(), None))
                                 .collect(),
+                            preformatted(checks),
                             cx,
                         ),
                     )
@@ -810,6 +824,7 @@ impl TuiView {
         &self,
         key: String,
         rows: Vec<(String, gpui::Hsla, Option<gpui::Hsla>)>,
+        mono: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let open = self
@@ -831,6 +846,7 @@ impl TuiView {
                             gpui::ElementId::NamedInteger(format!("out-{key}").into(), n as u64),
                             &s,
                             fg,
+                            mono,
                         );
                         match bg {
                             Some(b) => d.bg(b),
@@ -930,12 +946,13 @@ impl TuiView {
                                     .truncate()
                                     .text_color(dim())
                                     .whitespace_nowrap()
-                                    .child(SelText::new(
+                                    .child(SelText::code(
                                         ("check-cmd", idx * 1000 + i),
                                         format!(
                                             "{}{secs}",
                                             r.command.as_deref().unwrap_or("(nothing to run)")
                                         ),
+                                        vec![],
                                     )),
                             ),
                     )
@@ -947,10 +964,15 @@ impl TuiView {
                                 div().pl(px(20.)).child(
                                     self.clamped(
                                         format!("row-{idx}-{i}"),
-                                        wrap_rows(&r.tail, self.centre_w - INDENT - 40. - 22.5)
-                                            .into_iter()
-                                            .map(|l| (l, dim(), None))
-                                            .collect(),
+                                        wrap_rows(
+                                            &r.tail,
+                                            self.centre_w - INDENT - 40. - 22.5,
+                                            true,
+                                        )
+                                        .into_iter()
+                                        .map(|l| (l, dim(), None))
+                                        .collect(),
+                                        true,
                                         cx,
                                     ),
                                 ),
@@ -1015,7 +1037,7 @@ impl TuiView {
         } else {
             "chevron-right"
         };
-        let gutter_w = card.gutter as f32 * crate::brand::DIGIT_EM * 12.5 + 10.;
+        let gutter_w = card.gutter as f32 * crate::brand::CODE_EM * 12.5 + 10.;
         let mut head = div()
             .id(("tool-head", idx))
             .debug_selector({
@@ -1053,6 +1075,7 @@ impl TuiView {
                             .max_w_full()
                             .truncate()
                             .text_color(text())
+                            .font_family(crate::brand::CODE_FONT)
                             .child(card.head.clone()),
                     )
                     .when(!card.sub.is_empty(), |d| {
@@ -1103,16 +1126,17 @@ impl TuiView {
                     let id = gpui::ElementId::NamedInteger(format!("card-{idx}").into(), n as u64);
                     let line = if r.text.is_empty() {
                         div().child(" ")
-                    } else if r.code {
-                        div().child(
-                            SelText::new(id, r.text.clone())
-                                .highlights(syntax::highlights(&r.text)),
-                        )
                     } else {
-                        div().child(SelText::new(id, r.text.clone()))
+                        let colours = if r.code {
+                            syntax::highlights(&r.text)
+                        } else {
+                            vec![]
+                        };
+                        div().child(SelText::code(id, r.text.clone(), colours))
                     };
                     div()
                         .flex()
+                        .font_family(crate::brand::CODE_FONT)
                         .text_color(fg)
                         .when_some(bg, |d, b| d.bg(b))
                         .when(card.gutter > 0, |d| {
@@ -1904,18 +1928,22 @@ mod tests {
 
     #[test]
     fn wrap_rows_counts_what_a_line_takes_on_screen() {
-        assert_eq!(wrap_rows("a\r\nb\n\nc", 200.), ["a", "b", "", "c"]);
-        // proportional: the same width takes more narrow chars than wide ones, and every row fits it
+        assert_eq!(wrap_rows("a\r\nb\n\nc", 200., false), ["a", "b", "", "c"]);
+        // prose is proportional: the same width takes more narrow chars than wide ones, and every row fits it
         let (i, w) = (
-            wrap_rows(&"i".repeat(200), 200.),
-            wrap_rows(&"W".repeat(200), 200.),
+            wrap_rows(&"i".repeat(200), 200., false),
+            wrap_rows(&"W".repeat(200), 200., false),
         );
         assert!(i.len() < w.len() && i.concat().len() == 200, "{i:?} {w:?}");
         assert!(w.iter().all(|r| crate::brand::text_w(r, 12.5) <= 200.));
-        // a drawing is measured in the fallback monospace (7.5 px a char)
-        assert_eq!(wrap_rows(&"\u{2500}".repeat(40), 151.).len(), 2);
-        assert_eq!(wrap_rows("a\rb", 200.), ["a", "b"]);
-        assert!(wrap_rows("", 200.).is_empty());
+        // code is 7.5 px a char, whatever the char
+        for c in ["i", "W", "\u{2500}"] {
+            assert_eq!(wrap_rows(&c.repeat(40), 151., true).len(), 2);
+        }
+        assert_eq!(wrap_rows("a\rb", 200., true), ["a", "b"]);
+        assert!(wrap_rows("", 200., false).is_empty());
+        assert!(preformatted("a\n  b") && preformatted("\u{2502} x"));
+        assert!(!preformatted("not delivered: queued  instead\nnext"));
     }
 
     #[test]

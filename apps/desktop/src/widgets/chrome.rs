@@ -622,7 +622,7 @@ fn marquee_left(d: f32, travel: f32) -> f32 {
 }
 
 /// The two header rows (`.topbar` and `#chead`) and the least width each of their items keeps, px. Every width
-/// they reserve is read from `HEADER_MIN`; the chips and the status/path text add their own (7.5px a character).
+/// they reserve is read from `HEADER_MIN`; the chips and the status/path text add their own (`brand::text_w`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum HeaderItem {
     TopPad,
@@ -898,7 +898,7 @@ mod header_tail_tests {
     fn stats_then_path_drop_as_the_row_narrows() {
         let (p, st) = ("~/Vibe/synthesis", "12 files | 3.2k LOC");
         assert_eq!(header_tail(p, st, "ready", 1100.), format!("{p} | {st}"));
-        assert_eq!(header_tail(p, st, "ready", 620.), p);
+        assert_eq!(header_tail(p, st, "ready", 560.), p);
         assert_eq!(header_tail(p, st, "ready", 400.), "");
     }
 }

@@ -28,6 +28,7 @@ fn kind_line(kind: GoalKind) -> &'static str {
 
 fn mono(s: impl Into<gpui::SharedString>, c: u32) -> Div {
     text(t::T2, t::W_REGULAR, c)
+        .font_family(crate::brand::CODE_FONT)
         .whitespace_normal()
         .child(s.into())
 }

@@ -1,9 +1,9 @@
 //! Brand assets and font roles (docs/specs/desktop.md section 8). The mark comes from
-//! `design/01-brand/logo`, embedded in the binary; chrome text uses the UI sans (Inter, bundled
-//! under the SIL OFL) and the user-selected monospace is for code, diff, terminal and tokens only.
+//! `design/01-brand/logo`, embedded in the binary. Interface and chat prose use the platform's system UI
+//! font; code, diffs, tool output and the file explorer use OpenMono Nerd (bundled under the SIL OFL); the
+//! Terminal pane uses the system's monospace (`tui_view::term_pane`).
 
 use std::collections::HashMap;
-use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// The symbol with transparent background (256 px), for the rail.
@@ -14,27 +14,29 @@ pub const MARK_PNG: &[u8] =
 /// transparent margin, 128 px, for the chat avatar.
 pub const AVATAR_PNG: &[u8] = include_bytes!("../assets/icons/synthesis-avatar-128.png");
 
-/// Family name of the bundled UI sans.
-pub const UI_FONT: &str = "Inter";
+/// The platform's UI face: SF Pro on macOS, Segoe UI on Windows, the platform default on Linux.
+pub const UI_FONT: &str = ".SystemUIFont";
 
-pub const UI_FONT_FILES: [&[u8]; 3] = [
-    include_bytes!("../assets/fonts/Inter-Regular.otf"),
-    include_bytes!("../assets/fonts/Inter-Medium.otf"),
-    include_bytes!("../assets/fonts/Inter-SemiBold.otf"),
+/// Inter Regular, kept only for measuring interface text without a window (the system face is not a file).
+/// It is not registered: nothing is drawn in it. Its advances are within a couple of percent of the system
+/// UI face at the sizes the app uses.
+pub const UI_METRICS_FONT_FILE: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.otf");
+
+/// Family name of the monospace of code, commands, diffs, files and tool output.
+pub const CODE_FONT: &str = "OpenMono Nerd";
+
+/// OpenMono Nerd regular, bold and italic, SIL OFL.
+pub const CODE_FONT_FILES: [&[u8]; 3] = [
+    include_bytes!("../assets/fonts/OpenMonoNerd-Regular.ttf"),
+    include_bytes!("../assets/fonts/OpenMonoNerd-Bold.ttf"),
+    include_bytes!("../assets/fonts/OpenMonoNerd-Italic.ttf"),
 ];
 
-/// Family name of the bundled fallback monospace: leading indentation, line drawings and the terminal's
-/// box characters (Inter has no such glyphs and its space is narrow).
-pub const FALLBACK_FONT: &str = "Fira Code";
+/// The advance of every OpenMono Nerd glyph, in em.
+pub const CODE_EM: f32 = 0.6;
 
-/// Fira Code regular, SIL OFL.
-pub const FALLBACK_FONT_FILE: &[u8] = include_bytes!("../assets/fonts/FiraCode-Regular.ttf");
-
-/// The advance of every Fira Code glyph, in em.
-pub const FALLBACK_EM: f32 = 0.6;
-
-/// The app's text face. `tnum`: digits of one width, so counters and line numbers line up. `calt` off: Inter
-/// would otherwise redraw ASCII in code (the `x` of `0x1F` as a multiplication sign).
+/// The app's text face: the platform's UI font. `tnum`: digits of one width, so counters and line numbers
+/// line up. `calt` off: nothing redraws ASCII.
 pub fn ui_font() -> gpui::Font {
     gpui::Font {
         features: gpui::FontFeatures(Arc::new(vec![("tnum".into(), 1), ("calt".into(), 0)])),
@@ -42,42 +44,20 @@ pub fn ui_font() -> gpui::Font {
     }
 }
 
-/// Box drawing and block elements.
-pub fn is_drawing(c: char) -> bool {
-    ('\u{2500}'..='\u{259f}').contains(&c)
-}
-
-/// The byte ranges of preformatted `text` set in [`FALLBACK_FONT`]: a line that is part of a drawing (box
-/// characters, a `|...|` or `+-...+` table row) whole, so its columns line up; else its leading spaces, so
-/// indentation keeps a monospace's width.
-pub fn mono_ranges(text: &str) -> Vec<Range<usize>> {
-    let mut at = 0;
-    let mut out = vec![];
-    for line in text.split_inclusive('\n') {
-        let body = line.trim_end_matches(['\n', '\r']);
-        let t = body.trim();
-        let art = t.chars().any(is_drawing)
-            || (t.len() > 1
-                && ((t.starts_with('|') && t.ends_with('|'))
-                    || (t.starts_with("+-") && t.ends_with('+'))));
-        let n = if art {
-            body.len()
-        } else {
-            body.len() - body.trim_start_matches(' ').len()
-        };
-        if n > 0 {
-            out.push(at..at + n);
-        }
-        at += line.len();
+/// The code face: OpenMono Nerd, with the UI face's features (no contextual alternates: a command reads as
+/// it is; the family override keeps the features of the run's style).
+pub fn code_font() -> gpui::Font {
+    gpui::Font {
+        family: CODE_FONT.into(),
+        ..ui_font()
     }
-    out
 }
 
-/// The width of a tabular digit (`tnum`) in Inter Regular, in em.
-pub const DIGIT_EM: f32 = 0.65;
+/// The width of a tabular digit in the system UI face, in em.
+pub const DIGIT_EM: f32 = 0.62;
 
-/// The advance of `c` in Inter Regular, in em, from the font's own table. A glyph Inter lacks counts as a
-/// wide (CJK, 1 em) or a fallback monospace one.
+/// The advance of `c` in the system UI face, in em, from Inter's own table (the estimate [`UI_FONT`] is
+/// measured against). A glyph Inter lacks counts as a wide (CJK, 1 em) or a monospace one.
 pub fn char_em(c: char) -> f32 {
     // ASCII is read once: layout asks per char, per frame
     static ASCII: OnceLock<[f32; 128]> = OnceLock::new();
@@ -87,12 +67,12 @@ pub fn char_em(c: char) -> f32 {
             return DIGIT_EM;
         }
         let face = FACE.get_or_init(|| {
-            ttf_parser::Face::parse(UI_FONT_FILES[0], 0).expect("the bundled Inter parses")
+            ttf_parser::Face::parse(UI_METRICS_FONT_FILE, 0).expect("the bundled Inter parses")
         });
         match face.glyph_index(c).and_then(|g| face.glyph_hor_advance(g)) {
             Some(a) => f32::from(a) / f32::from(face.units_per_em()),
             None if c >= '\u{2e80}' => 1.,
-            None => FALLBACK_EM,
+            None => CODE_EM,
         }
     };
     match c.is_ascii() {
@@ -101,20 +81,7 @@ pub fn char_em(c: char) -> f32 {
     }
 }
 
-/// The width of the inked part of `c` in Inter (the SemiBold face when `bold`), in em; `None` for a glyph Inter
-/// lacks or one that draws nothing.
-pub fn ink_em(c: char, bold: bool) -> Option<f32> {
-    static FACES: OnceLock<[ttf_parser::Face<'static>; 2]> = OnceLock::new();
-    let face = &FACES.get_or_init(|| {
-        [0, 2].map(|i| {
-            ttf_parser::Face::parse(UI_FONT_FILES[i], 0).expect("the bundled Inter parses")
-        })
-    })[usize::from(bold)];
-    let b = face.glyph_bounding_box(face.glyph_index(c)?)?;
-    Some(f32::from(b.width()) / f32::from(face.units_per_em()))
-}
-
-/// The width of `s` in Inter Regular at `size` px, for fitting text where no window is at hand (kerning
+/// The width of `s` in the system UI face at `size` px, for fitting text where no window is at hand (kerning
 /// ignored; a heavier weight is a few percent wider).
 pub fn text_w(s: &str, size: f32) -> f32 {
     s.chars().map(char_em).sum::<f32>() * size
@@ -223,7 +190,7 @@ impl gpui::AssetSource for Assets {
 pub enum Role {
     /// Sidebars, titles, buttons, chat prose, labels.
     Chrome,
-    /// Code, diff, terminal, tool commands, tokens.
+    /// Code, diff, files, tool commands, tokens.
     Code,
 }
 
@@ -263,10 +230,30 @@ mod tests {
     }
 
     #[test]
-    fn inter_is_embedded_and_declares_its_family() {
-        for f in UI_FONT_FILES {
-            assert!(f.starts_with(b"OTTO"), "OpenType/CFF");
-            assert!(f.windows(5).any(|w| w == b"Inter"));
+    fn the_bundled_code_fonts_parse_and_declare_their_family() {
+        let named = |f: &[u8], want: &str| {
+            let face = ttf_parser::Face::parse(f, 0).expect("parses");
+            face.names()
+                .into_iter()
+                .any(|n| n.name_id == 1 && n.to_string().as_deref() == Some(want))
+        };
+        assert!(CODE_FONT_FILES.iter().all(|f| named(f, CODE_FONT)));
+        assert!(named(UI_METRICS_FONT_FILE, "Inter"));
+    }
+
+    #[test]
+    fn the_code_face_advances_every_glyph_by_the_same_amount() {
+        let face = ttf_parser::Face::parse(CODE_FONT_FILES[0], 0).expect("parses");
+        let em = f32::from(face.units_per_em());
+        for c in " ilW0m\u{2500}\u{2588}".chars() {
+            let a = face
+                .glyph_index(c)
+                .and_then(|g| face.glyph_hor_advance(g))
+                .unwrap_or_default();
+            assert!(
+                (f32::from(a) / em - CODE_EM).abs() < 1e-4,
+                "{c:?}: {a} of {em}"
+            );
         }
     }
 
@@ -282,23 +269,14 @@ mod tests {
     }
 
     #[test]
-    fn chrome_is_sans_and_code_is_the_chosen_mono() {
-        assert_eq!(family(Role::Chrome, "x"), "Inter");
+    fn chrome_is_the_system_face_and_code_is_the_chosen_mono() {
+        assert_eq!(family(Role::Chrome, "x"), UI_FONT);
         assert_eq!(family(Role::Code, "x"), "x");
+        assert_eq!(UI_FONT, ".SystemUIFont");
+        assert_eq!(CODE_FONT, "OpenMono Nerd");
     }
 
-    #[test]
-    fn indentation_and_drawings_take_the_fallback_monospace() {
-        let t = "fn a() {\n    let x;\n\u{250c}\u{2500}\u{2510}\n  | a | b |\n+---+\n}";
-        let got: Vec<&str> = mono_ranges(t).into_iter().map(|r| &t[r]).collect();
-        assert_eq!(
-            got,
-            ["    ", "\u{250c}\u{2500}\u{2510}", "  | a | b |", "+---+"]
-        );
-        assert!(mono_ranges("a | b").is_empty() && mono_ranges("").is_empty());
-    }
-
-    /// The estimate of [`text_w`] against the real shaper of this platform.
+    /// The estimate of [`text_w`] against the real shaper of this platform, at the size the app draws text.
     #[test]
     fn text_widths_match_the_shaped_text() {
         crate::text_test::shaped(|window, _| {
@@ -308,8 +286,8 @@ mod tests {
                 "file explorer",
                 "WWWW iiii mmmm",
             ] {
-                let got = f32::from(crate::text_test::width(window, s, 100.));
-                let want = text_w(s, 100.);
+                let got = f32::from(crate::text_test::width(window, s, 12.5));
+                let want = text_w(s, 12.5);
                 assert!(
                     (got - want).abs() <= got * 0.04,
                     "{s}: shaped {got}, estimated {want}"

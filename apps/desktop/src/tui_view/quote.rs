@@ -221,10 +221,13 @@ fn block(lines: &[&str], i: usize) -> Option<(Shown, usize)> {
 /// Every line takes part in the window's text selection.
 pub fn blocks(idx: usize, shown: &[Shown]) -> impl Iterator<Item = gpui::Div> + '_ {
     let line = move |q: usize, n: usize, s: &str| {
-        SelText::new(
-            gpui::ElementId::NamedInteger(format!("quote-{idx}-{q}").into(), n as u64),
-            if s.is_empty() { " " } else { s }.to_string(),
-        )
+        let id = gpui::ElementId::NamedInteger(format!("quote-{idx}-{q}").into(), n as u64);
+        let s = if s.is_empty() { " " } else { s }.to_string();
+        // the header (`usize::MAX`) names the file; the quoted lines are code
+        match n {
+            usize::MAX => SelText::new(id, s),
+            _ => SelText::code(id, s, vec![]),
+        }
     };
     shown.iter().enumerate().map(move |(qi, q)| {
         let more = q.body.len().saturating_sub(SHOWN_LINES);

@@ -319,7 +319,7 @@ impl ChatHost {
     }
 
     fn tool_body(&self, at: usize, card: &Card) -> AnyElement {
-        let gut = card.gutter as f32 * crate::brand::DIGIT_EM * 12. + 8.;
+        let gut = card.gutter as f32 * crate::brand::CODE_EM * 12. + 8.;
         div()
             .id(("sa-tool-body", at))
             .debug_selector(move || format!("sa-tool-body-{at}"))
@@ -327,6 +327,7 @@ impl ChatHost {
             .border_color(t::stroke())
             .bg(t::well())
             .py(px(t::S1))
+            .font_family(crate::brand::CODE_FONT)
             .text_size(px(12.))
             .line_height(px(18.))
             .max_h(px(360.))

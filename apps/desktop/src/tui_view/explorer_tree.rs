@@ -371,6 +371,7 @@ impl TuiView {
                 .h(px(ROW))
                 .pl(px(f32::from(depth) * 16.))
                 .rounded(px(3.))
+                .font_family(crate::brand::CODE_FONT)
         };
         let (depth, dir, e) = match vis.row(i) {
             Some(Row::Entry { depth, dir, entry }) => (depth, dir, entry),
@@ -527,7 +528,8 @@ impl TuiView {
                 .items_center()
                 .gap(px(6.))
                 .h(px(ROW))
-                .rounded(px(3.)),
+                .rounded(px(3.))
+                .font_family(crate::brand::CODE_FONT),
             sel,
         )
         .on_click(cx.listener(move |this, _, _, cx| this.open_hit(i, cx)))

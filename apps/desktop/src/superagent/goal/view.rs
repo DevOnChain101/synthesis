@@ -156,6 +156,7 @@ impl GoalForm {
                             if warn { t::SOFT_BEIGE } else { t::TEXT_STRONG },
                         )
                         .debug_selector(|| "sa-goal-base".to_string())
+                        .font_family(crate::brand::CODE_FONT)
                         .whitespace_normal()
                         .child(base),
                     ),
